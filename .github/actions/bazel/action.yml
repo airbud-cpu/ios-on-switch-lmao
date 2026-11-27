@@ -47,6 +47,7 @@ runs:
           - bazel/rust/crates.lock.json
           - gpu/deps.bzl
           - install/crates/crates.lock.json
+          - install/ui/crates/crates.lock.json
           - ipsw/pins.bzl
           - third_party/mesa/bazel/repos.bzl
         cache-save: ${{ inputs.upload }}

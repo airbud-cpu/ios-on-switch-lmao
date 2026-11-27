@@ -1,0 +1,57 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("//bazel/lint:defs.bzl", "lint_files")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+_MACOS_ONLY = ["@platforms//os:osx"]
+
+rust_library(
+    name = "switch_ui",
+    srcs = [
+        "src/assets.rs",
+        "src/lib.rs",
+        "src/mock/fixtures.rs",
+        "src/mock/mod.rs",
+        "src/mock/sim.rs",
+        "src/theme.rs",
+        "src/views/card.rs",
+        "src/views/chrome.rs",
+        "src/views/confirm.rs",
+        "src/views/mod.rs",
+        "src/views/progress.rs",
+        "src/views/setup.rs",
+        "src/views/size.rs",
+    ],
+    aliases = {
+        "@ui_crates//:gpui-pre": "gpui",
+    },
+    crate_root = "src/lib.rs",
+    target_compatible_with = _MACOS_ONLY,
+    deps = [
+        "@ui_crates//:gpui-kit",
+        "@ui_crates//:gpui-pre",
+    ],
+)
+
+rust_test(
+    name = "switch_ui_test",
+    size = "small",
+    srcs = ["tests/mock_test.rs"],
+    crate_root = "tests/mock_test.rs",
+    target_compatible_with = _MACOS_ONLY,
+    deps = [
+        ":switch_ui",
+    ],
+)
+
+rust_binary(
+    name = "switch_ui_demo",
+    srcs = ["demo/main.rs"],
+    crate_root = "demo/main.rs",
+    target_compatible_with = _MACOS_ONLY,
+    deps = [
+        ":switch_ui",
+    ],
+)

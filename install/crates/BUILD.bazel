@@ -12,6 +12,7 @@ exports_files([
     "Cargo.lock",
     "Cargo.toml",
     "crates.lock.json",
+    "deny_test.sh",
 ])
 
 _TOOLS = "@rust_macos_aarch64__aarch64-apple-darwin__stable_tools//:"
