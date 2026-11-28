@@ -44,13 +44,23 @@ pub enum WizardStep {
 }
 
 impl WizardStep {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Setup => "Setup",
+            Self::Card => "microSD",
+            Self::Size => "Allocation",
+            Self::Confirm => "Review",
+            Self::Progress => "Install",
+        }
+    }
+
     pub fn title(self) -> &'static str {
         match self {
-            WizardStep::Setup => "Mode & Build",
-            WizardStep::Card => "Target microSD",
-            WizardStep::Size => "Partition Size",
-            WizardStep::Confirm => "Review & Confirm",
-            WizardStep::Progress => "Install",
+            Self::Setup => "Set up your microSD",
+            Self::Card => "Choose a microSD card",
+            Self::Size => "Choose a partition size",
+            Self::Confirm => "Review your changes",
+            Self::Progress => "Installation progress",
         }
     }
 

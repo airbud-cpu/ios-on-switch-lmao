@@ -6,22 +6,25 @@ mod progress;
 mod setup;
 mod size;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render, Styled, Subscription, Task, Window,
-    div, px,
+    AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render, RenderImage, Styled, Subscription,
+    Task, Window, div, px,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 
 use crate::mock::{DemoScenario, GIB, Mode, WizardState, WizardStep};
-use crate::theme::{Palette, apply_service_manual_theme};
+use crate::theme::{Palette, apply_installer_theme};
 
 pub struct InstallerApp {
     pub(crate) state: WizardState,
+    brand_mark: Arc<RenderImage>,
     pub(crate) dark: bool,
+    pub(crate) show_simulation_controls: bool,
     confirm_input: Entity<InputState>,
     size_slider: Entity<SliderState>,
     _confirm_sub: Subscription,
@@ -31,8 +34,13 @@ pub struct InstallerApp {
 
 impl InstallerApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let dark = false;
-        apply_service_manual_theme(dark, cx);
+        let brand_mark = cx
+            .svg_renderer()
+            .render_single_frame(include_bytes!("../../../../.github/logo.svg"), 1.0)
+            .expect("render bundled project mark");
+        window.set_window_title("Switch OLED Installer");
+        let dark = true;
+        apply_installer_theme(dark, cx);
         let state = WizardState::new(DemoScenario::Standard);
 
         let confirm_input = cx.new(|cx| InputState::new(window, cx).placeholder("Type device name (e.g. disk4)"));
@@ -47,7 +55,9 @@ impl InstallerApp {
 
         Self {
             state,
+            brand_mark,
             dark,
+            show_simulation_controls: false,
             confirm_input,
             size_slider,
             _confirm_sub: confirm_sub,
@@ -111,7 +121,7 @@ impl InstallerApp {
 
     pub(crate) fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         self.dark = !self.dark;
-        apply_service_manual_theme(self.dark, cx);
+        apply_installer_theme(self.dark, cx);
         cx.notify();
     }
 
@@ -206,28 +216,26 @@ impl Render for InstallerApp {
                 div().flex_1().min_h_0().overflow_y_scrollbar().child(
                     div()
                         .w_full()
-                        .max_w(px(740.0))
+                        .max_w(px(900.0))
                         .px(px(28.0))
-                        .py(px(22.0))
+                        .py(px(30.0))
                         .flex()
                         .flex_col()
                         .gap(px(18.0))
                         .child(
                             div()
                                 .pb(px(12.0))
-                                .border_b_1()
-                                .border_color(p.ink)
                                 .flex()
                                 .flex_col()
                                 .gap(px(4.0))
                                 .child(
                                     div()
-                                        .text_xl()
+                                        .text_size(px(30.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(p.ink)
                                         .child(step.title()),
                                 )
-                                .child(div().text_xs().text_color(p.ink_2).child(step.subtitle())),
+                                .child(div().text_sm().text_color(p.ink_2).child(step.subtitle())),
                         )
                         .child(body),
                 ),

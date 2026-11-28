@@ -4,7 +4,7 @@ use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::button::Button;
 
 use crate::mock::{RunOutcome, SimulatedRun, StageStatus, WizardState, format_bytes, format_duration};
-use crate::theme::{BalloonState, Palette, SquareMark, section_header, status_square, step_balloon, warning_plate};
+use crate::theme::{BalloonState, Palette, StatusMark, section_header, status_mark, step_balloon, warning_plate};
 
 use super::InstallerApp;
 
@@ -29,12 +29,12 @@ pub fn render_progress(state: &WizardState, p: &Palette, cx: &mut Context<Instal
                             .py(px(10.0))
                             .bg(p.paper_2)
                             .border_1()
-                            .border_color(p.ink)
-                            .rounded(px(2.0))
+                            .border_color(p.rule)
+                            .rounded(px(9.0))
                             .flex()
                             .items_center()
                             .gap(px(10.0))
-                            .child(status_square(SquareMark::Active, p))
+                            .child(status_mark(StatusMark::Active, p))
                             .child(div().text_xs().text_color(p.ink).child(
                                 "Write phase active — cancellation locked until the simulated flush completes.",
                             )),
@@ -81,7 +81,7 @@ pub fn render_progress(state: &WizardState, p: &Palette, cx: &mut Context<Instal
                         .bg(p.paper_2)
                         .border_1()
                         .border_color(p.rule)
-                        .rounded(px(2.0))
+                        .rounded(px(9.0))
                         .text_xs()
                         .text_color(p.body)
                         .child(format!("Card state: {card_state}")),
@@ -125,7 +125,7 @@ fn render_live_bar(run: &SimulatedRun, mono: &SharedString, p: &Palette) -> impl
         .bg(p.paper_2)
         .border_1()
         .border_color(p.rule)
-        .rounded(px(2.0))
+        .rounded(px(9.0))
         .flex()
         .flex_col()
         .gap(px(10.0))
@@ -157,14 +157,14 @@ fn render_live_bar(run: &SimulatedRun, mono: &SharedString, p: &Palette) -> impl
                 .h(px(10.0))
                 .bg(p.paper)
                 .border_1()
-                .border_color(p.ink)
-                .rounded(px(2.0))
+                .border_color(p.rule)
+                .rounded(px(9.0))
                 .overflow_hidden()
                 .child(
                     div()
                         .h_full()
                         .w(relative(run.overall_fraction().clamp(0.0, 1.0)))
-                        .bg(p.kapton),
+                        .bg(p.accent),
                 ),
         )
         .child(
@@ -191,10 +191,10 @@ fn render_stage_list(run: &SimulatedRun, mono: &SharedString, p: &Palette) -> im
         .flex_col()
         .children(run.stages.iter().map(|stage| {
             let mark = match stage.status {
-                StageStatus::Done => SquareMark::Filled,
-                StageStatus::Active => SquareMark::Active,
-                StageStatus::Pending => SquareMark::Open,
-                StageStatus::Failed => SquareMark::Failed,
+                StageStatus::Done => StatusMark::Filled,
+                StageStatus::Active => StatusMark::Active,
+                StageStatus::Pending => StatusMark::Open,
+                StageStatus::Failed => StatusMark::Failed,
             };
             let status_text = match stage.status {
                 StageStatus::Done => "Done".to_owned(),
@@ -217,7 +217,7 @@ fn render_stage_list(run: &SimulatedRun, mono: &SharedString, p: &Palette) -> im
                         .flex()
                         .items_center()
                         .gap(px(10.0))
-                        .child(status_square(mark, p))
+                        .child(status_mark(mark, p))
                         .child(
                             div()
                                 .text_xs()
@@ -267,7 +267,7 @@ fn render_stage_list(run: &SimulatedRun, mono: &SharedString, p: &Palette) -> im
         .w_full()
         .flex()
         .flex_col()
-        .child(section_header("STAGES", Some("Simulated pipeline".into()), p))
+        .child(section_header("Stages", Some("Simulated pipeline".into()), p))
         .child(rows)
 }
 
@@ -294,7 +294,7 @@ fn render_done_plate(ejected: bool, preserved_note: &str, next_steps: &[String],
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .child(status_square(SquareMark::Filled, p))
+                .child(status_mark(StatusMark::Filled, p))
                 .child(div().text_xs().text_color(p.body).child(if ejected {
                     format!("{preserved_note} Safe to eject.")
                 } else {
@@ -325,7 +325,7 @@ fn render_log_drawer(
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.ink_2)
-                .child(format!("SIMULATION LOG ({} lines)", run.logs.len())),
+                .child(format!("Simulation log ({} lines)", run.logs.len())),
         )
         .child(
             Button::new("toggle-logs-btn")
@@ -347,7 +347,7 @@ fn render_log_drawer(
                 .bg(p.paper_2)
                 .border_1()
                 .border_color(p.rule)
-                .rounded(px(2.0))
+                .rounded(px(9.0))
                 .flex()
                 .flex_col()
                 .gap(px(4.0))

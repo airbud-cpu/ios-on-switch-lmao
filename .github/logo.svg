@@ -1,4 +1,52 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" width="512" height="512">
-  <rect width="1000" height="1000" rx="224" fill="#F0A21E"/>
-  <path fill="#16181B" d="M200 309H203C209.6 309 215 314.4 215 321V679C215 685.6 209.6 691 203 691H200C144.8 691 100 646.2 100 591V409C100 353.8 144.8 309 200 309ZM297 309H703C731.7 309 755 332.3 755 361V639C755 667.7 731.7 691 703 691H297C268.3 691 245 667.7 245 639V361C245 332.3 268.3 309 297 309ZM303 345C290.8 345 281 354.8 281 367V633C281 645.2 290.8 655 303 655H697C709.2 655 719 645.2 719 633V367C719 354.8 709.2 345 697 345H303ZM448 617H552C556.4 617 560 620.6 560 625V625C560 629.4 556.4 633 552 633H448C443.6 633 440 629.4 440 625V625C440 620.6 443.6 617 448 617ZM797 309H800C855.2 309 900 353.8 900 409V591C900 646.2 855.2 691 800 691H797C790.4 691 785 685.6 785 679V321C785 314.4 790.4 309 797 309Z"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img">
+  <title>Split Screen</title>
+  <defs>
+    <clipPath id="sq">
+      <rect width="512" height="512" rx="112" />
+    </clipPath>
+  </defs>
+  <g clip-path="url(#sq)">
+    <linearGradient id="tile" x1="0%" x2="80%" y1="0%" y2="100%">
+      <stop offset="0.000" stop-color="#866d9c" />
+      <stop offset="0.500" stop-color="#695084" />
+      <stop offset="1.000" stop-color="#392747" />
+    </linearGradient>
+    <rect width="512" height="512" fill="url(#tile)" />
+    <defs>
+      <linearGradient id="edge" x1="0%" x2="80%" y1="0%" y2="100%">
+        <stop offset="0.000" stop-color="#fff4ff" />
+        <stop offset="0.500" stop-color="#b5a2df" />
+        <stop offset="1.000" stop-color="#594582" />
+      </linearGradient>
+      <linearGradient id="grip" x1="0%" x2="80%" y1="0%" y2="100%">
+        <stop offset="0.000" stop-color="#fff7ff" />
+        <stop offset="0.333" stop-color="#e5dbf5" />
+        <stop offset="0.667" stop-color="#ac95cf" />
+        <stop offset="1.000" stop-color="#a089bc" />
+      </linearGradient>
+      <linearGradient id="glass" x1="0%" x2="80%" y1="0%" y2="100%">
+        <stop offset="0.000" stop-color="#ffc5de" />
+        <stop offset="0.333" stop-color="#dc95db" />
+        <stop offset="0.667" stop-color="#9271cf" />
+        <stop offset="1.000" stop-color="#493674" />
+      </linearGradient>
+      <filter id="soft" x="-55%" y="-70%" width="210%" height="260%">
+        <feGaussianBlur stdDeviation="10" />
+      </filter>
+      <filter id="lift" x="-35%" y="-35%" width="170%" height="185%">
+        <feDropShadow dx="0" dy="9" stdDeviation="8" flood-color="#2e1b55" flood-opacity=".33" />
+      </filter>
+    </defs>
+    <ellipse cx="258" cy="347" rx="171" ry="14" fill="#26133d" opacity=".37" filter="url(#soft)" />
+    <g filter="url(#lift)" transform="rotate(-10 256 256)">
+      <path d="M84 184 Q64 188 62 218 L62 291 Q62 319 85 324 L102 324 Q109 324 109 316 L109 191 Q109 183 102 183Z" fill="url(#grip)" />
+      <path d="M419 184 Q448 186 449 215 L449 289 Q449 319 423 324 L411 324 Q404 324 404 314 L404 193 Q404 184 412 184Z" fill="url(#grip)" />
+      <rect x="127" y="174" width="259" height="155" rx="25" fill="url(#edge)" />
+      <rect x="132" y="175" width="250" height="147" rx="23" fill="#41344f" />
+      <rect x="138" y="181" width="238" height="135" rx="17" fill="url(#glass)" />
+      <path d="M141 204Q148 183 167 183H359Q372 183 374 197V202C315 198 312 248 252 259C199 269 182 238 140 257Z" fill="#ffe4fa" opacity=".28" />
+      <path d="M139 292C214 225 261 292 312 268C340 254 360 227 375 219V295Q373 315 355 315H156Q144 315 139 306Z" fill="#4b286a" opacity=".26" />
+      <rect x="227" y="304" width="58" height="4.6" rx="2.3" fill="#fff0fc" />
+    </g>
+  </g>
 </svg>

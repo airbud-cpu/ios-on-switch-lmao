@@ -7,7 +7,7 @@ use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::button::{Button, ButtonVariants};
 
 use crate::mock::{CardOption, WizardState, format_bytes};
-use crate::theme::{Palette, SquareMark, status_square, warning_plate};
+use crate::theme::{Palette, StatusMark, status_mark, warning_plate};
 
 use super::InstallerApp;
 
@@ -59,7 +59,7 @@ pub fn render_card_picker(state: &WizardState, p: &Palette, cx: &mut Context<Ins
         .w_full()
         .pb(px(6.0))
         .border_b_1()
-        .border_color(p.ink)
+        .border_color(p.rule)
         .flex()
         .items_center()
         .justify_between()
@@ -68,7 +68,7 @@ pub fn render_card_picker(state: &WizardState, p: &Palette, cx: &mut Context<Ins
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.ink)
-                .child("DETECTED REMOVABLE MEDIA"),
+                .child("Detected cards"),
         )
         .child(
             Button::new("rescan-cards-btn")
@@ -88,7 +88,7 @@ pub fn render_card_picker(state: &WizardState, p: &Palette, cx: &mut Context<Ins
             .bg(p.paper_2)
             .border_1()
             .border_color(p.rule)
-            .rounded(px(2.0))
+            .rounded(px(9.0))
             .flex()
             .flex_col()
             .items_center()
@@ -98,7 +98,7 @@ pub fn render_card_picker(state: &WizardState, p: &Palette, cx: &mut Context<Ins
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(status_square(SquareMark::Open, p))
+                    .child(status_mark(StatusMark::Open, p))
                     .child(
                         div()
                             .text_sm()
@@ -151,21 +151,21 @@ fn render_card_row(
     let card_id = card.id.clone();
 
     let mark = if !usable {
-        SquareMark::Open
+        StatusMark::Open
     } else if selected {
-        SquareMark::Active
+        StatusMark::Active
     } else {
-        SquareMark::Filled
+        StatusMark::Filled
     };
 
     let mut plate = div()
         .id(("sd-card-row", idx))
         .w_full()
         .p(px(14.0))
-        .bg(if selected { p.paper_2 } else { p.paper })
+        .bg(if selected { p.selected } else { p.paper_2 })
         .border_1()
-        .border_color(if selected { p.ink } else { p.rule })
-        .rounded(px(2.0))
+        .border_color(if selected { p.accent } else { p.rule })
+        .rounded(px(9.0))
         .flex()
         .flex_col()
         .gap(px(8.0));
@@ -178,7 +178,7 @@ fn render_card_row(
                 this.select_card(&card_id, window, cx);
             }));
     } else {
-        plate = plate.opacity(0.62);
+        plate = plate.opacity(0.84);
     }
 
     let top = div()
@@ -192,7 +192,7 @@ fn render_card_row(
                 .flex()
                 .items_center()
                 .gap(px(10.0))
-                .child(status_square(mark, p))
+                .child(status_mark(mark, p))
                 .child(
                     div()
                         .text_sm()
@@ -219,7 +219,7 @@ fn render_card_row(
                         .py(px(2.0))
                         .border_1()
                         .border_color(p.rule)
-                        .rounded(px(2.0))
+                        .rounded(px(9.0))
                         .text_xs()
                         .font_family(mono.clone())
                         .text_color(p.ink_2)

@@ -10,7 +10,6 @@ _MACOS_ONLY = ["@platforms//os:osx"]
 rust_library(
     name = "switch_ui",
     srcs = [
-        "src/assets.rs",
         "src/lib.rs",
         "src/mock/fixtures.rs",
         "src/mock/mod.rs",
@@ -27,6 +26,7 @@ rust_library(
     aliases = {
         "@ui_crates//:gpui-pre": "gpui",
     },
+    compile_data = ["//:.github/logo.svg"],
     crate_root = "src/lib.rs",
     target_compatible_with = _MACOS_ONLY,
     deps = [

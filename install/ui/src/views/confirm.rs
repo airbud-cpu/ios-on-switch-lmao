@@ -4,7 +4,7 @@ use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::input::{Input, InputState};
 
 use crate::mock::{WizardState, format_bytes, format_gib};
-use crate::theme::{Palette, SquareMark, section_header, status_square, warning_plate};
+use crate::theme::{Palette, StatusMark, section_header, status_mark, warning_plate};
 
 use super::InstallerApp;
 
@@ -60,14 +60,14 @@ pub fn render_confirm(
         .flex()
         .gap(px(12.0))
         .child(checklist_plate(
-            "PRESERVED",
-            SquareMark::Filled,
+            "Preserved",
+            StatusMark::Filled,
             &state.preserved_items(),
             p,
         ))
         .child(checklist_plate(
-            "MODIFIED / OVERWRITTEN",
-            SquareMark::Active,
+            "Modified or overwritten",
+            StatusMark::Active,
             &state.overwritten_items(),
             p,
         ));
@@ -95,7 +95,7 @@ pub fn render_confirm(
                             .bg(p.paper_2)
                             .border_1()
                             .border_color(p.rule)
-                            .rounded(px(2.0))
+                            .rounded(px(9.0))
                             .font_family(mono.clone())
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
@@ -116,8 +116,8 @@ pub fn render_confirm(
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .child(status_square(
-                                if matched { SquareMark::Filled } else { SquareMark::Open },
+                            .child(status_mark(
+                                if matched { StatusMark::Filled } else { StatusMark::Open },
                                 p,
                             ))
                             .child(div().text_xs().text_color(if matched { p.ink } else { p.ink_2 }).child(
@@ -140,7 +140,11 @@ pub fn render_confirm(
             div()
                 .flex()
                 .flex_col()
-                .child(section_header("PLAN SUMMARY", Some("Verify before start".into()), p))
+                .child(section_header(
+                    "Installation plan",
+                    Some("Verify before start".into()),
+                    p,
+                ))
                 .child(summary_rows),
         )
         .child(columns)
@@ -168,14 +172,14 @@ fn spec_row(key: &str, val: &str, mono: &SharedString, p: &Palette) -> impl Into
         )
 }
 
-fn checklist_plate(title: &str, mark: SquareMark, items: &[String], p: &Palette) -> impl IntoElement {
+fn checklist_plate(title: &str, mark: StatusMark, items: &[String], p: &Palette) -> impl IntoElement {
     div()
         .flex_1()
         .p(px(14.0))
         .bg(p.paper_2)
         .border_1()
         .border_color(p.rule)
-        .rounded(px(2.0))
+        .rounded(px(9.0))
         .flex()
         .flex_col()
         .gap(px(8.0))
@@ -191,7 +195,7 @@ fn checklist_plate(title: &str, mark: SquareMark, items: &[String], p: &Palette)
                 .flex()
                 .items_start()
                 .gap(px(8.0))
-                .child(div().pt(px(4.0)).child(status_square(mark, p)))
+                .child(div().pt(px(4.0)).child(status_mark(mark, p)))
                 .child(
                     div()
                         .text_xs()

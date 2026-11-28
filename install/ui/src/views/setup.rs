@@ -5,72 +5,58 @@ use gpui::{
 use gpui_kit::component::ActiveTheme;
 
 use crate::mock::{Mode, WizardState};
-use crate::theme::{Palette, SquareMark, section_header, status_square};
+use crate::theme::{Palette, StatusMark, section_header, status_mark};
 
 use super::InstallerApp;
 
 pub fn render_setup(state: &WizardState, p: &Palette, cx: &mut Context<InstallerApp>) -> impl IntoElement {
     let mono = cx.theme().mono_font_family.clone();
-    let mode_row = div()
+    let modes = div()
         .w_full()
         .flex()
-        .gap(px(10.0))
+        .flex_col()
+        .gap(px(5.0))
         .children(Mode::ALL.iter().enumerate().map(|(idx, &mode)| {
             let selected = state.mode == mode;
-            let border = if selected { p.ink } else { p.rule };
-            let bg = if selected { p.paper_2 } else { p.paper };
-            let mark = if selected { SquareMark::Active } else { SquareMark::Open };
-
+            let mark = if selected { StatusMark::Active } else { StatusMark::Open };
             div()
                 .id(("mode-card", idx))
-                .flex_1()
-                .bg(bg)
-                .border_1()
-                .border_color(border)
-                .rounded(px(2.0))
-                .p(px(14.0))
-                .cursor_pointer()
-                .hover(|s| s.bg(p.paper_2))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.select_mode(mode, window, cx);
-                }))
+                .w_full()
+                .min_w_0()
                 .flex()
-                .flex_col()
-                .gap(px(8.0))
+                .items_center()
+                .gap(px(12.0))
+                .px(px(14.0))
+                .py(px(9.0))
+                .rounded(px(9.0))
+                .bg(if selected { p.selected } else { p.paper_2 })
+                .border_1()
+                .border_color(if selected { p.accent } else { p.rule })
+                .cursor_pointer()
+                .hover(|s| s.border_color(p.accent))
+                .on_click(cx.listener(move |this, _, window, cx| this.select_mode(mode, window, cx)))
+                .child(status_mark(mark, p))
                 .child(
                     div()
+                        .min_w_0()
+                        .flex_1()
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
+                        .flex_col()
+                        .gap(px(2.0))
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(status_square(mark, p))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.ink)
-                                        .child(mode.label()),
-                                ),
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.ink)
+                                .child(mode.label()),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .font_family(mono.clone())
+                                .whitespace_normal()
                                 .text_color(p.ink_2)
-                                .child(format!("0{}", idx + 1)),
+                                .child(mode.summary()),
                         ),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(p.body)
-                        .line_height(px(18.0))
-                        .child(mode.summary()),
                 )
         }));
 
@@ -79,8 +65,8 @@ pub fn render_setup(state: &WizardState, p: &Palette, cx: &mut Context<Installer
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .child(section_header("OPERATION", Some("Select one".into()), p))
-            .child(mode_row),
+            .child(section_header("Operation", None, p))
+            .child(modes),
     );
 
     if state.mode.needs_build() {
@@ -94,11 +80,11 @@ pub fn render_setup(state: &WizardState, p: &Palette, cx: &mut Context<Installer
                 let build_id = build.id.clone();
 
                 let mark = if !supported {
-                    SquareMark::Open
+                    StatusMark::Open
                 } else if selected {
-                    SquareMark::Active
+                    StatusMark::Active
                 } else {
-                    SquareMark::Filled
+                    StatusMark::Filled
                 };
 
                 let mut row = div()
@@ -108,7 +94,7 @@ pub fn render_setup(state: &WizardState, p: &Palette, cx: &mut Context<Installer
                     .py(px(11.0))
                     .border_b_1()
                     .border_color(p.rule)
-                    .bg(if selected { p.paper_2 } else { p.paper })
+                    .bg(if selected { p.selected } else { p.paper_2 })
                     .flex()
                     .items_center()
                     .justify_between()
@@ -123,14 +109,14 @@ pub fn render_setup(state: &WizardState, p: &Palette, cx: &mut Context<Installer
                                 cx.notify();
                             }));
                 } else {
-                    row = row.opacity(0.62);
+                    row = row.opacity(0.84);
                 }
 
                 let left = div()
                     .flex()
                     .items_center()
                     .gap(px(12.0))
-                    .child(status_square(mark, p))
+                    .child(status_mark(mark, p))
                     .child(
                         div()
                             .flex()
@@ -170,9 +156,9 @@ pub fn render_setup(state: &WizardState, p: &Palette, cx: &mut Context<Installer
                     div()
                         .px(px(7.0))
                         .py(px(2.0))
-                        .rounded(px(2.0))
-                        .bg(p.kapton)
-                        .text_color(p.kapton_ink)
+                        .rounded(px(9.0))
+                        .bg(p.accent)
+                        .text_color(p.on_accent)
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("Selected")
@@ -180,7 +166,7 @@ pub fn render_setup(state: &WizardState, p: &Palette, cx: &mut Context<Installer
                     div()
                         .px(px(7.0))
                         .py(px(2.0))
-                        .rounded(px(2.0))
+                        .rounded(px(9.0))
                         .border_1()
                         .border_color(p.rule)
                         .text_color(p.ink_2)
@@ -201,7 +187,7 @@ pub fn render_setup(state: &WizardState, p: &Palette, cx: &mut Context<Installer
             div()
                 .flex()
                 .flex_col()
-                .child(section_header("IPADOS BUILD", Some("Switch OLED releases".into()), p))
+                .child(section_header("iPadOS release", Some("Switch OLED releases".into()), p))
                 .child(rows),
         );
     } else {
@@ -212,7 +198,7 @@ pub fn render_setup(state: &WizardState, p: &Palette, cx: &mut Context<Installer
                 .bg(p.paper_2)
                 .border_1()
                 .border_color(p.rule)
-                .rounded(px(2.0))
+                .rounded(px(9.0))
                 .text_xs()
                 .text_color(p.body)
                 .child(

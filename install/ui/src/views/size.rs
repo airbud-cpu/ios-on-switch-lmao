@@ -33,8 +33,8 @@ pub fn render_size_config(
         .w_full()
         .h(px(28.0))
         .border_1()
-        .border_color(p.ink)
-        .rounded(px(2.0))
+        .border_color(p.rule)
+        .rounded(px(9.0))
         .overflow_hidden()
         .flex()
         .child(
@@ -55,7 +55,7 @@ pub fn render_size_config(
                 .w(relative(frac(seg.fat_free_bytes)))
                 .bg(p.segment_fat_free),
         )
-        .child(div().h_full().w(relative(frac(seg.ios_new_bytes))).bg(p.kapton))
+        .child(div().h_full().w(relative(frac(seg.ios_new_bytes))).bg(p.accent))
         .child(div().h_full().w(relative(frac(seg.other_bytes))).bg(p.segment_other));
 
     let legend = div()
@@ -87,7 +87,7 @@ pub fn render_size_config(
         .child(legend_swatch(
             "New iOS APFS",
             format_gib(seg.ios_new_bytes),
-            p.kapton,
+            p.accent,
             &mono,
             p,
         ))
@@ -104,7 +104,7 @@ pub fn render_size_config(
         .flex()
         .gap(px(10.0))
         .child(metric_plate(
-            "NEW IOS CONTAINER",
+            "New iOS container",
             format_gib(seg.ios_new_bytes),
             "16 MiB AU aligned",
             true,
@@ -112,7 +112,7 @@ pub fn render_size_config(
             p,
         ))
         .child(metric_plate(
-            "HORIZON FAT32 AFTER",
+            "Horizon FAT32 after resizing",
             format_bytes(seg.remaining_fat_bytes()),
             &format!("{} free remaining", format_bytes(seg.fat_free_bytes)),
             false,
@@ -120,7 +120,7 @@ pub fn render_size_config(
             p,
         ))
         .child(metric_plate(
-            "TAIL DATA TO RELOCATE",
+            "Data to relocate",
             format_bytes(seg.fat_relocated_bytes),
             "Journaled before shrink",
             false,
@@ -194,7 +194,7 @@ pub fn render_size_config(
         .bg(p.paper_2)
         .border_1()
         .border_color(p.rule)
-        .rounded(px(2.0))
+        .rounded(px(9.0))
         .flex()
         .flex_col()
         .gap(px(14.0))
@@ -208,7 +208,7 @@ pub fn render_size_config(
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.ink)
-                        .child("ALLOCATION SIZE"),
+                        .child("Allocation"),
                 )
                 .child(
                     div()
@@ -245,7 +245,7 @@ pub fn render_size_config(
                 .flex_col()
                 .gap(px(10.0))
                 .child(section_header(
-                    "DISK LAYOUT PREVIEW",
+                    "Card layout",
                     Some(format!("{} · /dev/{}", card.name, card.id).into()),
                     p,
                 ))
@@ -285,13 +285,13 @@ fn metric_plate(
         .bg(p.paper)
         .border_1()
         .border_color(if highlight { p.ink } else { p.rule })
-        .rounded(px(2.0))
+        .rounded(px(9.0))
         .overflow_hidden()
         .flex()
         .flex_col();
 
     if highlight {
-        plate = plate.child(div().w_full().h(px(3.0)).bg(p.kapton));
+        plate = plate.child(div().w_full().h(px(3.0)).bg(p.accent));
     }
 
     plate.child(
