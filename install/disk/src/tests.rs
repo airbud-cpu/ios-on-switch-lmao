@@ -245,3 +245,20 @@ fn available_space_queries_existing_and_nested_missing_paths() {
     assert!(direct > 0);
     assert!(nested > 0);
 }
+
+#[test]
+fn total_space_covers_available_space_and_nested_missing_paths() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let avail = crate::available_space(dir.path()).expect("free space on tempdir");
+    let total = crate::total_space(dir.path()).expect("total space on tempdir");
+    let nested =
+        crate::total_space(&dir.path().join("does-not-exist/yet/cache")).expect("total space via existing ancestor");
+    assert!(avail > 0);
+    assert!(total >= avail);
+    assert!(nested >= avail);
+}
+
+#[test]
+fn is_elevated_returns_cleanly() {
+    let _ = crate::is_elevated();
+}

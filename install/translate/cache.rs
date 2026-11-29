@@ -3,6 +3,7 @@
 //! with its plan, the prebuilt loaders' cdhashes of on-disk binaries replaced, and re-signed (`arm64e dsc-apply`).
 
 use std::ffi::c_char;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
@@ -15,6 +16,8 @@ use crate::ffi::{self, CDHASH, CdhashPair};
 use crate::manifest::Entry;
 use crate::mmap::Mapped;
 use crate::output::Output;
+use crate::progress::{ParItemProgress, TranslateProgress, TranslateStage, check_cancel, is_cancelled};
+use crate::role::Role;
 use crate::trust::Categories;
 use crate::volume::{Backing, Source, Volume};
 use crate::{Error, plan};
@@ -28,8 +31,78 @@ const MAIN: &str = "dyld_shared_cache_arm64e";
 const SUBCACHES: usize = 0x188;
 const SUBCACHE_ENTRY: usize = 56;
 const CODE_DIRECTORY: [u8; 4] = [0xfa, 0xde, 0x0c, 0x02];
-/// Caps concurrent heap output buffers in `apply` so parallel threads do not stack gigabytes of dirty memory.
-const APPLY_BUDGET: usize = 512 << 20;
+const BUDGET_ENV_VAR: &str = "SWITCH_INSTALLER_MEM_BUDGET_MIB";
+const MIB: u64 = 1 << 20;
+const ENV_BUDGET_MIN_MIB: u64 = 128;
+const ENV_BUDGET_MAX_MIB: u64 = 8 * 1024;
+const AUTO_BUDGET_MIN_BYTES: u64 = 512 * MIB;
+const AUTO_BUDGET_MAX_BYTES: u64 = 2048 * MIB;
+const FALLBACK_BUDGET_BYTES: u64 = 512 * MIB;
+
+pub(crate) fn compute_apply_budget(env_val: Option<&str>, phys_ram_bytes: Option<u64>) -> usize {
+    let bytes = if let Some(mib) = env_val.and_then(|s| s.trim().parse::<u64>().ok()) {
+        mib.clamp(ENV_BUDGET_MIN_MIB, ENV_BUDGET_MAX_MIB).saturating_mul(MIB)
+    } else if let Some(ram) = phys_ram_bytes.filter(|&b| b > 0) {
+        (ram / 4).clamp(AUTO_BUDGET_MIN_BYTES, AUTO_BUDGET_MAX_BYTES)
+    } else {
+        FALLBACK_BUDGET_BYTES
+    };
+    usize::try_from(bytes).unwrap_or(usize::MAX)
+}
+
+pub(crate) fn apply_budget_bytes() -> usize {
+    let env_val = std::env::var(BUDGET_ENV_VAR).ok();
+    compute_apply_budget(env_val.as_deref(), host_physical_ram_bytes())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn host_physical_ram_bytes() -> Option<u64> {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::ptr;
+
+    let mut memsize: u64 = 0;
+    let mut len = size_of::<u64>();
+    // SAFETY: `hw.memsize` writes a `u64` into `memsize` bounded by `len`.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&raw mut memsize).cast::<c_void>(),
+            &raw mut len,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && len == size_of::<u64>() && memsize > 0).then_some(memsize)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn host_physical_ram_bytes() -> Option<u64> {
+    // SAFETY: `sysconf` with `_SC_PHYS_PAGES` and `_SC_PAGESIZE` has no preconditions.
+    let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let pages = u64::try_from(pages).ok().filter(|&v| v > 0)?;
+    let page_size = u64::try_from(page_size).ok().filter(|&v| v > 0)?;
+    pages.checked_mul(page_size)
+}
+
+#[cfg(windows)]
+pub(crate) fn host_physical_ram_bytes() -> Option<u64> {
+    use std::mem::{size_of, zeroed};
+
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    // SAFETY: `MEMORYSTATUSEX` is a plain C struct; setting `dwLength` satisfies `GlobalMemoryStatusEx`.
+    let mut status: MEMORYSTATUSEX = unsafe { zeroed() };
+    status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    let ok = unsafe { GlobalMemoryStatusEx(&raw mut status) };
+    (ok != 0 && status.ullTotalPhys > 0).then_some(status.ullTotalPhys)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+pub(crate) fn host_physical_ram_bytes() -> Option<u64> {
+    None
+}
 
 #[derive(Default)]
 pub struct Caches {
@@ -45,16 +118,19 @@ pub struct Job<'a> {
     pub volume: &'a Volume<'a>,
     pub src: Source<'a>,
     pub backing: Option<Backing<'a>>,
-    pub role: &'a str,
+    pub role: Role,
     /// Sorted by old cdhash.
     pub pairs: &'a [CdhashPair],
     pub apple: &'a Categories,
     pub out: &'a Output,
+    pub cancel: Option<&'a AtomicBool>,
+    pub on_progress: &'a (dyn Fn(TranslateProgress) + Sync),
 }
 
 pub fn translate(job: &Job) -> Result<Caches, Error> {
     let mut caches = Caches::default();
     for (idx, (dir, infix)) in CACHES.into_iter().enumerate() {
+        check_cancel(job.cancel)?;
         if job.volume.file(&format!("{dir}/{MAIN}"))?.is_some() {
             translate_dir(job, idx, dir, infix, &mut caches)?;
         }
@@ -62,9 +138,27 @@ pub fn translate(job: &Job) -> Result<Caches, Error> {
     Ok(caches)
 }
 
+fn cache_item_label(infix: &str, suffix: &str) -> String {
+    let scope = infix.trim_start_matches('.');
+    if scope.is_empty() {
+        format!("{MAIN}{suffix}")
+    } else {
+        format!("{scope}/{MAIN}{suffix}")
+    }
+}
+
 fn translate_dir(job: &Job, dir_idx: usize, dir: &str, infix: &str, caches: &mut Caches) -> Result<(), Error> {
     let started = Instant::now();
-    let (src, backing, sealed) = (job.src, job.backing, job.volume.sealed);
+    let (src, backing, sealed, cancel) = (job.src, job.backing, job.volume.sealed, job.cancel);
+    check_cancel(cancel)?;
+    let main_label = cache_item_label(infix, "");
+    (job.on_progress)(TranslateProgress {
+        role: job.role,
+        stage: TranslateStage::CacheMap,
+        done: 0,
+        total: None,
+        detail: main_label.clone(),
+    });
     // Declared before `main` and `files` so every mapping unmaps and deletes its temp file before `.cache-tmp` drops.
     let temp = job.out.temp_dir(&format!(".cache-tmp-{dir_idx}"))?;
     let main = job
@@ -74,18 +168,24 @@ fn translate_dir(job: &Job, dir_idx: usize, dir: &str, infix: &str, caches: &mut
         .map_contents(src, backing, sealed, temp.path(), "0")?;
     let mut found = Vec::new();
     for suffix in subcache_suffixes(&main).map_err(|e| e.at(dir))? {
+        check_cancel(cancel)?;
         if let Some(f) = job.volume.file(&format!("{dir}/{MAIN}{suffix}"))? {
             found.push((suffix, f));
         }
     }
     let total = found.len();
+    let map_progress = ParItemProgress::new(job.role, TranslateStage::CacheMap, 1 + total as u64, job.on_progress);
+    map_progress.record(&main_label);
     let (compressed, plain): (Vec<_>, Vec<_>) =
         found.into_iter().enumerate().partition(|(_, (_, f))| f.is_compressed());
     let plain_mapped = plain
         .into_par_iter()
         .map(|(i, (suffix, f))| {
+            check_cancel(cancel)?;
             let tag = (i + 1).to_string();
-            Ok((i, suffix, f.map_contents(src, backing, sealed, temp.path(), &tag)?))
+            let mapped = f.map_contents(src, backing, sealed, temp.path(), &tag)?;
+            map_progress.record(&cache_item_label(infix, &suffix));
+            Ok((i, suffix, mapped))
         })
         .collect::<Result<Vec<_>, Error>>()?;
     // Decompress large compressed subcaches one at a time so their transient heap buffers never overlap.
@@ -94,8 +194,10 @@ fn translate_dir(job: &Job, dir_idx: usize, dir: &str, infix: &str, caches: &mut
         ordered[i] = Some((suffix, mapped));
     }
     for (i, (suffix, f)) in compressed {
+        check_cancel(cancel)?;
         let tag = (i + 1).to_string();
         let mapped = f.map_contents(src, backing, sealed, temp.path(), &tag)?;
+        map_progress.record(&cache_item_label(infix, &suffix));
         ordered[i] = Some((suffix, mapped));
     }
     let mut files: Vec<(String, Mapped)> = Vec::with_capacity(1 + total);
@@ -110,26 +212,64 @@ fn translate_dir(job: &Job, dir_idx: usize, dir: &str, infix: &str, caches: &mut
         started.elapsed()
     ));
 
+    check_cancel(cancel)?;
     let started = Instant::now();
+    (job.on_progress)(TranslateProgress {
+        role: job.role,
+        stage: TranslateStage::CachePlan,
+        done: 0,
+        total: Some(1),
+        detail: main_label.clone(),
+    });
     let views: Vec<(&str, &[u8])> = files.iter().map(|(s, b)| (s.as_str(), &b[..])).collect();
     let plan = plan::make(dir, &views)?;
     drop(views);
-    job.out.write(&format!("{}{infix}.a64xplan", job.role), &plan.bytes)?;
+    check_cancel(cancel)?;
+    job.out
+        .write(&format!("{}{infix}.a64xplan", job.role.name()), &plan.bytes)?;
+    (job.on_progress)(TranslateProgress {
+        role: job.role,
+        stage: TranslateStage::CachePlan,
+        done: 1,
+        total: Some(1),
+        detail: main_label.clone(),
+    });
     caches.logs.push(plan.log);
     caches.logs.push(format!("{dir}: planned in {:.1?}", started.elapsed()));
     let plan = Buffer::from_vec(plan.bytes);
     let started = Instant::now();
 
+    check_cancel(cancel)?;
     files.retain(|(suffix, _)| !suffix.ends_with(".symbols") && !suffix.ends_with(".atlas"));
     for (_, mapped) in &files {
         mapped.advise_dontneed();
     }
+    let apply_progress = ParItemProgress::new(
+        job.role,
+        TranslateStage::CacheApply,
+        files.len() as u64,
+        job.on_progress,
+    );
+    apply_progress.emit_initial(&main_label);
     let (pairs, out) = (job.pairs, job.out);
-    let budget = Budget::new();
+    let budget = Budget::new(apply_budget_bytes());
     let applied = files
         .into_par_iter()
-        .map(|(suffix, bytes)| apply(pairs, out, &budget, &format!("{dir}/{MAIN}{suffix}"), &plan, &bytes))
+        .map(|(suffix, bytes)| {
+            let res = apply(
+                pairs,
+                out,
+                &budget,
+                cancel,
+                &format!("{dir}/{MAIN}{suffix}"),
+                &plan,
+                &bytes,
+            )?;
+            apply_progress.record(&cache_item_label(infix, &suffix));
+            Ok(res)
+        })
         .collect::<Result<Vec<_>, Error>>()?;
+    check_cancel(cancel)?;
     for (cdhash, changed) in applied {
         caches.listed.push(cdhash);
         if let Some((entry, original)) = changed {
@@ -149,6 +289,7 @@ fn translate_dir(job: &Job, dir_idx: usize, dir: &str, infix: &str, caches: &mut
 type Applied = ([u8; CDHASH], Option<(Entry, [u8; CDHASH])>);
 
 struct Budget {
+    limit: usize,
     in_flight: Mutex<usize>,
     ready: Condvar,
 }
@@ -159,20 +300,26 @@ struct Permit<'a> {
 }
 
 impl Budget {
-    fn new() -> Self {
+    fn new(limit: usize) -> Self {
         Self {
+            limit,
             in_flight: Mutex::new(0),
             ready: Condvar::new(),
         }
     }
 
-    fn acquire(&self, bytes: usize) -> Permit<'_> {
+    fn acquire(&self, bytes: usize, cancel: Option<&AtomicBool>) -> Result<Permit<'_>, Error> {
+        check_cancel(cancel)?;
         let mut used = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
-        while *used > 0 && used.saturating_add(bytes) > APPLY_BUDGET {
+        while *used > 0 && used.saturating_add(bytes) > self.limit {
+            if is_cancelled(cancel) {
+                return Err(Error::Cancelled);
+            }
             used = self.ready.wait(used).unwrap_or_else(|p| p.into_inner());
         }
+        check_cancel(cancel)?;
         *used = used.saturating_add(bytes);
-        Permit { budget: self, bytes }
+        Ok(Permit { budget: self, bytes })
     }
 }
 
@@ -188,12 +335,15 @@ fn apply(
     pairs: &[CdhashPair],
     out_dir: &Output,
     budget: &Budget,
+    cancel: Option<&AtomicBool>,
     path: &str,
     plan: &[u8],
     input: &Mapped,
 ) -> Result<Applied, Error> {
+    check_cancel(cancel)?;
     input.advise_sequential();
-    let permit = budget.acquire(input.len());
+    let permit = budget.acquire(input.len(), cancel)?;
+    check_cancel(cancel)?;
     let mut out = AnonBuffer::zeroed(input.len())?;
     let mut cdhash = [0u8; CDHASH];
     let mut err = [0 as c_char; ffi::ERR_LEN];
@@ -220,6 +370,7 @@ fn apply(
     if out[..] == input[..] {
         return Ok((cdhash, None));
     }
+    check_cancel(cancel)?;
     out_dir.write(&format!("files{path}"), &out)?;
     let sha256_out = hex::encode(Sha256::digest(&out[..]));
     drop(out);

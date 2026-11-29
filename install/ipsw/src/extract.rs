@@ -1,26 +1,47 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use std::io::{self, ErrorKind, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use flate2::{Decompress, FlushDecompress, Status};
 use switch_catalog::Member;
 
 use crate::error::{Error, Result};
-use crate::pipe::{Sink, Written, hashed};
+use crate::pipe::{Sink, Written, hashed_with_progress};
 
 const INPUT: usize = 1 << 20;
 
 /// A member's content, from exactly its `stored_size` stored bytes (inflated when the pins say `deflated`), written to
 /// `out` as it is made. Refused unless the content's size and SHA-256 are the pinned ones.
 pub fn extract<R: Read, W: Write + Send>(stored: R, member: &Member, out: &mut W) -> Result<Written> {
+    let never = AtomicBool::new(false);
+    extract_with_progress(stored, member, out, &never, |_, _| {})
+}
+
+/// Like [`extract`], reporting monotonic `(done, total)` bytes extracted and aborting cleanly on `cancel`.
+pub fn extract_with_progress<R, W, P>(
+    stored: R,
+    member: &Member,
+    out: &mut W,
+    cancel: &AtomicBool,
+    on_progress: P,
+) -> Result<Written>
+where
+    R: Read,
+    W: Write + Send,
+    P: Fn(u64, u64) + Send + Sync,
+{
+    if cancel.load(Ordering::Acquire) {
+        return Err(Error::Cancelled);
+    }
     if member.aea.is_some() {
         return Err(Error::Encrypted(member.member.clone()));
     }
     let mut stored = stored.take(member.stored_size);
-    let (consumed, written) = hashed(out, |sink| {
+    let (consumed, written) = hashed_with_progress(out, member.size, cancel, on_progress, |sink| {
         if member.deflated {
-            inflate(&mut stored, sink, &member.member)
+            inflate(&mut stored, sink, &member.member, cancel)
         } else {
-            copy(&mut stored, sink)
+            copy_cancellable(&mut stored, sink, cancel)
         }
     })?;
     if consumed != member.stored_size {
@@ -52,8 +73,16 @@ pub(crate) fn read_some(source: &mut impl Read, buf: &mut [u8]) -> io::Result<us
 }
 
 pub(crate) fn copy(source: &mut impl Read, sink: &mut Sink) -> Result<u64> {
+    let never = AtomicBool::new(false);
+    copy_cancellable(source, sink, &never)
+}
+
+pub(crate) fn copy_cancellable(source: &mut impl Read, sink: &mut Sink, cancel: &AtomicBool) -> Result<u64> {
     let mut total = 0;
     loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
         let n = sink.fill(|spare| read_some(source, spare).map(|n| (n, n)))?;
         if n == 0 {
             return Ok(total);
@@ -63,7 +92,7 @@ pub(crate) fn copy(source: &mut impl Read, sink: &mut Sink) -> Result<u64> {
 }
 
 /// Raw deflate, as zip stores it. The stream must end exactly at the end of the stored bytes.
-fn inflate(source: &mut impl Read, sink: &mut Sink, member: &str) -> Result<u64> {
+fn inflate(source: &mut impl Read, sink: &mut Sink, member: &str, cancel: &AtomicBool) -> Result<u64> {
     let bad = |problem: &str| Error::Deflate {
         member: member.to_owned(),
         problem: problem.to_owned(),
@@ -72,6 +101,9 @@ fn inflate(source: &mut impl Read, sink: &mut Sink, member: &str) -> Result<u64>
     let mut input = vec![0u8; INPUT];
     let (mut start, mut end, mut eof) = (0, 0, false);
     loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
         if start == end && !eof {
             (start, end) = (0, read_some(source, &mut input)?);
             eof = end == 0;

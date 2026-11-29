@@ -25,6 +25,8 @@ pub enum Error {
     Changed { lba: u64, what: &'static str },
     #[error("the journal belongs to a different card or layout: {0}")]
     WrongCard(&'static str),
+    #[error("cancelled")]
+    Cancelled,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

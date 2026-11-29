@@ -5,10 +5,13 @@ use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Result, SeedError};
+
+const PAR_INVENTORY_MIN: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct FileDigest {
@@ -78,23 +81,37 @@ pub(crate) fn replace_dir_atomic(tmp: &Path, dst: &Path) -> Result<()> {
     fs::rename(tmp, dst).map_err(|e| SeedError::io_path(dst, e))
 }
 
-pub(crate) fn verify_inventory(root: &Path, files: &BTreeMap<String, FileDigest>) -> bool {
-    for (rel, want) in files {
-        let path = root.join(rel);
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            return false;
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != want.size {
-            return false;
-        }
-        let Ok((sz, sha)) = sha256_file(&path) else {
-            return false;
-        };
-        if sz != want.size || !hex::encode(sha).eq_ignore_ascii_case(&want.sha256) {
-            return false;
-        }
+fn verify_entry(root: &Path, rel: &str, want: &FileDigest) -> bool {
+    let path = root.join(rel);
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != want.size {
+        return false;
     }
-    true
+    let Ok((sz, sha)) = sha256_file(&path) else {
+        return false;
+    };
+    sz == want.size && hex::encode(sha).eq_ignore_ascii_case(&want.sha256)
+}
+
+pub(crate) fn verify_inventory(root: &Path, files: &BTreeMap<String, FileDigest>) -> bool {
+    if files.len() < PAR_INVENTORY_MIN {
+        return files.iter().all(|(rel, want)| verify_entry(root, rel, want));
+    }
+    let entries: Vec<(&String, &FileDigest)> = files.iter().collect();
+    entries.par_iter().all(|(rel, want)| verify_entry(root, rel, want))
+}
+
+pub(crate) fn verify_inventory_in_pool(
+    pool: &rayon::ThreadPool,
+    root: &Path,
+    files: &BTreeMap<String, FileDigest>,
+) -> bool {
+    if files.len() < PAR_INVENTORY_MIN {
+        return verify_inventory(root, files);
+    }
+    pool.install(|| verify_inventory(root, files))
 }
 
 pub(crate) fn collect_sorted_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
@@ -114,26 +131,42 @@ pub(crate) fn collect_sorted_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result
     Ok(())
 }
 
+fn digest_entry(root: &Path, path: &Path) -> Result<(String, FileDigest)> {
+    let rel = path
+        .strip_prefix(root)
+        .map_err(|e| SeedError::Asset(e.to_string()))?
+        .to_string_lossy()
+        .replace('\\', "/");
+    let (size, sha) = sha256_file(path)?;
+    Ok((
+        rel,
+        FileDigest {
+            size,
+            sha256: hex::encode(sha),
+        },
+    ))
+}
+
 pub(crate) fn collect_inventory(root: &Path) -> Result<BTreeMap<String, FileDigest>> {
     let mut all_files = Vec::new();
     collect_sorted_files(root, &mut all_files)?;
-    let mut files = BTreeMap::new();
-    for p in all_files {
-        let rel = p
-            .strip_prefix(root)
-            .map_err(|e| SeedError::Asset(e.to_string()))?
-            .to_string_lossy()
-            .replace('\\', "/");
-        let (size, sha) = sha256_file(&p)?;
-        files.insert(
-            rel,
-            FileDigest {
-                size,
-                sha256: hex::encode(sha),
-            },
-        );
+    if all_files.len() < PAR_INVENTORY_MIN {
+        let mut files = BTreeMap::new();
+        for p in &all_files {
+            let (rel, digest) = digest_entry(root, p)?;
+            files.insert(rel, digest);
+        }
+        return Ok(files);
     }
-    Ok(files)
+    let pairs = all_files
+        .par_iter()
+        .map(|p| digest_entry(root, p))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(pairs.into_iter().collect())
+}
+
+pub(crate) fn collect_inventory_in_pool(pool: &rayon::ThreadPool, root: &Path) -> Result<BTreeMap<String, FileDigest>> {
+    pool.install(|| collect_inventory(root))
 }
 
 pub(crate) fn sha256_file(path: &Path) -> Result<(u64, [u8; 32])> {

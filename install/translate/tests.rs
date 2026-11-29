@@ -313,3 +313,156 @@ fn contiguous_extent_detection_and_mapping_paths() {
     drop(host);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn apply_budget_clamps_env_and_ram_and_falls_back() {
+    use crate::cache::{apply_budget_bytes, compute_apply_budget};
+
+    const MIB: usize = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    assert_eq!(compute_apply_budget(Some("0"), Some(32 * GIB)), 128 * MIB);
+    assert_eq!(compute_apply_budget(Some("64"), Some(32 * GIB)), 128 * MIB);
+    assert_eq!(compute_apply_budget(Some("256"), Some(32 * GIB)), 256 * MIB);
+    assert_eq!(compute_apply_budget(Some(" 1536 "), None), 1536 * MIB);
+    assert_eq!(compute_apply_budget(Some("8192"), None), 8192 * MIB);
+    assert_eq!(compute_apply_budget(Some("16384"), Some(32 * GIB)), 8192 * MIB);
+
+    assert_eq!(compute_apply_budget(Some(""), Some(4 * GIB)), 1024 * MIB);
+    assert_eq!(compute_apply_budget(Some("bogus"), Some(4 * GIB)), 1024 * MIB);
+    assert_eq!(compute_apply_budget(Some("-5"), Some(4 * GIB)), 1024 * MIB);
+
+    assert_eq!(compute_apply_budget(None, Some(GIB)), 512 * MIB);
+    assert_eq!(compute_apply_budget(None, Some(2 * GIB)), 512 * MIB);
+    assert_eq!(compute_apply_budget(None, Some(4 * GIB)), 1024 * MIB);
+    assert_eq!(compute_apply_budget(None, Some(8 * GIB)), 2048 * MIB);
+    assert_eq!(compute_apply_budget(None, Some(64 * GIB)), 2048 * MIB);
+    assert_eq!(compute_apply_budget(None, None), 512 * MIB);
+    assert_eq!(compute_apply_budget(None, Some(0)), 512 * MIB);
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    assert!(crate::cache::host_physical_ram_bytes().is_some_and(|ram| ram > 0));
+    let budget = apply_budget_bytes();
+    assert!((128 * MIB..=8192 * MIB).contains(&budget));
+}
+
+#[test]
+fn par_progress_is_strictly_monotonic_under_rayon() {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use rayon::prelude::*;
+
+    use crate::progress::{ParItemProgress, ParScanProgress};
+    use crate::{Role, TranslateProgress, TranslateStage};
+
+    for throttle in [Duration::ZERO, Duration::from_millis(50)] {
+        let total = 2000u64;
+        let seen = Mutex::new(Vec::<TranslateProgress>::new());
+        let cb = |p: TranslateProgress| seen.lock().unwrap().push(p);
+        let scan = ParScanProgress::with_throttle(Role::Os, TranslateStage::Macho, total, throttle, &cb);
+        scan.emit_initial();
+        (0..total).into_par_iter().for_each(|i| scan.record(i % 3 == 0));
+        scan.finish();
+
+        let events = seen.into_inner().unwrap();
+        assert!(events.len() >= 2);
+        assert_eq!(events.first().unwrap().done, 0);
+        assert_eq!(events.last().unwrap().done, total);
+        for ev in &events {
+            assert_eq!(ev.role, Role::Os);
+            assert_eq!(ev.stage, TranslateStage::Macho);
+            assert_eq!(ev.total, Some(total));
+            assert!(ev.done <= total);
+        }
+        for w in events.windows(2) {
+            assert!(
+                w[0].done < w[1].done,
+                "scan progress regressed or duplicated: {} -> {}",
+                w[0].done,
+                w[1].done
+            );
+        }
+    }
+
+    for throttle in [Duration::ZERO, Duration::from_millis(50)] {
+        let total = 256u64;
+        let seen = Mutex::new(Vec::<TranslateProgress>::new());
+        let cb = |p: TranslateProgress| seen.lock().unwrap().push(p);
+        let items =
+            ParItemProgress::with_throttle(Role::SystemCryptex, TranslateStage::CacheApply, total, throttle, &cb);
+        items.emit_initial("dyld_shared_cache_arm64e");
+        (0..total)
+            .into_par_iter()
+            .for_each(|i| items.record(&format!("dyld_shared_cache_arm64e.{i:02}")));
+
+        let events = seen.into_inner().unwrap();
+        assert!(events.len() >= 2);
+        assert_eq!(events.first().unwrap().done, 0);
+        assert_eq!(events.last().unwrap().done, total);
+        for ev in &events {
+            assert_eq!(ev.role, Role::SystemCryptex);
+            assert_eq!(ev.stage, TranslateStage::CacheApply);
+            assert_eq!(ev.total, Some(total));
+            assert!(ev.done <= total);
+        }
+        for w in events.windows(2) {
+            assert!(
+                w[0].done < w[1].done,
+                "item progress regressed or duplicated: {} -> {}",
+                w[0].done,
+                w[1].done
+            );
+        }
+    }
+}
+
+#[test]
+fn pre_cancelled_translate_returns_cancelled() {
+    use std::io;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+
+    use switch_apfs_format::io::BlockSource;
+
+    use crate::{Inputs, Role, TranslateProgress, translate_file_with_progress, translate_with_progress};
+
+    struct NeverRead;
+    impl BlockSource for NeverRead {
+        fn read_blocks(&self, _paddr: u64, _out: &mut [u8]) -> io::Result<()> {
+            Err(io::Error::other("unexpected read on cancelled translation"))
+        }
+    }
+
+    assert!(matches!(Error::Cancelled.at("/usr/lib/foo"), Error::Cancelled));
+
+    let src = NeverRead;
+    let edits = BTreeMap::new();
+    let pins = Pins::from_map(BTreeMap::new());
+    let inputs = Inputs {
+        role: Role::Os,
+        source: &src,
+        volume: None,
+        apple_trust: &[],
+        edits: &edits,
+        pairs: &[],
+        translator: "test",
+        pins: &pins,
+    };
+    let cancel = AtomicBool::new(true);
+    let out = scratch("cancelled");
+    let partial = out.with_file_name(format!("{}.partial", out.file_name().unwrap().to_string_lossy()));
+
+    let seen = Mutex::new(Vec::<TranslateProgress>::new());
+    let err = translate_with_progress(&inputs, &out, Some(&cancel), |p| seen.lock().unwrap().push(p)).unwrap_err();
+    assert!(matches!(err, Error::Cancelled));
+    assert!(!out.exists());
+    assert!(!partial.exists());
+    assert!(seen.into_inner().unwrap().is_empty());
+
+    let missing_img = out.with_file_name("does-not-exist.img");
+    let err = translate_file_with_progress(&inputs, &missing_img, 0, &out, Some(&cancel), |_| {}).unwrap_err();
+    assert!(matches!(err, Error::Cancelled));
+    assert!(!out.exists());
+    assert!(!partial.exists());
+}

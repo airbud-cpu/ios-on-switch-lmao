@@ -159,15 +159,16 @@ pub fn engine_event_to_tui(event: EngineEvent) -> ProgressEvent {
         EngineEvent::StepStarted { step_id, irreversible } => ProgressEvent::StepStarted { step_id, irreversible },
         EngineEvent::StepProgress {
             step_id,
-            done_bytes,
-            total_bytes,
-            bytes_per_sec,
+            done,
+            total,
+            rate_per_sec,
             detail,
+            ..
         } => ProgressEvent::StepProgress {
             step_id,
-            done_bytes,
-            total_bytes,
-            bytes_per_sec,
+            done_bytes: done,
+            total_bytes: total,
+            bytes_per_sec: rate_per_sec,
             detail,
         },
         EngineEvent::StepFinished {

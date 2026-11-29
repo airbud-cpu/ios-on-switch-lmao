@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+use std::sync::atomic::AtomicBool;
+
 use switch_apfs_alloc::geometry::{BLOCKS_PER_CHUNK, POOL_BITMAP_BLOCKS};
 use switch_apfs_alloc::space::{self, SpaceInput};
 use switch_apfs_alloc::{Bitmap, Geometry};
@@ -18,7 +20,7 @@ use crate::blocks::{
 use crate::place::{DataWrite, encode_fext, place_relative_data};
 use crate::records::BuiltRecords;
 use crate::source::SourceCryptex;
-use crate::{SealError, SealOptions, write};
+use crate::{SealError, SealOptions, SealProgress, write};
 
 const BS: u64 = BLOCK_SIZE as u64;
 const MIN_CONTAINER_BLOCKS: u64 = BLOCKS_PER_CHUNK / 8;
@@ -74,6 +76,16 @@ impl SealPlan {
 
     pub fn write(&self, src: &dyn BlockSource, target: &mut dyn BlockTarget) -> Result<(), SealError> {
         write::write_standalone(src, self, target)
+    }
+
+    pub fn write_with_progress(
+        &self,
+        src: &dyn BlockSource,
+        target: &mut dyn BlockTarget,
+        cancel: Option<&AtomicBool>,
+        on_progress: impl Fn(SealProgress) + Sync,
+    ) -> Result<(), SealError> {
+        write::write_standalone_with_progress(src, self, target, cancel, &on_progress)
     }
 }
 

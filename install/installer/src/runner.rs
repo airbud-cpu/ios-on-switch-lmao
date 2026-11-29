@@ -188,18 +188,19 @@ impl ProgressSink for PlainCliSink {
             }
             EngineEvent::StepProgress {
                 step_id,
-                done_bytes,
-                total_bytes,
-                bytes_per_sec,
+                done,
+                total,
+                rate_per_sec,
                 detail,
+                ..
             } => {
                 let detail = detail.unwrap_or_default();
-                match (total_bytes, bytes_per_sec) {
+                match (total, rate_per_sec) {
                     (Some(total), Some(rate)) if total > 0 => {
-                        let pct = (done_bytes as f64 / total as f64 * 100.0).min(100.0);
+                        let pct = (done as f64 / total as f64 * 100.0).min(100.0);
                         eprintln!(
                             "    [{step_id}] {pct:5.1}% ({} / {}, {}/s) {detail}",
-                            format_bytes(done_bytes),
+                            format_bytes(done),
                             format_bytes(total),
                             format_bytes(rate as u64)
                         );

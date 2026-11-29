@@ -2,6 +2,8 @@
 //! A run from start to end, and a resume from wherever a cut left one: every cluster past the cut moved below it,
 //! then the volume shrunk, then the tables, then the journal cleared.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use switch_card::{Card, Device, LINUX_TYPE, SECTOR, SETUP_NAME};
 
 use crate::apply::{Geometry, apply, apply_checked};
@@ -27,14 +29,56 @@ pub struct Report {
     pub resumed: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PartitionStage {
+    Survey,
+    RelocateFat,
+    ResizeFat,
+    WriteGpt,
+    Commit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartitionProgress {
+    pub stage: PartitionStage,
+    pub done: u64,
+    pub total: u64,
+    pub detail: String,
+}
+
+fn check_cancel(cancel: Option<&AtomicBool>) -> Result<()> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(Error::Cancelled);
+    }
+    Ok(())
+}
+
 struct Run<'a> {
     plan: &'a Plan,
     seq: u64,
     copier: Copier,
     batches: u64,
+    cancel: Option<&'a AtomicBool>,
+    on_progress: &'a (dyn Fn(PartitionProgress) + Sync),
 }
 
 pub fn run<D: Device>(dev: &mut D, plan: &Plan) -> Result<Report> {
+    run_with_progress(dev, plan, None, |_| {})
+}
+
+pub fn run_with_progress<D: Device>(
+    dev: &mut D,
+    plan: &Plan,
+    cancel: Option<&AtomicBool>,
+    on_progress: impl Fn(PartitionProgress) + Sync,
+) -> Result<Report> {
+    check_cancel(cancel)?;
+    on_progress(PartitionProgress {
+        stage: PartitionStage::Survey,
+        done: 0,
+        total: 1,
+        detail: "Verifying card layout".into(),
+    });
     if journal::read(dev)? != State::Empty {
         return Err(Error::Journal("a run was cut short on this card: resume it first"));
     }
@@ -47,8 +91,15 @@ pub fn run<D: Device>(dev: &mut D, plan: &Plan) -> Result<Report> {
         return Err(Error::WrongCard("the plan was made for another card"));
     }
     verify_card(dev, plan, Phase::Relocate, None)?;
+    check_cancel(cancel)?;
+    on_progress(PartitionProgress {
+        stage: PartitionStage::Survey,
+        done: 1,
+        total: 1,
+        detail: "Card layout verified".into(),
+    });
     journal::begin(dev, plan)?;
-    let mut run = Run::new(plan, 1);
+    let mut run = Run::new(plan, 1, cancel, &on_progress);
     run.from(dev, Phase::Relocate)?;
     Ok(run.report(false))
 }
@@ -56,12 +107,33 @@ pub fn run<D: Device>(dev: &mut D, plan: &Plan) -> Result<Report> {
 /// Finishes a run a cut left on the card; None when there is none. Call it before reading the card's tables with
 /// anything else: mid-way, the GPT copies may disagree in ways `switch_card` refuses.
 pub fn resume<D: Device>(dev: &mut D) -> Result<Option<Report>> {
+    resume_with_progress(dev, None, |_| {})
+}
+
+pub fn resume_with_progress<D: Device>(
+    dev: &mut D,
+    cancel: Option<&AtomicBool>,
+    on_progress: impl Fn(PartitionProgress) + Sync,
+) -> Result<Option<Report>> {
+    check_cancel(cancel)?;
     let (header, step) = match journal::read(dev)? {
         State::Empty => return Ok(None),
         State::Pending(header, step) => (header, Some(step)),
         State::Finished(header) => (header, None),
     };
+    on_progress(PartitionProgress {
+        stage: PartitionStage::Survey,
+        done: 0,
+        total: 1,
+        detail: "Verifying partition journal".into(),
+    });
     verify_card(dev, &header.plan, header.phase, step.as_ref())?;
+    on_progress(PartitionProgress {
+        stage: PartitionStage::Survey,
+        done: 1,
+        total: 1,
+        detail: "Partition journal verified".into(),
+    });
     let mut seq = header.seq + 1;
     if let Some(step) = step {
         let geo = geometry(dev, &header.plan)?;
@@ -71,11 +143,15 @@ pub fn resume<D: Device>(dev: &mut D) -> Result<Option<Report>> {
         journal::finish(dev, seq, header.phase, &header.plan)?;
         seq += 1;
     }
-    let mut run = Run::new(&header.plan, seq);
+    let mut run = Run::new(&header.plan, seq, cancel, &on_progress);
     match header.phase {
         Phase::Relocate => run.from(dev, Phase::Relocate)?,
         Phase::Shrink => run.from(dev, Phase::Tables)?,
-        Phase::Tables => journal::clear(dev)?,
+        Phase::Tables => {
+            run.emit(PartitionStage::Commit, 0, 1, "Clearing partition journal");
+            journal::clear(dev)?;
+            run.emit(PartitionStage::Commit, 1, 1, "Partition complete");
+        }
     }
     Ok(Some(run.report(true)))
 }
@@ -205,23 +281,48 @@ fn read_bpb<D: Device>(dev: &mut D, plan: &Plan) -> Result<Bpb> {
 }
 
 impl<'a> Run<'a> {
-    fn new(plan: &'a Plan, seq: u64) -> Run<'a> {
+    fn new(
+        plan: &'a Plan,
+        seq: u64,
+        cancel: Option<&'a AtomicBool>,
+        on_progress: &'a (dyn Fn(PartitionProgress) + Sync),
+    ) -> Run<'a> {
         Run {
             plan,
             seq,
             copier: Copier::default(),
             batches: 0,
+            cancel,
+            on_progress,
         }
+    }
+
+    fn emit(&self, stage: PartitionStage, done: u64, total: u64, detail: impl Into<String>) {
+        (self.on_progress)(PartitionProgress {
+            stage,
+            done,
+            total,
+            detail: detail.into(),
+        });
     }
 
     fn from<D: Device>(&mut self, dev: &mut D, phase: Phase) -> Result<()> {
         if phase == Phase::Relocate {
             self.relocate(dev)?;
+            check_cancel(self.cancel)?;
+            self.emit(PartitionStage::ResizeFat, 0, 1, "Shrinking boot volume");
             self.shrink(dev)?;
+            self.emit(PartitionStage::ResizeFat, 1, 1, "Boot volume shrunk");
         }
+        check_cancel(self.cancel)?;
+        self.emit(PartitionStage::WriteGpt, 0, 1, "Updating partition tables");
         let step = tables::step(dev, self.plan)?;
         self.commit(dev, Phase::Tables, &step)?;
-        journal::clear(dev)
+        self.emit(PartitionStage::WriteGpt, 1, 1, "Partition tables updated");
+        self.emit(PartitionStage::Commit, 0, 1, "Clearing partition journal");
+        journal::clear(dev)?;
+        self.emit(PartitionStage::Commit, 1, 1, "Partition complete");
+        Ok(())
     }
 
     fn commit<D: Device>(&mut self, dev: &mut D, phase: Phase, step: &Step) -> Result<()> {
@@ -253,11 +354,30 @@ impl<'a> Run<'a> {
         if need > have {
             return Err(Error::NoRoom { need, have });
         }
+        let total_bytes = need * fs.bpb.cluster_sectors * SECTOR as u64;
+        self.emit(
+            PartitionStage::RelocateFat,
+            0,
+            total_bytes,
+            format!("Relocating {total_bytes} bytes"),
+        );
         let affected = tree.affected(cut);
         let mut cursor = 0;
         let geo = fs.geometry();
         while let Some(batch) = fat32::relocate::plan(&fs, &tree, &affected, cut, &mut cursor)? {
-            self.copier.copy(dev, &batch.copies)?;
+            check_cancel(self.cancel)?;
+            let on_progress = self.on_progress;
+            self.copier
+                .copy_with_progress(dev, &batch.copies, self.cancel, |copied| {
+                    let done = copied.min(total_bytes);
+                    on_progress(PartitionProgress {
+                        stage: PartitionStage::RelocateFat,
+                        done,
+                        total: total_bytes,
+                        detail: format!("Relocated {done}/{total_bytes} bytes"),
+                    });
+                })?;
+            check_cancel(self.cancel)?;
             journal::commit(dev, self.seq, Phase::Relocate, self.plan, &batch.step)?;
             self.seq += 1;
             apply(dev, &geo, &batch.step)?;
@@ -269,6 +389,12 @@ impl<'a> Run<'a> {
         if (cut..fs.cluster_end()).any(|c| fs.is_used(c)) {
             return Err(Error::Damaged("clusters past the cut are still in use".into()));
         }
+        self.emit(
+            PartitionStage::RelocateFat,
+            total_bytes,
+            total_bytes,
+            format!("Relocated {total_bytes}/{total_bytes} bytes"),
+        );
         Ok(())
     }
 
@@ -290,10 +416,18 @@ impl<'a> Run<'a> {
         if need > have {
             return Err(Error::NoRoom { need, have });
         }
+        let total_bytes = need * fs.vbr.cluster_bytes();
+        self.emit(
+            PartitionStage::RelocateFat,
+            0,
+            total_bytes,
+            format!("Relocating {total_bytes} bytes"),
+        );
         let affected = tree.affected(cut);
         let geo = fs.geometry();
         let mut convert_cursor = 0;
         while let Some(batch) = exfat::relocate::plan_convert(&fs, &tree, &affected, &mut convert_cursor)? {
+            check_cancel(self.cancel)?;
             journal::commit(dev, self.seq, Phase::Relocate, self.plan, &batch.step)?;
             self.seq += 1;
             apply(dev, &geo, &batch.step)?;
@@ -304,7 +438,19 @@ impl<'a> Run<'a> {
         }
         let mut move_cursor = 0;
         while let Some(batch) = exfat::relocate::plan_move(&fs, &tree, &affected, cut, &mut move_cursor)? {
-            self.copier.copy(dev, &batch.copies)?;
+            check_cancel(self.cancel)?;
+            let on_progress = self.on_progress;
+            self.copier
+                .copy_with_progress(dev, &batch.copies, self.cancel, |copied| {
+                    let done = copied.min(total_bytes);
+                    on_progress(PartitionProgress {
+                        stage: PartitionStage::RelocateFat,
+                        done,
+                        total: total_bytes,
+                        detail: format!("Relocated {done}/{total_bytes} bytes"),
+                    });
+                })?;
+            check_cancel(self.cancel)?;
             journal::commit(dev, self.seq, Phase::Relocate, self.plan, &batch.step)?;
             self.seq += 1;
             apply(dev, &geo, &batch.step)?;
@@ -316,6 +462,12 @@ impl<'a> Run<'a> {
         if (cut..fs.cluster_end()).any(|c| fs.is_used(c)) {
             return Err(Error::Damaged("clusters past the cut are still in use".into()));
         }
+        self.emit(
+            PartitionStage::RelocateFat,
+            total_bytes,
+            total_bytes,
+            format!("Relocated {total_bytes}/{total_bytes} bytes"),
+        );
         Ok(())
     }
 

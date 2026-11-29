@@ -20,7 +20,7 @@ use crate::asset::{UnpackedSeedAsset, parse_stack_key_hex, read_seed_asset_manif
 use crate::error::{Result, SeedError};
 use crate::ffi::{DirectpackArgs, NativeBucketArgs, alloc_scope, directpack, init_runtime, native_bucket};
 use crate::fsutil::{collect_sorted_files, sha256_file};
-use crate::pipeline::build_thread_pool;
+use crate::pipeline::build_seed_thread_pool;
 
 const SMOKE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -83,7 +83,7 @@ pub fn run_seed_repro_smoke(seed_tar: &Path, work_dir: &Path, threads: Option<us
     let smoke_corpus = work_dir.join("smoke_corpus.log");
     write_lines(&smoke_corpus, &filtered)?;
 
-    let pool = build_thread_pool(threads)?;
+    let pool = build_seed_thread_pool(threads)?;
     let scope = alloc_scope();
     let cancel = AtomicBool::new(false);
 

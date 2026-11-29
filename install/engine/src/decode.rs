@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use sha2::{Digest, Sha256};
 use switch_catalog::{Container, Member, Role};
@@ -23,6 +25,7 @@ pub fn prepare_local_disk_override(
     role: Role,
     progress: &mut EngineProgress<'_>,
 ) -> Result<PathBuf> {
+    progress.check_cancel()?;
     let mut file = File::open(path).map_err(|e| EngineError::io_path(path, e))?;
     let sniffed = switch_ipsw::sniff(&mut file).map_err(|e| EngineError::io_path(path, e))?;
     if sniffed == Some(Container::Udif) && container_kind == Container::Udif {
@@ -68,7 +71,13 @@ pub fn unwrap_udif_to_path(file: File, member: &Member, final_path: &Path) -> Re
     fs::rename(&tmp, final_path).map_err(|e| EngineError::io_path(final_path, e))
 }
 
-pub fn extract_ipsw_span(ipsw_path: &Path, member: &Member, dest: &Path) -> Result<()> {
+pub fn extract_ipsw_span(
+    ipsw_path: &Path,
+    member: &Member,
+    dest: &Path,
+    cancel: &AtomicBool,
+    on_bytes: impl Fn(u64),
+) -> Result<()> {
     let mut src = File::open(ipsw_path).map_err(|e| EngineError::io_path(ipsw_path, e))?;
     src.seek(SeekFrom::Start(member.offset))
         .map_err(|e| EngineError::io_path(ipsw_path, e))?;
@@ -76,14 +85,22 @@ pub fn extract_ipsw_span(ipsw_path: &Path, member: &Member, dest: &Path) -> Resu
     let mut out = BufWriter::with_capacity(4 << 20, File::create(&tmp).map_err(|e| EngineError::io_path(&tmp, e))?);
     let mut hasher = Sha256::new();
     let mut remaining = member.stored_size;
+    let mut copied = 0u64;
     let mut buf = vec![0u8; 4 << 20];
     while remaining > 0 {
+        if cancel.load(Ordering::Acquire) {
+            drop(out);
+            let _ = fs::remove_file(&tmp);
+            return Err(EngineError::Cancelled);
+        }
         let take = buf.len().min(remaining as usize);
         src.read_exact(&mut buf[..take])
             .map_err(|e| EngineError::io_path(ipsw_path, e))?;
         hasher.update(&buf[..take]);
         out.write_all(&buf[..take]).map_err(|e| EngineError::io_path(&tmp, e))?;
         remaining -= take as u64;
+        copied += take as u64;
+        on_bytes(copied);
     }
     out.flush().map_err(|e| EngineError::io_path(&tmp, e))?;
     drop(out);
@@ -100,44 +117,72 @@ pub fn extract_ipsw_span(ipsw_path: &Path, member: &Member, dest: &Path) -> Resu
     fs::rename(&tmp, dest).map_err(|e| EngineError::io_path(dest, e))
 }
 
-pub fn decode_stored_to_file(
+#[allow(clippy::too_many_arguments)]
+pub fn decode_stored_to_file_parallel(
     stored_path: &Path,
     member: &Member,
     out_path: &Path,
-    fcs_pem_cache: &mut BTreeMap<String, Vec<u8>>,
-    progress: &mut EngineProgress<'_>,
+    fcs_pem_cache: &Mutex<BTreeMap<String, Vec<u8>>>,
+    blocking_client: &reqwest::blocking::Client,
+    cancel: &AtomicBool,
+    on_log: &(dyn Fn(String) + Send + Sync),
+    on_bytes: impl Fn(u64, u64) + Send + Sync,
 ) -> Result<()> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(EngineError::Cancelled);
+    }
     if member.aea.is_some() {
         let archive_file = File::open(stored_path).map_err(|e| EngineError::io_path(stored_path, e))?;
         let out_file = File::create(out_path).map_err(|e| EngineError::io_path(out_path, e))?;
         let writer = BufWriter::with_capacity(4 << 20, out_file);
-        switch_aea::decrypt_member_with_key_fetch(
+        let res = switch_aea::decrypt_member_with_key_fetch_and_progress(
             archive_file,
             member,
             |url| {
-                if let Some(cached) = fcs_pem_cache.get(url) {
+                if let Ok(cache) = fcs_pem_cache.lock()
+                    && let Some(cached) = cache.get(url)
+                {
                     return Ok(cached.clone());
                 }
-                progress.log(format!("Fetching Apple AEA key from {url}"));
-                let pem = switch_aea::fetch_fcs_key_pem(url)?;
-                fcs_pem_cache.insert(url.to_owned(), pem.clone());
+                on_log(format!("Fetching Apple AEA key from {url}"));
+                let pem = switch_aea::fetch_fcs_key_pem_with_client(blocking_client, url)?;
+                if let Ok(mut cache) = fcs_pem_cache.lock() {
+                    cache.insert(url.to_owned(), pem.clone());
+                }
                 Ok(pem)
             },
             writer,
-            |_done| {},
-        )?;
-        progress.step_progress(
-            "prepare",
-            member.content_size(),
-            Some(member.content_size()),
-            Some(format!("Decrypted {}", member.file_name())),
-            true,
+            cancel,
+            on_bytes,
         );
-        return Ok(());
+        return match res {
+            Ok(_) => Ok(()),
+            Err(switch_aea::Error::Cancelled) => {
+                let _ = fs::remove_file(out_path);
+                Err(EngineError::Cancelled)
+            }
+            Err(e) => {
+                let _ = fs::remove_file(out_path);
+                Err(EngineError::Aea(e))
+            }
+        };
     }
+
     let stored = File::open(stored_path).map_err(|e| EngineError::io_path(stored_path, e))?;
     let out = File::create(out_path).map_err(|e| EngineError::io_path(out_path, e))?;
     let mut writer = BufWriter::with_capacity(4 << 20, out);
-    switch_ipsw::extract(BufReader::new(stored), member, &mut writer)?;
-    writer.flush().map_err(|e| EngineError::io_path(out_path, e))
+    let res = switch_ipsw::extract_with_progress(BufReader::new(stored), member, &mut writer, cancel, on_bytes);
+    match res {
+        Ok(_) => writer.flush().map_err(|e| EngineError::io_path(out_path, e)),
+        Err(switch_ipsw::Error::Cancelled) => {
+            drop(writer);
+            let _ = fs::remove_file(out_path);
+            Err(EngineError::Cancelled)
+        }
+        Err(e) => {
+            drop(writer);
+            let _ = fs::remove_file(out_path);
+            Err(EngineError::Ipsw(e))
+        }
+    }
 }

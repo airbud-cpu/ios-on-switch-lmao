@@ -7,14 +7,19 @@ mod pipeline;
 mod segment;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_progress;
 mod wkms;
 
 pub use index::{Index, Segment};
 pub use key::key_value;
-pub use pipeline::{decrypt, decrypt_member, decrypt_member_with_key_fetch};
+pub use pipeline::{
+    decrypt, decrypt_member, decrypt_member_with_key_fetch, decrypt_member_with_key_fetch_and_progress,
+    decrypt_member_with_progress, decrypt_to_file_with_progress, decrypt_with_progress,
+};
 pub use wkms::{
-    AuthData, fetch_fcs_key_pem, parse_auth_fields, read_auth_data, unwrap_key, unwrap_member_key,
-    unwrap_member_key_with, validate_fcs_url,
+    AuthData, fetch_fcs_key_pem, fetch_fcs_key_pem_with_client, parse_auth_fields, read_auth_data, unwrap_key,
+    unwrap_member_key, unwrap_member_key_with, validate_fcs_url,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -47,6 +52,8 @@ pub enum Error {
     Length { got: u64, expected: u64 },
     #[error("the output's SHA-256 is {got}, not the pinned {expected}")]
     Content { got: String, expected: String },
+    #[error("cancelled")]
+    Cancelled,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

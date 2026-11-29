@@ -22,7 +22,9 @@ pub mod target;
 pub mod tree;
 pub mod volume;
 
-pub use commit::{Phase, PhaseStats, write, write_until};
+pub use commit::{
+    Phase, PhaseStats, WriteProgress, write, write_until, write_until_with_progress, write_with_progress,
+};
 pub use content::{Content, Fill, Sequential, SourceExtent};
 pub use copy::{Copied, copy_subtree};
 pub use plan::{Plan, Summary, plan};
@@ -51,6 +53,8 @@ pub enum WriteError {
     Spec(String),
     #[error("no room for {0} more blocks")]
     Full(u64),
+    #[error("cancelled")]
+    Cancelled,
 }
 
 #[cfg(test)]

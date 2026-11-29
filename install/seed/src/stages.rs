@@ -15,8 +15,8 @@ use crate::asset::UnpackedSeedAsset;
 use crate::error::{Result, SeedError};
 use crate::ffi::{DirectpackArgs, NativeBucketArgs, directpack, native_bucket};
 use crate::fsutil::{
-    FileDigest, OutputStamp, check_cancel, collect_inventory, replace_dir_atomic, replace_file_atomic, sha256_file,
-    unique_temp_sibling, verify_inventory,
+    FileDigest, OutputStamp, check_cancel, collect_inventory, collect_inventory_in_pool, replace_dir_atomic,
+    replace_file_atomic, sha256_file, unique_temp_sibling, verify_inventory, verify_inventory_in_pool,
 };
 use crate::pipeline::SeedOptions;
 
@@ -43,7 +43,7 @@ where
         && let Ok(text) = fs::read_to_string(&pack_stamp)
         && let Ok(stamp) = serde_json::from_str::<OutputStamp>(&text)
         && stamp.files.contains_key("pack.bin")
-        && verify_inventory(&out_dir, &stamp.files)
+        && verify_inventory_in_pool(pool, &out_dir, &stamp.files)
     {
         on_progress(
             "pack",
@@ -260,7 +260,7 @@ where
         && let Ok(text) = fs::read_to_string(&native_stamp)
         && let Ok(stamp) = serde_json::from_str::<OutputStamp>(&text)
         && stamp.files.contains_key(&format!("{rec_dir_name}/index"))
-        && verify_inventory(&native_out, &stamp.files)
+        && verify_inventory_in_pool(pool, &native_out, &stamp.files)
     {
         on_progress(
             "native",
@@ -318,7 +318,7 @@ where
         on_progress("native_plan", 1, 1, "Native shader buckets planned");
     }
 
-    populate_store_data_links(&store_json, &crawl_dir.join("data"))?;
+    populate_store_data_links(pool, &store_json, &crawl_dir.join("data"))?;
 
     let nb_root = run_dir.join(format!("native_buckets_{}", opts.native_buckets));
     fs::create_dir_all(&nb_root).map_err(|e| SeedError::io_path(&nb_root, e))?;
@@ -368,7 +368,7 @@ where
         pack_native_seed(&stamped_dir, &tmp_native)?;
         check_cancel(cancel)?;
         Ok(OutputStamp {
-            files: collect_inventory(&tmp_native)?,
+            files: collect_inventory_in_pool(pool, &tmp_native)?,
         })
     })();
     let _ = fs::remove_dir_all(&stamped_dir);
@@ -391,35 +391,40 @@ where
     Ok(native_out)
 }
 
-fn populate_store_data_links(store_json: &Path, data_dir: &Path) -> Result<()> {
+pub(crate) fn populate_store_data_links(pool: &rayon::ThreadPool, store_json: &Path, data_dir: &Path) -> Result<()> {
     let text = fs::read_to_string(store_json).map_err(|e| SeedError::io_path(store_json, e))?;
     let by_sha: BTreeMap<String, String> = serde_json::from_str(&text)?;
-    fs::create_dir_all(data_dir).map_err(|e| SeedError::io_path(data_dir, e))?;
-    for (sha, src_str) in by_sha {
+    let entries: Vec<(String, String)> = by_sha.into_iter().collect();
+    for (sha, _) in &entries {
         if sha.len() != 64 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             return Err(SeedError::Asset(format!("invalid store.json sha256 {sha:?}")));
         }
-        let dest = data_dir.join(format!("{sha}.metallib"));
-        if dest.is_file() && sha256_file(&dest).is_ok_and(|(_, d)| hex::encode(d) == sha) {
-            continue;
-        }
-        let src = Path::new(&src_str);
-        if dest.exists() {
-            let _ = fs::remove_file(&dest);
-        }
-        if fs::hard_link(src, &dest).is_err() {
-            let tmp = unique_temp_sibling(&dest, "metallib");
-            if let Err(err) = fs::copy(src, &tmp) {
-                let _ = fs::remove_file(&tmp);
-                return Err(SeedError::io_path(&dest, err));
-            }
-            if let Err(err) = replace_file_atomic(&tmp, &dest) {
-                let _ = fs::remove_file(&tmp);
-                return Err(err);
-            }
-        }
     }
-    Ok(())
+    fs::create_dir_all(data_dir).map_err(|e| SeedError::io_path(data_dir, e))?;
+    pool.install(|| {
+        entries.par_iter().try_for_each(|(sha, src_str)| -> Result<()> {
+            let dest = data_dir.join(format!("{sha}.metallib"));
+            if dest.is_file() && sha256_file(&dest).is_ok_and(|(_, d)| hex::encode(d) == *sha) {
+                return Ok(());
+            }
+            let src = Path::new(src_str);
+            if dest.exists() {
+                let _ = fs::remove_file(&dest);
+            }
+            if fs::hard_link(src, &dest).is_err() {
+                let tmp = unique_temp_sibling(&dest, "metallib");
+                if let Err(err) = fs::copy(src, &tmp) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(SeedError::io_path(&dest, err));
+                }
+                if let Err(err) = replace_file_atomic(&tmp, &dest) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err);
+                }
+            }
+            Ok(())
+        })
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -45,5 +45,9 @@ pub enum Error {
     #[error("writing: {0}")]
     Write(#[source] io::Error),
     #[error(transparent)]
+    Fetch(#[from] switch_fetch::Error),
+    #[error("cancelled")]
+    Cancelled,
+    #[error(transparent)]
     Io(#[from] io::Error),
 }

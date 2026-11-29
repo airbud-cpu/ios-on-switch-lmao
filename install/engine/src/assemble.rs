@@ -4,11 +4,12 @@ use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use switch_apfs_format::io::FileSource;
 use switch_apfs_names::UnicodeVersion;
 use switch_apfs_read::Fs;
-use switch_apfs_seal::{SealOptions, seal_fill};
+use switch_apfs_seal::{SealError, SealOptions, SealProgress, seal_fill_with_progress};
 use switch_apfs_write::{Tree, VolumeSpec};
 use switch_catalog::{Build, Role};
 use switch_image::{
@@ -27,7 +28,7 @@ use crate::error::{EngineError, Result};
 use crate::fetch::{PreparedAssets, PreparedMembers};
 use crate::gpu_seed::{LoadedGpu, PreparedSeed, stage_gpu_and_seed};
 use crate::pretranslate::PreparedDeltas;
-use crate::progress::EngineProgress;
+use crate::progress::{EngineProgress, ProgressUnit};
 use crate::{DATA_VOLUME_UUID_STR, LocalInputs, PREBOOT_VOLUME_UUID_STR};
 
 const OVERLAY_HELPER_REL: &str = "usr/libexec/switch-bootstrap";
@@ -74,34 +75,115 @@ pub fn assemble_volumes(input: AssembleInput<'_>, progress: &mut EngineProgress<
     let unicode = unicode_for_build(build);
     let data_uuid = parse_uuid(DATA_VOLUME_UUID_STR)?;
     let preboot_uuid = parse_uuid(PREBOOT_VOLUME_UUID_STR)?;
+    let cancel_arc = progress.active_cancel_arc();
 
-    progress.log("Seeding Switch-iOS-Data from System /private/var");
-    let mut data_tree = seed_data(system_fs)?.tree;
+    // Run Preboot cryptex sealing in parallel with Data volume tree construction (Data uses `&system_fs` on this thread).
+    let preboot_logs = std::sync::Mutex::new(Vec::<String>::new());
+    let (data_res, preboot_res) = std::thread::scope(|scope| {
+        let preboot_logs_ref = &preboot_logs;
+        let preboot_handle = scope.spawn(move || {
+            assemble_preboot_parallel(build, members, deltas, time_ns, &cancel_arc, |msg| {
+                if let Ok(mut g) = preboot_logs_ref.lock() {
+                    g.push(msg);
+                }
+            })
+        });
 
-    if let Some(deltas) = deltas {
-        apply_os_pretranslation(&mut data_tree, system_fs, &deltas.os_dir, progress)?;
+        let data_result = (|| -> Result<Tree> {
+            progress.log("Seeding Switch-iOS-Data from System /private/var");
+            progress.step_progress_rich(
+                "assemble",
+                ProgressUnit::Items,
+                0,
+                Some(5),
+                Some("Building Data & Preboot volumes".to_owned()),
+                Some("Seeding /private/var".to_owned()),
+                true,
+            );
+            let mut data_tree = seed_data(system_fs)?.tree;
+
+            if let Some(deltas) = deltas {
+                apply_os_pretranslation(&mut data_tree, system_fs, &deltas.os_dir, progress)?;
+            }
+            progress.check_cancel()?;
+            progress.step_progress_rich(
+                "assemble",
+                ProgressUnit::Items,
+                1,
+                Some(5),
+                Some("Building Data & Preboot volumes".to_owned()),
+                Some("Applying overlay and system apps".to_owned()),
+                true,
+            );
+
+            let overlay_helper = apply_overlay_and_apps(&mut data_tree, build, local, assets, boot, progress)?;
+            progress.check_cancel()?;
+            progress.step_progress_rich(
+                "assemble",
+                ProgressUnit::Items,
+                2,
+                Some(5),
+                Some("Building Data & Preboot volumes".to_owned()),
+                Some("Staging bootstrap archive".to_owned()),
+                true,
+            );
+
+            apply_bootstrap(
+                &mut data_tree,
+                build,
+                local,
+                assets,
+                boot,
+                overlay_helper.as_deref(),
+                progress,
+            )?;
+            progress.check_cancel()?;
+            progress.step_progress_rich(
+                "assemble",
+                ProgressUnit::Items,
+                3,
+                Some(5),
+                Some("Building Data & Preboot volumes".to_owned()),
+                Some("Staging GPU driver and shader seed".to_owned()),
+                true,
+            );
+
+            stage_gpu_and_seed(&mut data_tree, system_fs, input.gpu, input.seed, progress)?;
+            progress.check_cancel()?;
+            progress.step_progress_rich(
+                "assemble",
+                ProgressUnit::Items,
+                4,
+                Some(5),
+                Some("Sealing Preboot cryptexes".to_owned()),
+                Some("Waiting for cryptex sealing".to_owned()),
+                true,
+            );
+            Ok(data_tree)
+        })();
+
+        let preboot_result = preboot_handle
+            .join()
+            .unwrap_or_else(|_| Err(EngineError::Config("preboot assembly thread panicked".into())));
+        (data_result, preboot_result)
+    });
+    if let Ok(logs) = preboot_logs.into_inner() {
+        for msg in logs {
+            progress.log(msg);
+        }
     }
-    progress.check_cancel()?;
 
-    let overlay_helper = apply_overlay_and_apps(&mut data_tree, build, local, assets, boot, progress)?;
-    progress.check_cancel()?;
-
-    apply_bootstrap(
-        &mut data_tree,
-        build,
-        local,
-        assets,
-        boot,
-        overlay_helper.as_deref(),
-        progress,
-    )?;
-    progress.check_cancel()?;
-
-    stage_gpu_and_seed(&mut data_tree, system_fs, input.gpu, input.seed, progress)?;
-    progress.check_cancel()?;
-
-    progress.log("Planning Switch-iOS-Preboot cryptexes");
-    let preboot_tree = assemble_preboot(build, members, deltas, time_ns, progress)?;
+    let data_tree = data_res?;
+    let preboot_tree = preboot_res?;
+    progress.step_progress_rich(
+        "assemble",
+        ProgressUnit::Items,
+        5,
+        Some(5),
+        Some("Volumes assembled".to_owned()),
+        Some("Data and Preboot trees ready".to_owned()),
+        true,
+    );
 
     let data_spec = data_volume_spec(&DataVolumeParams::new(data_uuid, DEFAULT_DATA_NAME, unicode));
     let preboot_spec = preboot_volume_spec(&PrebootVolumeParams::new(preboot_uuid, DEFAULT_PREBOOT_NAME, unicode));
@@ -296,35 +378,25 @@ fn apply_bootstrap(
     Ok(())
 }
 
-fn assemble_preboot(
+fn assemble_preboot_parallel<L>(
     build: &Build,
     members: &PreparedMembers,
     deltas: Option<&PreparedDeltas>,
     time_ns: u64,
-    progress: &mut EngineProgress<'_>,
-) -> Result<Tree> {
+    cancel: &AtomicBool,
+    on_log: L,
+) -> Result<Tree>
+where
+    L: Fn(String) + Sync,
+{
     let vols = &build.record.volumes;
-    let specs = [
-        (
-            Role::SystemCryptex,
-            "system_cryptex",
-            &members.system_cryptex,
-            &vols.system_cryptex_uuid,
-            &vols.system_cryptex_image,
-            deltas.map(|d| d.system_cryptex_dir.as_path()),
-        ),
-        (
-            Role::AppCryptex,
-            "app_cryptex",
-            &members.app_cryptex,
-            &vols.app_cryptex_uuid,
-            &vols.app_cryptex_image,
-            deltas.map(|d| d.app_cryptex_dir.as_path()),
-        ),
-    ];
-
-    let mut images = Vec::with_capacity(2);
-    for (role, delta_name, path, uuid_str, stage_path, delta_dir) in specs {
+    let build_one = |role: Role,
+                     delta_name: &str,
+                     path: &Path,
+                     uuid_str: &str,
+                     stage_path: &str,
+                     delta_dir: Option<&Path>|
+     -> Result<CryptexImage> {
         let name = staging_name(stage_path)?.to_owned();
         let content = if let Some(delta_dir) = delta_dir {
             let manifest_path = delta_dir.join(format!("{delta_name}.manifest.json"));
@@ -332,8 +404,12 @@ fn assemble_preboot(
             let src = Arc::new(FileSource::open(path, 0).map_err(|e| EngineError::io_path(path, e))?);
             let opts = SealOptions::new(parse_uuid(uuid_str)?, time_ns);
             // Stream sealed cryptex directly into Preboot's extent without writing a temporary cryptex file.
-            let fill = seal_fill(src, &replacements, &opts)?;
-            progress.log(format!(
+            let fill = seal_fill_with_progress(src, &replacements, &opts, Some(cancel), |_p: SealProgress| {})
+                .map_err(|e| match e {
+                    SealError::Cancelled => EngineError::Cancelled,
+                    other => EngineError::ApfsSeal(other),
+                })?;
+            on_log(format!(
                 "Planned sealed {delta_name} ({name}): {} bytes ({} replacements)",
                 fill.exact_size(),
                 replacements.len()
@@ -344,14 +420,38 @@ fn assemble_preboot(
             }
         } else {
             let expected = build.container(role).map(|(_, pins)| pins.sha256.0);
-            progress.log(format!("Staging verbatim {delta_name} ({name})"));
+            on_log(format!("Staging verbatim {delta_name} ({name})"));
             CryptexContent::File {
-                path: path.clone(),
+                path: path.to_path_buf(),
                 expected_sha256: expected,
             }
         };
-        images.push(CryptexImage { name, content });
-    }
+        Ok(CryptexImage { name, content })
+    };
 
+    let (sys_res, app_res) = rayon::join(
+        || {
+            build_one(
+                Role::SystemCryptex,
+                "system_cryptex",
+                &members.system_cryptex,
+                &vols.system_cryptex_uuid,
+                &vols.system_cryptex_image,
+                deltas.map(|d| d.system_cryptex_dir.as_path()),
+            )
+        },
+        || {
+            build_one(
+                Role::AppCryptex,
+                "app_cryptex",
+                &members.app_cryptex,
+                &vols.app_cryptex_uuid,
+                &vols.app_cryptex_image,
+                deltas.map(|d| d.app_cryptex_dir.as_path()),
+            )
+        },
+    );
+
+    let images = vec![sys_res?, app_res?];
     Ok(build_preboot(&images)?)
 }

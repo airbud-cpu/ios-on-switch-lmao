@@ -173,7 +173,7 @@ pub fn validate_fcs_url(raw: &str) -> Result<Url> {
 }
 
 pub fn fetch_fcs_key_pem(url: &str) -> Result<Vec<u8>> {
-    let parsed = validate_fcs_url(url)?;
+    validate_fcs_url(url)?;
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
         .timeout(HTTP_TIMEOUT)
@@ -183,6 +183,11 @@ pub fn fetch_fcs_key_pem(url: &str) -> Result<Vec<u8>> {
             url: url.to_owned(),
             reason: e.to_string(),
         })?;
+    fetch_fcs_key_pem_with_client(&client, url)
+}
+
+pub fn fetch_fcs_key_pem_with_client(client: &reqwest::blocking::Client, url: &str) -> Result<Vec<u8>> {
+    let parsed = validate_fcs_url(url)?;
     let response = client
         .get(parsed)
         .send()

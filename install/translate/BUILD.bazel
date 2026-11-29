@@ -101,6 +101,7 @@ _SRCS = [
     "mmap.rs",
     "output.rs",
     "plan.rs",
+    "progress.rs",
     "role.rs",
     "trust.rs",
     "volume.rs",

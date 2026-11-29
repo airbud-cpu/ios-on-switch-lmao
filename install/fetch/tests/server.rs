@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -13,6 +13,10 @@ pub enum Mode {
     Normal,
     /// 200 with the whole file, whatever the Range.
     IgnoreRange,
+    /// 501 when Range is sent, 200 when no Range is sent.
+    RefuseRange501,
+    /// Fixed HTTP status with empty body.
+    Status(u16),
     /// A 206 whose Content-Range is one byte off.
     ShiftRange,
     /// Declares the full length, sends this many bytes, then closes.
@@ -21,6 +25,11 @@ pub enum Mode {
     CloseAfter(usize),
     /// Declares the full length, sends this many bytes, then hangs.
     StallAfter(usize),
+    /// Streams in `chunk`-byte pieces with `delay` between pieces.
+    SlowChunks {
+        chunk: usize,
+        delay: Duration,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +42,7 @@ pub struct Request {
 struct Shared {
     files: HashMap<String, Vec<u8>>,
     mode: Option<Mode>,
+    queued: VecDeque<Mode>,
     log: Vec<Request>,
 }
 
@@ -68,6 +78,11 @@ impl Server {
 
     pub fn set_mode(&self, mode: Mode) {
         self.shared.lock().unwrap().mode = Some(mode);
+    }
+
+    #[allow(dead_code)]
+    pub fn queue_modes(&self, modes: impl IntoIterator<Item = Mode>) {
+        self.shared.lock().unwrap().queued.extend(modes);
     }
 
     pub fn requests(&self) -> Vec<Request> {
@@ -117,12 +132,22 @@ fn serve(stream: TcpStream, shared: &Mutex<Shared>) {
             path: path.clone(),
             range,
         });
-        (shared.files.get(&path).cloned(), shared.mode.unwrap_or(Mode::Normal))
+        let mode = shared.queued.pop_front().or(shared.mode).unwrap_or(Mode::Normal);
+        (shared.files.get(&path).cloned(), mode)
     };
     respond(stream, body, range, mode);
 }
 
 fn respond(mut stream: TcpStream, body: Option<Vec<u8>>, range: Option<(u64, Option<u64>)>, mode: Mode) {
+    if let Mode::Status(code) = mode {
+        let _ = stream
+            .write_all(format!("HTTP/1.1 {code} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes());
+        return;
+    }
+    if mode == Mode::RefuseRange501 && range.is_some() {
+        let _ = stream.write_all(b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
     let Some(body) = body else {
         let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
@@ -130,7 +155,7 @@ fn respond(mut stream: TcpStream, body: Option<Vec<u8>>, range: Option<(u64, Opt
     let total = body.len() as u64;
     let mut head = String::new();
     let (first, last) = match range {
-        Some((first, last)) if mode != Mode::IgnoreRange => {
+        Some((first, last)) if mode != Mode::IgnoreRange && mode != Mode::RefuseRange501 => {
             let last = last.unwrap_or(total - 1).min(total - 1);
             let shift = u64::from(mode == Mode::ShiftRange);
             head.push_str("HTTP/1.1 206 Partial Content\r\n");
@@ -151,6 +176,18 @@ fn respond(mut stream: TcpStream, body: Option<Vec<u8>>, range: Option<(u64, Opt
         head.push_str(&format!("Content-Length: {}\r\n", slice.len()));
     }
     head.push_str("Connection: close\r\n\r\n");
+    if let Mode::SlowChunks { chunk, delay } = mode {
+        if stream.write_all(head.as_bytes()).is_err() {
+            return;
+        }
+        for piece in slice.chunks(chunk.max(1)) {
+            if stream.write_all(piece).is_err() || stream.flush().is_err() {
+                return;
+            }
+            thread::sleep(delay);
+        }
+        return;
+    }
     let sent = match mode {
         Mode::CutAfter(n) | Mode::CloseAfter(n) | Mode::StallAfter(n) => &slice[..n.min(slice.len())],
         _ => slice,

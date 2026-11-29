@@ -16,10 +16,10 @@ use crate::{
     validate_fcs_url,
 };
 
-const KEY: [u8; 32] = [0x5a; 32];
-const TEST_FCS_URL: &str = "https://wkms-public.apple.com/fcs-keys/test-vector";
+pub(crate) const KEY: [u8; 32] = [0x5a; 32];
+pub(crate) const TEST_FCS_URL: &str = "https://wkms-public.apple.com/fcs-keys/test-vector";
 // Standard RFC 6979 P-256 test private scalar (non-secret).
-const TEST_PKCS8_PEM: &[u8] = b"-----BEGIN PRIVATE KEY-----\n\
+pub(crate) const TEST_PKCS8_PEM: &[u8] = b"-----BEGIN PRIVATE KEY-----\n\
 MEECAQAwEwYHKoZIzj0CAQYIKoZIzj0DAQcEJzAlAgEBBCDJr6nYRbp1FmtcIVdn\n\
 sdaTTlDD2zbomxJ7imIrEg9nIQ==\n\
 -----END PRIVATE KEY-----\n";
@@ -30,16 +30,16 @@ const TEST_PKCS8_DER_B64: &str =
     "MEECAQAwEwYHKoZIzj0CAQYIKoZIzj0DAQcEJzAlAgEBBCDJr6nYRbp1FmtcIVdnsdaTTlDD2zbomxJ7imIrEg9nIQ==";
 const RUN: usize = 16 << 10;
 // Nine 1 MiB segments and a 1,792-byte compressible tail, which LZFSE writes as an LZVN (bvxn) block.
-const SIZE: usize = (9 << 20) + 1792;
+pub(crate) const SIZE: usize = (9 << 20) + 1792;
 
-struct Case {
+pub(crate) struct Case {
     _dir: TempDir,
-    input: Vec<u8>,
-    archive: PathBuf,
+    pub(crate) input: Vec<u8>,
+    pub(crate) archive: PathBuf,
 }
 
 // Alternate 16 KiB runs of incompressible and compressible bytes, so some segments are stored as they are.
-fn mixed(len: usize) -> Vec<u8> {
+pub(crate) fn mixed(len: usize) -> Vec<u8> {
     let text: Vec<u8> = (0..)
         .flat_map(|i| format!("line {i} of a compressible run\n").into_bytes())
         .take(RUN)
@@ -65,7 +65,7 @@ fn mixed(len: usize) -> Vec<u8> {
     out
 }
 
-fn encrypt(input: Vec<u8>, options: &[&str]) -> Case {
+pub(crate) fn encrypt(input: Vec<u8>, options: &[&str]) -> Case {
     let dir = match std::env::var_os("TEST_TMPDIR") {
         Some(root) => tempfile::tempdir_in(root),
         None => tempfile::tempdir(),
@@ -97,7 +97,7 @@ fn encrypt(input: Vec<u8>, options: &[&str]) -> Case {
     }
 }
 
-fn sha256(data: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     let mut digest = [0u8; 32];
     digest.copy_from_slice(&Sha256::digest(data));
     digest
@@ -314,7 +314,7 @@ fn progress_reaches_the_raw_size() {
     assert_eq!(last.into_inner(), SIZE as u64);
 }
 
-fn member(case: &Case, raw_size: u64) -> switch_catalog::Member {
+pub(crate) fn member(case: &Case, raw_size: u64) -> switch_catalog::Member {
     let len = fs::metadata(&case.archive).unwrap().len();
     switch_catalog::Member {
         member: "archive.aea".into(),
@@ -358,7 +358,7 @@ fn fcs_response_json(key: &[u8; 32]) -> Vec<u8> {
     .into_bytes()
 }
 
-fn encrypt_with_wkms(input: Vec<u8>) -> Case {
+pub(crate) fn encrypt_with_wkms(input: Vec<u8>) -> Case {
     let response = fcs_response_json(&KEY);
     let url_hex = format!("hex:{}", hex::encode(TEST_FCS_URL.as_bytes()));
     let resp_hex = format!("hex:{}", hex::encode(&response));

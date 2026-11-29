@@ -2,8 +2,7 @@
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 use switch_apfs_read::Fs;
@@ -20,7 +19,7 @@ use switch_seed::{
 use crate::LocalInputs;
 use crate::error::{EngineError, Result};
 use crate::fetch::{PreparedAssets, PreparedMembers, check_asset_matches};
-use crate::progress::EngineProgress;
+use crate::progress::{EngineProgress, ProgressUnit, ThrottledProgress};
 
 const BUNDLE_PLIST_PATH: &str = "ngpu/addons/TegraGM20BMetal.bundle/Info.plist";
 
@@ -185,11 +184,7 @@ fn run_seed_pipeline(
 ) -> Result<SeedOutput> {
     let qc_sha256 = build.record.derived.quartzcore_metallib_sha256.to_string();
     let seed_work = work_dir.join("cache").join(build.build()).join("seed");
-    let cancel_arc = if progress.is_irreversible() {
-        Arc::new(AtomicBool::new(false))
-    } else {
-        progress.cancel_token().into_arc()
-    };
+    let cancel_arc = progress.active_cancel_arc();
     let os_sha = local
         .os_dmg
         .is_none()
@@ -228,30 +223,34 @@ fn run_seed_pipeline(
     };
     let opts = SeedOptions::default();
 
-    let progress_mtx = Mutex::new(progress);
+    let throttled = ThrottledProgress::new(progress);
     let out = build_seed(&inputs, &opts, &cancel_arc, |stage, done, total, detail| {
-        if let Ok(mut p) = progress_mtx.lock() {
-            let force = done == 0 || done == total;
-            p.step_progress(
-                "seed",
-                done as u64,
-                Some(total as u64),
-                Some(format!("{stage}: {detail}")),
-                force,
-            );
-        }
+        let force = done == 0 || done == total;
+        let unit = if stage.contains("compile") || stage.contains("shader") || stage == "seed" {
+            ProgressUnit::Shaders
+        } else {
+            ProgressUnit::Items
+        };
+        throttled.emit(
+            "seed",
+            unit,
+            done as u64,
+            Some(total as u64),
+            Some(stage.to_owned()),
+            Some(detail.to_owned()),
+            force,
+        );
     })
     .map_err(|e| match e {
         SeedError::Cancelled => EngineError::Cancelled,
         other => EngineError::Seed(other),
     })?;
-    if let Ok(mut p) = progress_mtx.lock() {
-        p.log(format!(
-            "Shader seed ready (stack {}, {} staged files)",
-            out.stack_key,
-            out.staged_files.len()
-        ));
-    }
+    drop(throttled);
+    progress.log(format!(
+        "Shader seed ready (stack {}, {} staged files)",
+        out.stack_key,
+        out.staged_files.len()
+    ));
     Ok(out)
 }
 

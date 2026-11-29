@@ -10,6 +10,13 @@ pub fn available_space(path: &Path) -> Result<u64> {
     fs4::available_space(&target).map_err(|e| Error::io(format!("query free space for {}", target.display()), e))
 }
 
+/// Returns the total capacity in bytes of the volume containing `path`
+/// (walking up to the nearest existing ancestor when `path` has not been created yet).
+pub fn total_space(path: &Path) -> Result<u64> {
+    let target = existing_ancestor(path);
+    fs4::total_space(&target).map_err(|e| Error::io(format!("query total space for {}", target.display()), e))
+}
+
 fn existing_ancestor(path: &Path) -> PathBuf {
     let mut cur = path;
     while !cur.exists() {

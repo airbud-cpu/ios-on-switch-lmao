@@ -14,6 +14,7 @@ pub mod write;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use switch_apfs_alloc::GeometryError;
 use switch_apfs_alloc::space::SpaceError;
@@ -68,6 +69,31 @@ pub enum SealError {
     },
     #[error("invalid options: {0}")]
     InvalidSpec(String),
+    #[error("cancelled")]
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SealStage {
+    Plan,
+    HashFiles,
+    SealTree,
+    CopyBlocks,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealProgress {
+    pub stage: SealStage,
+    pub done: u64,
+    pub total: u64,
+    pub detail: String,
+}
+
+pub(crate) fn check_cancel(cancel: Option<&AtomicBool>) -> Result<(), SealError> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(SealError::Cancelled);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -110,6 +136,55 @@ pub fn plan(src: &dyn BlockSource, replacements: &[Replacement], options: &SealO
     layout::build(&cryptex, built_records, resolved.len() as u64, options)
 }
 
+pub fn plan_with_progress(
+    src: &(dyn BlockSource + Sync),
+    replacements: &[Replacement],
+    options: &SealOptions,
+    cancel: Option<&AtomicBool>,
+    on_progress: impl Fn(SealProgress) + Sync,
+) -> Result<SealPlan, SealError> {
+    check_cancel(cancel)?;
+    on_progress(SealProgress {
+        stage: SealStage::Plan,
+        done: 0,
+        total: 1,
+        detail: "Reading source cryptex".into(),
+    });
+    let cryptex = source::SourceCryptex::read(src)?;
+    check_cancel(cancel)?;
+    on_progress(SealProgress {
+        stage: SealStage::Plan,
+        done: 1,
+        total: 1,
+        detail: format!("Read source cryptex ({} inodes)", cryptex.inodes.len()),
+    });
+    let resolved = delta::resolve_with_progress(src, &cryptex, replacements, cancel, &on_progress)?;
+    check_cancel(cancel)?;
+    on_progress(SealProgress {
+        stage: SealStage::SealTree,
+        done: 0,
+        total: 2,
+        detail: "Building filesystem records".into(),
+    });
+    let built_records = records::build(&cryptex, &resolved, options.time_ns)?;
+    check_cancel(cancel)?;
+    on_progress(SealProgress {
+        stage: SealStage::SealTree,
+        done: 1,
+        total: 2,
+        detail: "Sealing APFS B-trees".into(),
+    });
+    let planned = layout::build(&cryptex, built_records, resolved.len() as u64, options)?;
+    check_cancel(cancel)?;
+    on_progress(SealProgress {
+        stage: SealStage::SealTree,
+        done: 2,
+        total: 2,
+        detail: format!("Sealed APFS tree ({} blocks)", planned.exact_blocks()),
+    });
+    Ok(planned)
+}
+
 pub fn seal(
     src: &dyn BlockSource,
     replacements: &[Replacement],
@@ -118,6 +193,19 @@ pub fn seal(
 ) -> Result<SealStats, SealError> {
     let planned = plan(src, replacements, options)?;
     planned.write(src, target)?;
+    Ok(planned.stats().clone())
+}
+
+pub fn seal_with_progress(
+    src: &(dyn BlockSource + Sync),
+    replacements: &[Replacement],
+    options: &SealOptions,
+    target: &mut dyn BlockTarget,
+    cancel: Option<&AtomicBool>,
+    on_progress: impl Fn(SealProgress) + Sync,
+) -> Result<SealStats, SealError> {
+    let planned = plan_with_progress(src, replacements, options, cancel, &on_progress)?;
+    planned.write_with_progress(src, target, cancel, on_progress)?;
     Ok(planned.stats().clone())
 }
 
@@ -173,6 +261,17 @@ pub fn seal_fill(
     options: &SealOptions,
 ) -> Result<SealFill, SealError> {
     let planned = plan(src.as_ref(), replacements, options)?;
+    Ok(SealFill::new(src, planned))
+}
+
+pub fn seal_fill_with_progress(
+    src: Arc<dyn BlockSource + Send + Sync>,
+    replacements: &[Replacement],
+    options: &SealOptions,
+    cancel: Option<&AtomicBool>,
+    on_progress: impl Fn(SealProgress) + Sync,
+) -> Result<SealFill, SealError> {
+    let planned = plan_with_progress(src.as_ref(), replacements, options, cancel, on_progress)?;
     Ok(SealFill::new(src, planned))
 }
 

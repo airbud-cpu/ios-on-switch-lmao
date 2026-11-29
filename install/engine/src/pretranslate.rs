@@ -2,16 +2,20 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use switch_apfs_format::io::FileSource;
 use switch_catalog::{Build, Role as CatalogRole};
 use switch_image::parse_uuid;
-use switch_translate::{CdhashPair, Inputs, Pins, Role as TranslateRole, edits};
+use switch_translate::{
+    CdhashPair, Inputs, Pins, Role as TranslateRole, TranslateProgress, TranslateStage, edits,
+    translate_file_with_progress,
+};
 
 use crate::LocalInputs;
 use crate::error::{EngineError, Result};
 use crate::fetch::PreparedMembers;
-use crate::progress::EngineProgress;
+use crate::progress::{EngineProgress, ProgressUnit, ThrottledProgress};
 
 const DEFAULT_TRANSLATOR_VERSION: &str = "switch_translate";
 const CACHE_LIST_NAME: &str = "a64x-cache-pretranslated.bin";
@@ -59,34 +63,87 @@ pub fn prepare_pretranslated(
         .as_deref()
         .unwrap_or(DEFAULT_TRANSLATOR_VERSION);
     let os_uuid = parse_uuid(&build.record.volumes.os_volume_uuid)?;
+    let cancel_arc = progress.active_cancel_arc();
 
-    let os_dir = ensure_role_delta(
-        TranslateRole::Os,
-        &members.os_container,
-        Some(os_uuid),
-        &decoded_trust.os,
-        &os_edits,
-        &[],
-        translator,
-        &pins,
-        os_override,
-        &cache_root,
-        progress,
-    )?;
+    // OS and AppCryptex are independent; run them concurrently before SystemCryptex consumes both pair sets.
+    let empty_edits = BTreeMap::new();
+    let os_done = AtomicU64::new(0);
+    let os_total = AtomicU64::new(0);
+    let app_done = AtomicU64::new(0);
+    let app_total = AtomicU64::new(0);
+    let throttled = ThrottledProgress::new(progress);
+    let emit_pair = |tp: TranslateProgress, role_is_os: bool| {
+        if role_is_os {
+            os_done.store(tp.done, Ordering::Relaxed);
+            if let Some(t) = tp.total {
+                os_total.store(t, Ordering::Relaxed);
+            }
+        } else {
+            app_done.store(tp.done, Ordering::Relaxed);
+            if let Some(t) = tp.total {
+                app_total.store(t, Ordering::Relaxed);
+            }
+        }
+        let done = os_done
+            .load(Ordering::Relaxed)
+            .saturating_add(app_done.load(Ordering::Relaxed));
+        let total_sum = os_total
+            .load(Ordering::Relaxed)
+            .saturating_add(app_total.load(Ordering::Relaxed));
+        let total = (total_sum > 0).then_some(total_sum.max(done));
+        let force = tp.done == 0 || tp.total.is_some_and(|t| tp.done >= t);
+        throttled.emit(
+            "pretranslate",
+            ProgressUnit::Items,
+            done,
+            total,
+            Some(stage_label(tp.stage).to_owned()),
+            Some(format!("{}: {}", tp.role.name(), tp.detail)),
+            force,
+        );
+    };
 
-    let app_cryptex_dir = ensure_role_delta(
-        TranslateRole::AppCryptex,
-        &members.app_cryptex,
-        None,
-        &decoded_trust.app,
-        &BTreeMap::new(),
-        &[],
-        translator,
-        &pins,
-        app_override,
-        &cache_root,
-        progress,
-    )?;
+    let (os_res, app_res) = rayon::join(
+        || {
+            ensure_role_delta(
+                TranslateRole::Os,
+                &members.os_container,
+                Some(os_uuid),
+                &decoded_trust.os,
+                &os_edits,
+                &[],
+                translator,
+                &pins,
+                os_override,
+                &cache_root,
+                &cancel_arc,
+                &throttled,
+                |tp| emit_pair(tp, true),
+            )
+        },
+        || {
+            ensure_role_delta(
+                TranslateRole::AppCryptex,
+                &members.app_cryptex,
+                None,
+                &decoded_trust.app,
+                &empty_edits,
+                &[],
+                translator,
+                &pins,
+                app_override,
+                &cache_root,
+                &cancel_arc,
+                &throttled,
+                |tp| emit_pair(tp, false),
+            )
+        },
+    );
+    drop(throttled);
+
+    let os_dir = os_res?;
+    let app_cryptex_dir = app_res?;
+    progress.check_cancel()?;
 
     let os_pairs = read_pairs(&os_dir, TranslateRole::Os)?;
     let app_pairs = read_pairs(&app_cryptex_dir, TranslateRole::AppCryptex)?;
@@ -94,19 +151,36 @@ pub fn prepare_pretranslated(
     combined_pairs.extend_from_slice(&os_pairs);
     combined_pairs.extend_from_slice(&app_pairs);
 
-    let system_cryptex_dir = ensure_role_delta(
+    progress.reset_rate();
+    let throttled = ThrottledProgress::new(progress);
+    let sys_res = ensure_role_delta(
         TranslateRole::SystemCryptex,
         &members.system_cryptex,
         None,
         &decoded_trust.system,
-        &BTreeMap::new(),
+        &empty_edits,
         &combined_pairs,
         translator,
         &pins,
         sys_override,
         &cache_root,
-        progress,
-    )?;
+        &cancel_arc,
+        &throttled,
+        |tp| {
+            let force = tp.done == 0 || tp.total.is_some_and(|t| tp.done >= t);
+            throttled.emit(
+                "pretranslate",
+                ProgressUnit::Items,
+                tp.done,
+                tp.total,
+                Some(stage_label(tp.stage).to_owned()),
+                Some(format!("system_cryptex: {}", tp.detail)),
+                force,
+            );
+        },
+    );
+    drop(throttled);
+    let system_cryptex_dir = sys_res?;
 
     Ok(Some(PreparedDeltas {
         os_dir,
@@ -115,8 +189,19 @@ pub fn prepare_pretranslated(
     }))
 }
 
+fn stage_label(stage: TranslateStage) -> &'static str {
+    match stage {
+        TranslateStage::Walk => "Scanning APFS volume",
+        TranslateStage::Macho => "Translating Mach-O binaries",
+        TranslateStage::CacheMap => "Mapping dyld shared cache",
+        TranslateStage::CachePlan => "Planning shared cache patches",
+        TranslateStage::CacheApply => "Rewriting dyld shared cache",
+        TranslateStage::Finalize => "Finalizing pretranslation delta",
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn ensure_role_delta(
+fn ensure_role_delta<P>(
     role: TranslateRole,
     image_path: &Path,
     volume: Option<[u8; 16]>,
@@ -127,24 +212,31 @@ fn ensure_role_delta(
     pins: &Pins,
     override_dir: Option<&Path>,
     cache_root: &Path,
-    progress: &mut EngineProgress<'_>,
-) -> Result<PathBuf> {
-    progress.check_cancel()?;
+    cancel: &AtomicBool,
+    throttled: &ThrottledProgress<'_, '_>,
+    on_progress: P,
+) -> Result<PathBuf>
+where
+    P: Fn(TranslateProgress) + Sync,
+{
+    if cancel.load(Ordering::Acquire) {
+        return Err(EngineError::Cancelled);
+    }
     if let Some(dir) = override_dir {
-        progress.log(format!("Using local {} delta {}", role.name(), dir.display()));
+        throttled.log(format!("Using local {} delta {}", role.name(), dir.display()));
         return Ok(dir.to_path_buf());
     }
 
     let out_dir = cache_root.join(role.name());
     if delta_cache_valid(&out_dir, role, pins) {
-        progress.log(format!("Reusing cached {} pretranslation delta", role.name()));
+        throttled.log(format!("Reusing cached {} pretranslation delta", role.name()));
         return Ok(out_dir);
     }
     if out_dir.exists() {
         fs::remove_dir_all(&out_dir).map_err(|e| EngineError::io_path(&out_dir, e))?;
     }
 
-    progress.log(format!("Pretranslating {} from {}", role.name(), image_path.display()));
+    throttled.log(format!("Pretranslating {} from {}", role.name(), image_path.display()));
     let src = FileSource::open(image_path, 0).map_err(|e| EngineError::io_path(image_path, e))?;
     let inputs = Inputs {
         role,
@@ -156,9 +248,14 @@ fn ensure_role_delta(
         translator,
         pins,
     };
-    let delta = switch_translate::translate_file(&inputs, image_path, 0, &out_dir)?;
+    let delta = translate_file_with_progress(&inputs, image_path, 0, &out_dir, Some(cancel), on_progress).map_err(
+        |e| match e {
+            switch_translate::Error::Cancelled => EngineError::Cancelled,
+            other => EngineError::Translate(other),
+        },
+    )?;
     for line in &delta.log {
-        progress.log(line.clone());
+        throttled.log(line.clone());
     }
     Ok(delta.dir)
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use std::cell::RefCell;
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use aea_tools::crypto::{derive_padding_authentication_key, derive_segment_key};
 use aes::Aes256;
@@ -71,7 +72,11 @@ impl Index {
     }
 
     // An archive written without padding carries no MAC of its (empty) padding: aea leaves another value there.
-    pub(crate) fn verify_padding<R: Read + Seek>(&self, archive: &mut R) -> Result<()> {
+    pub(crate) fn verify_padding_cancellable<R: Read + Seek>(
+        &self,
+        archive: &mut R,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
         if self.padding.len == 0 {
             return Ok(());
         }
@@ -83,6 +88,9 @@ impl Index {
         let mut buffer = vec![0u8; 1 << 16];
         let mut left = self.padding.len;
         while left > 0 {
+            if cancel.load(Ordering::Acquire) {
+                return Err(Error::Cancelled);
+            }
             let chunk = &mut buffer[..left.min(1 << 16) as usize];
             archive.read_exact(chunk).map_err(Error::Read)?;
             mac.update(chunk);

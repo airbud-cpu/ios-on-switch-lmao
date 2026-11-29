@@ -32,7 +32,7 @@ pub use error::{Error, Result};
 pub use model::{Bus, Disk, Partition, Volume};
 pub use policy::Refusal;
 pub use raw::RawDisk;
-pub use space::available_space;
+pub use space::{available_space, total_space};
 pub use writer::Writer;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -55,6 +55,19 @@ pub struct OpenOptions {
 /// Every whole disk, internal ones included; [`Disk::refusal`] says which can't be picked.
 pub fn list() -> Result<Vec<Disk>> {
     platform::list()
+}
+
+/// Reports whether the current process already runs with root or Administrator privileges.
+pub fn is_elevated() -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(windows)]
+    {
+        windows::elevated()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

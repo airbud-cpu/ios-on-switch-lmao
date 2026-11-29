@@ -29,7 +29,9 @@ mod verify_pending;
 
 use switch_card::{Device, SECTOR};
 
-pub use engine::{Report, pending, resume, run};
+pub use engine::{
+    PartitionProgress, PartitionStage, Report, pending, resume, resume_with_progress, run, run_with_progress,
+};
 pub use error::{Error, Result};
 pub use journal::{Fingerprint, FsKind, Plan};
 pub use size::{DEFAULT_IOS_BYTES, Limits, minimum_ios_bytes};

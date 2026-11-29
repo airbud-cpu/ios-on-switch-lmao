@@ -32,6 +32,7 @@ _DEPS = [
     "//install/apfs_write:switch_apfs_write",
     "//install/decmpfs:switch_decmpfs",
     "@installer_crates//:hex",
+    "@installer_crates//:rayon",
     "@installer_crates//:serde",
     "@installer_crates//:serde_json",
     "@installer_crates//:sha2",

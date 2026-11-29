@@ -2,7 +2,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use rayon::prelude::*;
 use serde::Deserialize;
 use switch_apfs_format::fs_records::{DECMPFS_XATTR_NAME, RESOURCE_FORK_XATTR_NAME};
 use switch_apfs_format::io::BlockSource;
@@ -10,7 +13,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::file_info::{self, HashedReplacement};
 use crate::source::{SourceCryptex, split_volume_path};
-use crate::{Replacement, ReplacementData, SealError};
+use crate::{Replacement, ReplacementData, SealError, SealProgress, SealStage, check_cancel};
 
 #[derive(Clone, Debug)]
 pub struct ResolvedReplacement {
@@ -19,16 +22,111 @@ pub struct ResolvedReplacement {
     pub hashed: HashedReplacement,
 }
 
+struct Validated<'a> {
+    oid: u64,
+    entry: &'a Replacement,
+}
+
 pub fn resolve(
     src: &dyn BlockSource,
     cryptex: &SourceCryptex,
     replacements: &[Replacement],
 ) -> Result<BTreeMap<u64, ResolvedReplacement>, SealError> {
-    let mut resolved: BTreeMap<u64, ResolvedReplacement> = BTreeMap::new();
+    let (validated, in_oids) = validate(cryptex, replacements, None)?;
+    let out_results: Vec<Result<HashedReplacement, SealError>> = validated
+        .par_iter()
+        .map(|v| file_info::hash_data(&v.entry.data).map_err(SealError::from))
+        .collect();
+    let in_results: Vec<Result<[u8; 32], SealError>> = in_oids
+        .iter()
+        .map(|&(oid, path)| cryptex.plaintext_sha256(src, oid, path))
+        .collect();
+    finalize(&validated, out_results, &in_oids, in_results)
+}
+
+pub fn resolve_with_progress(
+    src: &(dyn BlockSource + Sync),
+    cryptex: &SourceCryptex,
+    replacements: &[Replacement],
+    cancel: Option<&AtomicBool>,
+    on_progress: &(dyn Fn(SealProgress) + Sync),
+) -> Result<BTreeMap<u64, ResolvedReplacement>, SealError> {
+    let (validated, in_oids) = validate(cryptex, replacements, cancel)?;
+    let total = (validated.len() + in_oids.len()) as u64;
+    let done_files = AtomicU64::new(0);
+    let done_bytes = AtomicU64::new(0);
+    // Serialize callbacks while reading the atomic counter so observers never see out-of-order done values.
+    let emit_lock = Mutex::new(());
+    let emit = |detail: &str| {
+        let _guard = emit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let done = done_files.load(Ordering::Acquire);
+        let bytes = done_bytes.load(Ordering::Relaxed);
+        on_progress(SealProgress {
+            stage: SealStage::HashFiles,
+            done,
+            total,
+            detail: format!("{detail} ({done}/{total}, {bytes} bytes)"),
+        });
+    };
+
+    emit("Hashing replacement files");
+
+    let (out_results, in_results) = rayon::join(
+        || {
+            validated
+                .par_iter()
+                .map(|v| {
+                    check_cancel(cancel)?;
+                    let hashed = file_info::hash_data_cancellable(&v.entry.data, cancel)?;
+                    done_bytes.fetch_add(hashed.size, Ordering::Relaxed);
+                    done_files.fetch_add(1, Ordering::AcqRel);
+                    emit(&v.entry.path);
+                    Ok(hashed)
+                })
+                .collect::<Vec<Result<HashedReplacement, SealError>>>()
+        },
+        || {
+            in_oids
+                .par_iter()
+                .map(|&(oid, path)| {
+                    check_cancel(cancel)?;
+                    let digest = cryptex.plaintext_sha256(src, oid, path)?;
+                    let size = cryptex
+                        .inodes
+                        .get(&oid)
+                        .and_then(|ino| {
+                            if ino.is_compressed() {
+                                Some(ino.val.uncompressed_size.get())
+                            } else {
+                                ino.dstream().map(|d| d.size.get())
+                            }
+                        })
+                        .unwrap_or(0);
+                    done_bytes.fetch_add(size, Ordering::Relaxed);
+                    done_files.fetch_add(1, Ordering::AcqRel);
+                    emit(path);
+                    Ok(digest)
+                })
+                .collect::<Vec<Result<[u8; 32], SealError>>>()
+        },
+    );
+
+    check_cancel(cancel)?;
+    finalize(&validated, out_results, &in_oids, in_results)
+}
+
+fn validate<'a>(
+    cryptex: &SourceCryptex,
+    replacements: &'a [Replacement],
+    cancel: Option<&AtomicBool>,
+) -> Result<(Vec<Validated<'a>>, Vec<(u64, &'a str)>), SealError> {
     let mut seen_paths: HashSet<String> = HashSet::new();
-    let mut cached_in: HashMap<u64, [u8; 32]> = HashMap::new();
+    let mut seen_in_oids: HashSet<u64> = HashSet::new();
+    let mut validated = Vec::with_capacity(replacements.len());
+    let mut in_oids = Vec::new();
 
     for entry in replacements {
+        check_cancel(cancel)?;
         split_volume_path(&entry.path)?;
         let norm_path: String = entry.path.nfd().collect();
         if !seen_paths.insert(norm_path) {
@@ -63,6 +161,30 @@ pub fn resolve(
             });
         }
 
+        if entry.sha256_in.is_some() && seen_in_oids.insert(oid) {
+            in_oids.push((oid, entry.path.as_str()));
+        }
+        validated.push(Validated { oid, entry });
+    }
+
+    Ok((validated, in_oids))
+}
+
+fn finalize(
+    validated: &[Validated<'_>],
+    out_results: Vec<Result<HashedReplacement, SealError>>,
+    in_oids: &[(u64, &str)],
+    in_results: Vec<Result<[u8; 32], SealError>>,
+) -> Result<BTreeMap<u64, ResolvedReplacement>, SealError> {
+    let mut in_map: HashMap<u64, Result<[u8; 32], SealError>> =
+        in_oids.iter().map(|&(oid, _)| oid).zip(in_results).collect();
+    let mut cached_in: HashMap<u64, [u8; 32]> = HashMap::new();
+    let mut resolved: BTreeMap<u64, ResolvedReplacement> = BTreeMap::new();
+
+    for (v, out_res) in validated.iter().zip(out_results) {
+        let oid = v.oid;
+        let entry = v.entry;
+
         if let Some(existing) = resolved.get(&oid)
             && let Some(want_out) = entry.sha256_out
             && existing.hashed.sha256 != want_out
@@ -73,7 +195,7 @@ pub fn resolve(
             });
         }
 
-        let hashed = file_info::hash_data(&entry.data)?;
+        let hashed = out_res?;
         if let Some(want_out) = entry.sha256_out
             && hashed.sha256 != want_out
         {
@@ -88,7 +210,9 @@ pub fn resolve(
             let actual_in = match cached_in.get(&oid) {
                 Some(&digest) => digest,
                 None => {
-                    let digest = cryptex.plaintext_sha256(src, oid, &entry.path)?;
+                    let digest = in_map
+                        .remove(&oid)
+                        .expect("validated sha256_in oid present in in_map")?;
                     cached_in.insert(oid, digest);
                     digest
                 }

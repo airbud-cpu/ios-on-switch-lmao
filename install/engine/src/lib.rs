@@ -12,6 +12,7 @@ pub mod probe;
 pub mod progress;
 pub mod resume;
 pub mod target;
+pub mod verify;
 
 use std::path::{Path, PathBuf};
 
@@ -24,10 +25,16 @@ pub use fetch::{
 };
 pub use modes::steps_for_mode;
 pub use paths::{APP_DATA_DIR_NAME, RunLog, default_cache_dir, default_log_dir, timestamped_log_path};
-pub use probe::{CardProbe, ProbeJournal, ProbeSize, ProbeSlot, probe_device, probe_image, read_pending_journal};
-pub use progress::{CancelToken, EngineEvent, EngineProgress, EngineStep, NoopSink, ProgressSink, StepOutcome};
+pub use probe::{
+    CardProbe, MountedBootProbe, ProbeJournal, ProbeSize, ProbeSlot, probe_device, probe_image,
+    probe_mounted_boot_volume, read_pending_journal,
+};
+pub use progress::{
+    CancelToken, EngineEvent, EngineProgress, EngineStep, NoopSink, ProgressSink, ProgressUnit, StepOutcome,
+};
 pub use resume::{BlockRange, CachedFileStamp, RESUME_VERSION, ResumeState, ResumeStore, partition_fingerprint};
 pub use target::{OpenedTarget, PartitionWindow, TargetSpec};
+pub use verify::{VerifyReport, verify_image, verify_target};
 
 /// `diagnostics/switch/SwitchRawMount.h` `SWITCH_RAW_DATA_UUID`.
 pub const DATA_VOLUME_UUID_STR: &str = "D1B1D053-D0A6-496C-8625-A947A3DA863E";

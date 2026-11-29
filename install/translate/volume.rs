@@ -5,6 +5,7 @@
 use std::fs::File as HostFile;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
@@ -15,6 +16,7 @@ use switch_apfs_read::{Container, Entry, Fs, Step, Stream, XattrData, stream};
 use crate::Error;
 use crate::buffer::Buffer;
 use crate::mmap::{Mapped, ReadOnlyMap, TempFile};
+use crate::progress::{check_cancel, is_cancelled};
 
 /// A source that the worker threads can share.
 pub type Source<'a> = &'a (dyn BlockSource + Sync);
@@ -88,25 +90,53 @@ impl<'a> Volume<'a> {
 
     /// Every regular file, in no set order, except those under a directory whose path starts with one of `skip`.
     pub fn files(&self, skip: &[&str]) -> Result<Vec<File>, Error> {
+        self.files_cancelable(skip, None)
+    }
+
+    pub fn files_cancelable(&self, skip: &[&str], cancel: Option<&AtomicBool>) -> Result<Vec<File>, Error> {
+        check_cancel(cancel)?;
         let mut files = Vec::new();
         let mut split = Vec::new();
-        self.fs.walk("/", &mut |e: &Entry| {
+        let mut cancelled = false;
+        let walk_res = self.fs.walk("/", &mut |e: &Entry| {
+            if is_cancelled(cancel) {
+                cancelled = true;
+                return Err(switch_apfs_read::ReadError::invalid("cancelled"));
+            }
             if e.inode.is_dir() && e.path.matches('/').count() >= SPLIT_DEPTH {
                 split.push(e.path.clone());
                 return Ok(Step::Over);
             }
             visit(e, skip, &mut files)
-        })?;
+        });
+        if cancelled {
+            return Err(Error::Cancelled);
+        }
+        walk_res?;
+        check_cancel(cancel)?;
         let (src, volume) = (self.src, &self.container.volumes[self.index]);
         let deeper = split
             .par_iter()
             .map(|dir| {
+                check_cancel(cancel)?;
                 let fs = Fs::open(src, volume)?;
                 let mut found = Vec::new();
-                fs.walk(dir, &mut |e: &Entry| visit(e, skip, &mut found))?;
+                let mut cancelled = false;
+                let walk_res = fs.walk(dir, &mut |e: &Entry| {
+                    if is_cancelled(cancel) {
+                        cancelled = true;
+                        return Err(switch_apfs_read::ReadError::invalid("cancelled"));
+                    }
+                    visit(e, skip, &mut found)
+                });
+                if cancelled {
+                    return Err(Error::Cancelled);
+                }
+                walk_res?;
                 Ok(found)
             })
             .collect::<Result<Vec<_>, Error>>()?;
+        check_cancel(cancel)?;
         files.extend(deeper.into_iter().flatten());
         Ok(files)
     }

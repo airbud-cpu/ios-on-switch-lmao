@@ -4,9 +4,12 @@
 
 mod volume;
 
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use switch_card::Device;
 use switch_card_testing::SparseImage;
-use switch_sd::{BootFile, Error, Summary, install};
+use switch_sd::{BootFile, Error, INI, SdFileAction, SdProgress, Summary, install, install_with_progress};
 use volume::{FIRST, Kind, SECTORS, fsck, get, names, put, remove, try_put};
 
 const KINDS: [Kind; 2] = [Kind::Fat32, Kind::Exfat];
@@ -398,4 +401,65 @@ fn reads_for_one_install_on_a_32_gib_fat32() {
         dev.reads, dev.read_sectors, dev.writes
     );
     assert!(dev.read_sectors < fat, "{} sectors read", dev.read_sectors);
+}
+
+#[test]
+fn install_with_progress_reports_exact_actions_and_honors_cancellation() {
+    for kind in KINDS {
+        let mut image = volume::card(kind);
+        put(&mut image, kind, "switchroot/ios/stale-a.bin", &bytes(1, 2_000));
+        put(&mut image, kind, "switchroot/ios/stale-b.bin", &bytes(2, 3_000));
+        let files = package(0);
+        let boot_files: Vec<BootFile> = files.iter().map(|(path, data)| BootFile { path, data }).collect();
+
+        let before = image.clone();
+        let pre = AtomicBool::new(true);
+        let pre_events = Mutex::new(Vec::new());
+        let err = install_with_progress(&mut image, FIRST, SECTORS, &boot_files, Some(&pre), |ev| {
+            pre_events.lock().unwrap().push(ev);
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "{kind:?}: {err:?}");
+        assert!(image == before, "{kind:?}: pre-cancelled install modified the card");
+        assert!(pre_events.into_inner().unwrap().is_empty());
+
+        let mut mid_image = before.clone();
+        let mid = AtomicBool::new(false);
+        let mid_events: Mutex<Vec<SdProgress>> = Mutex::new(Vec::new());
+        let err = install_with_progress(&mut mid_image, FIRST, SECTORS, &boot_files, Some(&mid), |ev| {
+            let mut log = mid_events.lock().unwrap();
+            log.push(ev.clone());
+            if ev.done == 3 {
+                mid.store(true, Ordering::Release);
+            }
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "{kind:?}: {err:?}");
+        let mid_events = mid_events.into_inner().unwrap();
+        assert_eq!(mid_events.len(), 3, "{kind:?}");
+        assert_eq!(mid_events.iter().map(|e| e.done).collect::<Vec<_>>(), vec![1, 2, 3]);
+        fsck(&mid_image, kind, &format!("cancel-mid-{kind:?}"));
+
+        let events: Mutex<Vec<SdProgress>> = Mutex::new(Vec::new());
+        let summary = install_with_progress(&mut image, FIRST, SECTORS, &boot_files, None, |ev| {
+            events.lock().unwrap().push(ev);
+        })
+        .unwrap();
+        assert_eq!((summary.removed.len(), summary.written.len()), (2, 5), "{kind:?}");
+
+        let events = events.into_inner().unwrap();
+        assert_eq!(events.len(), 7, "{kind:?}");
+        for (i, ev) in events.iter().enumerate() {
+            assert_eq!(ev.done, (i + 1) as u64, "{kind:?}");
+            assert_eq!(ev.total, 7, "{kind:?}");
+        }
+        assert_eq!(events[0].action, SdFileAction::Remove, "{kind:?}");
+        assert_eq!(events[1].action, SdFileAction::Remove, "{kind:?}");
+        let ini_events: Vec<&SdProgress> = events.iter().filter(|e| e.action == SdFileAction::PatchIni).collect();
+        assert_eq!(ini_events.len(), 1, "{kind:?}");
+        assert!(ini_events[0].path.eq_ignore_ascii_case(INI), "{kind:?}");
+        let write_events: Vec<&SdProgress> = events.iter().filter(|e| e.action == SdFileAction::Write).collect();
+        assert_eq!(write_events.len(), 4, "{kind:?}");
+        fsck(&image, kind, &format!("progress-{kind:?}"));
+    }
 }

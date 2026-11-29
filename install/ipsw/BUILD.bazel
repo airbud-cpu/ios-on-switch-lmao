@@ -23,23 +23,34 @@ rust_library(
     crate_root = "src/lib.rs",
     deps = [
         "//install/catalog:switch_catalog",
+        "//install/fetch:switch_fetch",
         "@installer_crates//:flate2",
         "@installer_crates//:hex",
+        "@installer_crates//:reqwest",
         "@installer_crates//:sha2",
         "@installer_crates//:thiserror",
+        "@installer_crates//:tokio",
         "@installer_crates//:udif",
     ],
 )
 
 rust_test(
     name = "synthetic_test",
-    srcs = ["tests/synthetic.rs"],
+    srcs = [
+        "tests/remote.rs",
+        "tests/synthetic.rs",
+    ],
+    crate_root = "tests/synthetic.rs",
     deps = [
         ":switch_ipsw",
         "//install/catalog:switch_catalog",
+        "//install/fetch:switch_fetch",
+        "@installer_crates//:crc32fast",
         "@installer_crates//:flate2",
+        "@installer_crates//:reqwest",
         "@installer_crates//:sha2",
         "@installer_crates//:tempfile",
+        "@installer_crates//:tokio",
         "@installer_crates//:udif",
     ],
 )

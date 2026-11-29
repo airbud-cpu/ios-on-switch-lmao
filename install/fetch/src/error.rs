@@ -54,6 +54,12 @@ pub enum Error {
         listed: Option<String>,
         pinned: String,
     },
+    #[error("HTTP client: {0}")]
+    Client(#[source] reqwest::Error),
+    #[error("{url}: HTTP {status}")]
+    Status { url: String, status: u16 },
+    #[error("cancelled")]
+    Cancelled,
     #[error("{base}: no URL for {name:?}")]
     Url { base: String, name: String },
 }

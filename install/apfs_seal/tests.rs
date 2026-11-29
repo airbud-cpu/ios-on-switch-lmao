@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 use switch_apfs_alloc::Bitmap;
@@ -16,7 +17,10 @@ use switch_apfs_write::target::MemTarget;
 use crate::file_info::{FILE_INFO_CHUNK_SIZE, encode_file_info, hash_reader};
 use crate::records::{fs_key_order, keep_embedded_xattr, sort_fs_records};
 use crate::tests_fixture::synthetic_sealed_source;
-use crate::{Replacement, ReplacementData, SealError, SealOptions, load_manifest, plan, seal, seal_fill};
+use crate::{
+    Replacement, ReplacementData, SealError, SealOptions, SealProgress, SealStage, load_manifest, plan,
+    plan_with_progress, seal, seal_fill, seal_fill_with_progress, seal_with_progress,
+};
 
 fn sha256(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
@@ -426,4 +430,193 @@ fn manifest_json_round_trip() {
     assert_eq!(reps[0].path, "/plain");
     assert_eq!(reps[0].sha256_in, Some(sha256(b"old bytes")));
     assert_eq!(reps[0].sha256_out, Some(sha256(b"new bytes")));
+}
+
+fn assert_monotonic_stages(events: &[SealProgress], expected_stages: &[SealStage]) {
+    let mut stage_idx = 0usize;
+    let mut last_stage: Option<SealStage> = None;
+    let mut last_done = 0u64;
+    let mut last_total = 0u64;
+    for ev in events {
+        assert!(ev.done <= ev.total, "done > total: {ev:?}");
+        if last_stage == Some(ev.stage) {
+            assert!(
+                ev.done >= last_done,
+                "non-monotonic done in {:?}: {last_done} -> {}",
+                ev.stage,
+                ev.done
+            );
+            assert_eq!(ev.total, last_total, "total changed mid-stage {:?}", ev.stage);
+        } else {
+            if let Some(prev) = last_stage {
+                assert_eq!(last_done, last_total, "stage {prev:?} did not finish at total");
+                stage_idx += 1;
+            }
+            assert_eq!(
+                expected_stages.get(stage_idx),
+                Some(&ev.stage),
+                "unexpected stage order at {stage_idx}: {events:?}"
+            );
+            last_stage = Some(ev.stage);
+            last_total = ev.total;
+        }
+        last_done = ev.done;
+    }
+    assert_eq!(last_done, last_total, "final stage did not finish at total");
+    assert_eq!(stage_idx + 1, expected_stages.len(), "missing stages in {events:?}");
+}
+
+#[test]
+fn parallel_plan_and_fill_match_sequential_with_monotonic_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain_path = dir.path().join("plain.bin");
+    let new_plain: Vec<u8> = (0..40_000).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&plain_path, &new_plain).unwrap();
+    let new_hl = b"parallel hardlinked bytes".to_vec();
+    let new_comp = b"parallel uncompressed payload".to_vec();
+    let new_fork = vec![0x3Cu8; 18_000];
+
+    let src = Arc::new(synthetic_sealed_source());
+    let reps = vec![
+        Replacement {
+            path: "/plain".into(),
+            data: ReplacementData::File(plain_path),
+            sha256_in: Some(sha256(b"hello original plain file")),
+            sha256_out: Some(sha256(&new_plain)),
+        },
+        Replacement {
+            path: "/hl1".into(),
+            data: ReplacementData::Bytes(Arc::from(new_hl.as_slice())),
+            sha256_in: Some(sha256(b"hardlinked content")),
+            sha256_out: Some(sha256(&new_hl)),
+        },
+        Replacement {
+            path: "/hl2".into(),
+            data: ReplacementData::Bytes(Arc::from(new_hl.as_slice())),
+            sha256_in: Some(sha256(b"hardlinked content")),
+            sha256_out: Some(sha256(&new_hl)),
+        },
+        Replacement {
+            path: "/comp_type9".into(),
+            data: ReplacementData::Bytes(Arc::from(new_comp.as_slice())),
+            sha256_in: Some(sha256(b"inline compressed plaintext!")),
+            sha256_out: Some(sha256(&new_comp)),
+        },
+        Replacement {
+            path: "/comp_fork".into(),
+            data: ReplacementData::Bytes(Arc::from(new_fork.as_slice())),
+            sha256_in: None,
+            sha256_out: Some(sha256(&new_fork)),
+        },
+    ];
+    let opts = SealOptions::new([0x7Au8; 16], 1_795_000_000_000_000_000);
+
+    let mut seq_out = MemTarget::default();
+    let seq_stats = seal(src.as_ref(), &reps, &opts, &mut seq_out).unwrap();
+
+    let seal_events = Mutex::new(Vec::new());
+    let mut par_out = MemTarget::default();
+    let par_stats = seal_with_progress(src.as_ref(), &reps, &opts, &mut par_out, None, |ev| {
+        seal_events.lock().unwrap().push(ev);
+    })
+    .unwrap();
+    assert_eq!(par_stats.root_hash, seq_stats.root_hash);
+    assert_eq!(par_stats.total_blocks, seq_stats.total_blocks);
+    assert_eq!(par_stats.replaced_inodes, seq_stats.replaced_inodes);
+    assert!(
+        par_out == seq_out,
+        "parallel seal output must match sequential byte-for-byte"
+    );
+
+    let events = seal_events.into_inner().unwrap();
+    assert_monotonic_stages(
+        &events,
+        &[
+            SealStage::Plan,
+            SealStage::HashFiles,
+            SealStage::SealTree,
+            SealStage::CopyBlocks,
+        ],
+    );
+    let hash_total = events.iter().find(|e| e.stage == SealStage::HashFiles).unwrap().total;
+    assert_eq!(hash_total, 8, "5 replacement hashes + 3 unique source plaintext hashes");
+
+    let seq_fill = seal_fill(src.clone(), &reps, &opts).unwrap();
+    let fill_events = Mutex::new(Vec::new());
+    let par_fill = seal_fill_with_progress(src.clone(), &reps, &opts, None, |ev| {
+        fill_events.lock().unwrap().push(ev);
+    })
+    .unwrap();
+    assert_eq!(par_fill.exact_blocks(), seq_fill.exact_blocks());
+    assert_eq!(par_fill.plan().root_hash(), seq_fill.plan().root_hash());
+
+    let mut seq_fill_out = MemTarget::default();
+    let mut par_fill_out = MemTarget::default();
+    seq_fill.fill(&mut seq_fill_out).unwrap();
+    par_fill.fill(&mut par_fill_out).unwrap();
+    assert!(
+        par_fill_out == seq_fill_out,
+        "seal_fill_with_progress output must match seal_fill byte-for-byte"
+    );
+    assert_monotonic_stages(
+        &fill_events.into_inner().unwrap(),
+        &[SealStage::Plan, SealStage::HashFiles, SealStage::SealTree],
+    );
+}
+
+#[test]
+fn seal_with_progress_honors_cancellation() {
+    let src = Arc::new(synthetic_sealed_source());
+    let opts = SealOptions::new([0x8Bu8; 16], 1_795_000_000_000_000_000);
+    let reps = vec![
+        Replacement {
+            path: "/plain".into(),
+            data: ReplacementData::Bytes(Arc::from(&b"cancel payload"[..])),
+            sha256_in: Some(sha256(b"hello original plain file")),
+            sha256_out: None,
+        },
+        Replacement {
+            path: "/comp_type9".into(),
+            data: ReplacementData::Bytes(Arc::from(&b"cancel compressed"[..])),
+            sha256_in: Some(sha256(b"inline compressed plaintext!")),
+            sha256_out: None,
+        },
+    ];
+
+    let pre = AtomicBool::new(true);
+    assert!(matches!(
+        plan_with_progress(src.as_ref(), &reps, &opts, Some(&pre), |_| {}),
+        Err(SealError::Cancelled)
+    ));
+    assert!(matches!(
+        seal_fill_with_progress(src.clone(), &reps, &opts, Some(&pre), |_| {}),
+        Err(SealError::Cancelled)
+    ));
+
+    let during_hash = AtomicBool::new(false);
+    let err = plan_with_progress(src.as_ref(), &reps, &opts, Some(&during_hash), |ev| {
+        if ev.stage == SealStage::HashFiles && ev.done >= 1 {
+            during_hash.store(true, Ordering::Release);
+        }
+    })
+    .err()
+    .unwrap();
+    assert!(matches!(err, SealError::Cancelled), "expected Cancelled, got {err:?}");
+
+    let planned = plan_with_progress(src.as_ref(), &reps, &opts, None, |_| {}).unwrap();
+    assert!(matches!(
+        planned.write_with_progress(src.as_ref(), &mut MemTarget::default(), Some(&pre), |_| {}),
+        Err(SealError::Cancelled)
+    ));
+
+    let during_copy = AtomicBool::new(false);
+    let err = planned
+        .write_with_progress(src.as_ref(), &mut MemTarget::default(), Some(&during_copy), |ev| {
+            if ev.stage == SealStage::CopyBlocks {
+                during_copy.store(true, Ordering::Release);
+            }
+        })
+        .err()
+        .unwrap();
+    assert!(matches!(err, SealError::Cancelled), "expected Cancelled, got {err:?}");
 }

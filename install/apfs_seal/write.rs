@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use std::fs::File;
 use std::io::{self, Cursor, Read};
+use std::sync::atomic::AtomicBool;
 
 use sha2::{Digest, Sha256};
 use switch_apfs_format::BLOCK_SIZE;
@@ -8,35 +9,114 @@ use switch_apfs_format::io::{BlockSource, BlockTarget};
 
 use crate::layout::SealPlan;
 use crate::place::DataWrite;
-use crate::{ReplacementData, SealError};
+use crate::{ReplacementData, SealError, SealProgress, SealStage, check_cancel};
 
 const BS: u64 = BLOCK_SIZE as u64;
 const CHUNK_BLOCKS: u64 = 2048;
 
+struct ProgressTarget<'a> {
+    inner: &'a mut dyn BlockTarget,
+    done_blocks: u64,
+    total_blocks: u64,
+    on_progress: &'a (dyn Fn(SealProgress) + Sync),
+}
+
+impl BlockTarget for ProgressTarget<'_> {
+    fn write_blocks(&mut self, paddr: u64, data: &[u8]) -> io::Result<()> {
+        self.inner.write_blocks(paddr, data)?;
+        let n = (data.len() / BLOCK_SIZE) as u64;
+        self.done_blocks = self.done_blocks.saturating_add(n).min(self.total_blocks);
+        (self.on_progress)(SealProgress {
+            stage: SealStage::CopyBlocks,
+            done: self.done_blocks,
+            total: self.total_blocks,
+            detail: format!("Copied {}/{} blocks", self.done_blocks, self.total_blocks),
+        });
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// Writes a standalone container image, zeroing block 0 first and committing block 0 last.
 pub fn write_standalone(src: &dyn BlockSource, plan: &SealPlan, target: &mut dyn BlockTarget) -> Result<(), SealError> {
+    write_standalone_with_progress(src, plan, target, None, &|_| {})
+}
+
+pub fn write_standalone_with_progress(
+    src: &dyn BlockSource,
+    plan: &SealPlan,
+    target: &mut dyn BlockTarget,
+    cancel: Option<&AtomicBool>,
+    on_progress: &(dyn Fn(SealProgress) + Sync),
+) -> Result<(), SealError> {
+    check_cancel(cancel)?;
     let zero_block = [0u8; BLOCK_SIZE];
     target.write_blocks(0, &zero_block)?;
     target.flush()?;
-    write_body(src, plan, target)?;
-    target.flush()?;
-    target.write_blocks(0, &plan.block_zero[..])?;
-    target.flush()?;
+    on_progress(SealProgress {
+        stage: SealStage::CopyBlocks,
+        done: 0,
+        total: plan.total_blocks,
+        detail: format!("Copying {} blocks", plan.total_blocks),
+    });
+    let mut progress_target = ProgressTarget {
+        inner: target,
+        done_blocks: 0,
+        total_blocks: plan.total_blocks,
+        on_progress,
+    };
+    write_body(src, plan, &mut progress_target, cancel)?;
+    check_cancel(cancel)?;
+    progress_target.flush()?;
+    progress_target.write_blocks(0, &plan.block_zero[..])?;
+    progress_target.flush()?;
     Ok(())
 }
 
 /// Writes every block in `0..total_blocks` sequentially for `switch_apfs_write::Fill`.
 pub fn write_sequential(src: &dyn BlockSource, plan: &SealPlan, target: &mut dyn BlockTarget) -> Result<(), SealError> {
-    target.write_blocks(0, &plan.block_zero[..])?;
-    write_body(src, plan, target)?;
+    write_sequential_with_progress(src, plan, target, None, &|_| {})
+}
+
+pub fn write_sequential_with_progress(
+    src: &dyn BlockSource,
+    plan: &SealPlan,
+    target: &mut dyn BlockTarget,
+    cancel: Option<&AtomicBool>,
+    on_progress: &(dyn Fn(SealProgress) + Sync),
+) -> Result<(), SealError> {
+    check_cancel(cancel)?;
+    on_progress(SealProgress {
+        stage: SealStage::CopyBlocks,
+        done: 0,
+        total: plan.total_blocks,
+        detail: format!("Copying {} blocks", plan.total_blocks),
+    });
+    let mut progress_target = ProgressTarget {
+        inner: target,
+        done_blocks: 0,
+        total_blocks: plan.total_blocks,
+        on_progress,
+    };
+    progress_target.write_blocks(0, &plan.block_zero[..])?;
+    write_body(src, plan, &mut progress_target, cancel)?;
     Ok(())
 }
 
-fn write_body(src: &dyn BlockSource, plan: &SealPlan, target: &mut dyn BlockTarget) -> Result<(), SealError> {
+fn write_body(
+    src: &dyn BlockSource,
+    plan: &SealPlan,
+    target: &mut dyn BlockTarget,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), SealError> {
     let mut batch = Batch::new(CHUNK_BLOCKS);
     let zero_block = [0u8; BLOCK_SIZE];
     let mut at = 1u64;
     for (paddr, block) in &plan.metadata {
+        check_cancel(cancel)?;
         while at < *paddr {
             batch.put(target, at, &zero_block)?;
             at += 1;
@@ -45,12 +125,14 @@ fn write_body(src: &dyn BlockSource, plan: &SealPlan, target: &mut dyn BlockTarg
         at = *paddr + 1;
     }
     while at < plan.data_start {
+        check_cancel(cancel)?;
         batch.put(target, at, &zero_block)?;
         at += 1;
     }
 
     let mut copy_buf = vec![0u8; (CHUNK_BLOCKS * BS) as usize];
     for w in &plan.writes {
+        check_cancel(cancel)?;
         match w {
             DataWrite::SourceCopy {
                 src_paddr,
@@ -61,6 +143,7 @@ fn write_body(src: &dyn BlockSource, plan: &SealPlan, target: &mut dyn BlockTarg
                 let mut src_blk = *src_paddr;
                 let mut dst = *dst_paddr;
                 while left > 0 {
+                    check_cancel(cancel)?;
                     let n = left.min(CHUNK_BLOCKS);
                     let bytes = &mut copy_buf[..(n * BS) as usize];
                     src.read_blocks(src_blk, bytes)?;
@@ -77,7 +160,16 @@ fn write_body(src: &dyn BlockSource, plan: &SealPlan, target: &mut dyn BlockTarg
                 size,
                 sha256,
             } => {
-                let written = write_replacement(data, *size, sha256, *dst_paddr, &mut copy_buf, &mut batch, target)?;
+                let written = write_replacement(
+                    data,
+                    *size,
+                    sha256,
+                    *dst_paddr,
+                    &mut copy_buf,
+                    &mut batch,
+                    target,
+                    cancel,
+                )?;
                 if written != *blocks {
                     return Err(SealError::InvalidSpec("stream write length mismatch".into()));
                 }
@@ -90,6 +182,7 @@ fn write_body(src: &dyn BlockSource, plan: &SealPlan, target: &mut dyn BlockTarg
         batch.finish(target)?;
         copy_buf.fill(0);
         while tail < plan.total_blocks {
+            check_cancel(cancel)?;
             let n = (plan.total_blocks - tail).min(CHUNK_BLOCKS);
             target.write_blocks(tail, &copy_buf[..(n * BS) as usize])?;
             tail += n;
@@ -99,6 +192,7 @@ fn write_body(src: &dyn BlockSource, plan: &SealPlan, target: &mut dyn BlockTarg
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_replacement(
     data: &ReplacementData,
     expected_size: u64,
@@ -107,6 +201,7 @@ fn write_replacement(
     buf: &mut [u8],
     batch: &mut Batch,
     target: &mut dyn BlockTarget,
+    cancel: Option<&AtomicBool>,
 ) -> Result<u64, SealError> {
     let mut reader: Box<dyn Read> = match data {
         ReplacementData::Bytes(bytes) => Box::new(Cursor::new(bytes.as_ref())),
@@ -116,6 +211,7 @@ fn write_replacement(
     let mut total = 0u64;
     let start_dst = dst;
     loop {
+        check_cancel(cancel)?;
         let mut filled = 0usize;
         while filled < buf.len() {
             match reader.read(&mut buf[filled..]) {

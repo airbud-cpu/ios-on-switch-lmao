@@ -6,9 +6,16 @@ mod container;
 mod error;
 mod extract;
 mod pipe;
+mod remote;
+mod remote_util;
 
 pub use container::{member_container, os_container, sniff, udif_disk};
 pub use error::{Error, Result};
-pub use extract::extract;
+pub use extract::{extract, extract_with_progress};
 pub use pipe::Written;
+pub use remote::{
+    extract_member_with_options, extract_member_with_progress, extract_members_parallel,
+    extract_members_parallel_with_options,
+};
 pub use switch_catalog::{Container, Member};
+pub use switch_fetch::{ParallelOptions, Url};

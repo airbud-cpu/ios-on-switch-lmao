@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use aea_tools::crypto::{aes_aead_decrypt, derive_cluster_header_encryption_key, derive_cluster_key};
 use aea_tools::prologue::AeaPrologue;
@@ -62,8 +63,20 @@ struct Root {
 impl Index {
     /// Reads the prologue and every cluster header of `archive`, which must hold the archive and nothing else.
     pub fn read<R: Read + Seek>(archive: &mut R, key: &[u8; 32]) -> Result<Index> {
+        let never = AtomicBool::new(false);
+        Self::read_cancellable(archive, key, &never)
+    }
+
+    /// Like [`Index::read`], stopping cleanly if `cancel` is set while walking cluster headers.
+    pub fn read_cancellable<R: Read + Seek>(archive: &mut R, key: &[u8; 32], cancel: &AtomicBool) -> Result<Index> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
         let len = archive.seek(SeekFrom::End(0)).map_err(Error::Read)?;
         let (mut prologue, fixed) = prologue(archive, len)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
         let main_key = main_key(key, &prologue.salt, fixed);
         let root = root(&mut prologue, &main_key, len)?;
         let mut index = Index {
@@ -83,6 +96,7 @@ impl Index {
             prologue.length() as u64,
             prologue.first_cluster_hmac,
             len,
+            cancel,
         )?;
         index.padding = Padding {
             offset,
@@ -104,6 +118,22 @@ impl Index {
         self.cluster_keys.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_segments_for_test(segments: Vec<Segment>) -> Self {
+        let raw_size = segments.iter().map(|s| u64::from(s.raw_len)).sum();
+        Self {
+            raw_size,
+            segments,
+            cluster_keys: Vec::new(),
+            main_key: [0; 32],
+            padding: Padding {
+                offset: 0,
+                len: 0,
+                mac: [0; 32],
+            },
+        }
+    }
+
     // Each cluster header's MAC is in the one before it (the prologue's for cluster 0); the last one's is the
     // padding's. The archive ends once the segments hold raw_size bytes, not after container_size's worth of clusters.
     fn walk<R: Read + Seek>(
@@ -113,11 +143,15 @@ impl Index {
         mut offset: u64,
         mut mac: [u8; 32],
         len: u64,
+        cancel: &AtomicBool,
     ) -> Result<(u64, [u8; 32])> {
         let entries_len = root.per_cluster as usize * ENTRY_LEN;
         let mut header = vec![0u8; entries_len + MAC_LEN + root.per_cluster as usize * MAC_LEN];
         let mut raw_offset = 0u64;
         while raw_offset < root.raw_size {
+            if cancel.load(Ordering::Acquire) {
+                return Err(Error::Cancelled);
+            }
             let cluster = self.cluster_keys.len() as u32;
             let cluster_key =
                 derive_cluster_key(&self.main_key, cluster).map_err(|e| Error::Malformed(e.to_string()))?;

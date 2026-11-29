@@ -1,11 +1,40 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use switch_card::{Card, Device, Role, SECTOR};
 use switch_partition::journal::{self, FsKind, Phase, State};
 
 use crate::error::Result;
 use crate::target::OpenedTarget;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MountedBootProbe {
+    pub mount_point: Option<PathBuf>,
+    pub has_hekate: bool,
+    pub total_bytes: Option<u64>,
+    pub available_bytes: Option<u64>,
+}
+
+/// Fast non-privileged probe of mounted partitions on a removable card (no raw device open / no elevation).
+pub fn probe_mounted_boot_volume(mount_points: &[PathBuf]) -> MountedBootProbe {
+    let preferred = mount_points
+        .iter()
+        .find(|mp| mp.join("bootloader/hekate_ipl.ini").is_file() && mp.join("bootloader/payloads").is_dir())
+        .or_else(|| mount_points.first());
+
+    let Some(mp) = preferred else {
+        return MountedBootProbe::default();
+    };
+    let has_hekate = mp.join("bootloader/hekate_ipl.ini").is_file() && mp.join("bootloader/payloads").is_dir();
+    let total_bytes = switch_disk::total_space(mp).ok();
+    let available_bytes = switch_disk::available_space(mp).ok();
+    MountedBootProbe {
+        mount_point: Some(mp.clone()),
+        has_hekate,
+        total_bytes,
+        available_bytes,
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProbeSlot {

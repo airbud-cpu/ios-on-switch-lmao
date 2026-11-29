@@ -127,7 +127,7 @@ pub(crate) fn flush(file: &File) -> io::Result<()> {
     Ok(())
 }
 
-fn elevated() -> bool {
+pub(crate) fn elevated() -> bool {
     let mut token: HANDLE = std::ptr::null_mut();
     // SAFETY: the current process pseudo-handle needs no closing; the token handle is owned below.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {

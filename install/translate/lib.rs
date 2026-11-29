@@ -15,6 +15,7 @@ mod output;
 #[cfg(switch_translate_perturb)]
 mod perturb;
 mod plan;
+mod progress;
 mod role;
 mod trust;
 pub mod volume;
@@ -24,11 +25,17 @@ use std::io;
 pub use edits::Edit;
 pub use ffi::CdhashPair;
 pub use macho::{Slice as MachoSlice, translate_macho};
-pub use role::{Delta, Inputs, Role, pair_lines, parse_pairs, translate, translate_file};
+pub use progress::{TranslateProgress, TranslateStage};
+pub use role::{
+    Delta, Inputs, Role, pair_lines, parse_pairs, translate, translate_file, translate_file_with_progress,
+    translate_with_progress,
+};
 pub use trust::Pins;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("cancelled")]
+    Cancelled,
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error(transparent)]
@@ -52,7 +59,7 @@ pub enum Error {
 impl Error {
     pub(crate) fn at(self, path: &str) -> Self {
         match self {
-            Error::Translate { .. } | Error::At { .. } => self,
+            Error::Cancelled | Error::Translate { .. } | Error::At { .. } => self,
             other => Error::At {
                 path: path.to_owned(),
                 source: Box::new(other),

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use std::fs::File;
 use std::io::{self, Cursor, Read};
+use std::sync::atomic::AtomicBool;
 
 use sha2::{Digest, Sha256};
 use switch_apfs_btree::Record;
@@ -13,7 +14,7 @@ use switch_apfs_format::fs_records::{
 use zerocopy::IntoBytes;
 use zerocopy::little_endian::{U16, U64};
 
-use crate::ReplacementData;
+use crate::{ReplacementData, SealError, check_cancel};
 
 pub const FILE_INFO_CHUNK_SIZE: usize = 16_384;
 
@@ -47,18 +48,26 @@ pub fn encode_file_info(stream_id: u64, chunk: &ChunkHash) -> Record {
 }
 
 pub fn hash_reader(reader: &mut dyn Read) -> io::Result<HashedReplacement> {
+    hash_reader_inner(reader, None).map_err(|err| match err {
+        SealError::Io(e) => e,
+        other => io::Error::other(other.to_string()),
+    })
+}
+
+fn hash_reader_inner(reader: &mut dyn Read, cancel: Option<&AtomicBool>) -> Result<HashedReplacement, SealError> {
     let mut full = Sha256::new();
     let mut chunks = Vec::new();
     let mut buf = [0u8; FILE_INFO_CHUNK_SIZE];
     let mut offset = 0u64;
     loop {
+        check_cancel(cancel)?;
         let mut filled = 0usize;
         while filled < FILE_INFO_CHUNK_SIZE {
             match reader.read(&mut buf[filled..]) {
                 Ok(0) => break,
                 Ok(n) => filled += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.into()),
             }
         }
         if filled == 0 {
@@ -94,6 +103,20 @@ pub fn hash_data(data: &ReplacementData) -> io::Result<HashedReplacement> {
         ReplacementData::File(path) => {
             let mut file = File::open(path)?;
             hash_reader(&mut file)
+        }
+    }
+}
+
+pub(crate) fn hash_data_cancellable(
+    data: &ReplacementData,
+    cancel: Option<&AtomicBool>,
+) -> Result<HashedReplacement, SealError> {
+    check_cancel(cancel)?;
+    match data {
+        ReplacementData::Bytes(bytes) => hash_reader_inner(&mut Cursor::new(bytes.as_ref()), cancel),
+        ReplacementData::File(path) => {
+            let mut file = File::open(path)?;
+            hash_reader_inner(&mut file, cancel)
         }
     }
 }
