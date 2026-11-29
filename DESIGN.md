@@ -1,48 +1,77 @@
 ---
-name: Split Screen
-description: The project mark, desktop installer and documentation for iPadOS on the Switch OLED.
+name: Click-In
+description: Project mark, desktop microSD installer, and documentation for iPadOS on the Switch OLED.
 colors:
-  plum: "#211D2B"
-  surface: "#2D2637"
-  sidebar: "#382D44"
-  selection: "#45374F"
-  rule: "#51445D"
-  ink: "#FCF5FF"
-  secondary-text: "#C6B8D1"
-  rose: "#E9BDDF"
-  on-rose: "#312139"
-  illustration-light: "#5B4168"
-  light-paper: "#FBF7FC"
-  light-ink: "#302434"
-  light-accent: "#78486E"
+  twilight: "#110D22"
+  canvas: "#141028"
+  rail: "#0E0B1E"
+  surface: "#191332"
+  surface-raised: "#221A42"
+  selection: "#271E4D"
+  rule: "#2B224D"
+  rule-strong: "#4D3D86"
+  ink: "#F7F4FF"
+  body: "#DFD8F5"
+  secondary-text: "#AEA2D4"
+  periwinkle: "#9D84F6"
+  periwinkle-bright: "#B396FA"
+  rose: "#F5A6DB"
+  rose-bright: "#FFD6F1"
+  on-rose: "#181031"
+  light-paper: "#F8F5FE"
+  light-surface: "#FFFFFF"
+  light-raised: "#F1ECFB"
+  light-selection: "#EFE5FC"
+  light-rule: "#DDD4EE"
+  light-rule-strong: "#B9A4F6"
+  light-ink: "#18112D"
+  light-body: "#322750"
+  light-muted: "#5A4D7C"
+  light-accent: "#6D4ED8"
+  light-accent-deep: "#5B3CC4"
+  light-iris: "#7C5EDB"
+  light-rose: "#D96AB8"
+  light-rose-surface: "#FDF0F9"
+  light-rose-border: "#EFC6E4"
 typography:
   home-title:
-    fontFamily: "Barlow, system-ui, sans-serif"
-    fontSize: "clamp(2.4rem, 5.5vw, 4rem)"
-    fontWeight: 600
+    fontFamily: "Sora, -apple-system, BlinkMacSystemFont, sans-serif"
+    fontSize: "clamp(2.35rem, 5.2vw, 3.85rem)"
+    fontWeight: 700
   page-title:
-    fontFamily: "Barlow, system-ui, sans-serif"
-    fontSize: "clamp(2.25rem, 5vw, 3.25rem)"
-    fontWeight: 600
+    fontFamily: "Sora, -apple-system, BlinkMacSystemFont, sans-serif"
+    fontSize: "clamp(2.15rem, 4.8vw, 3.1rem)"
+    fontWeight: 700
   introduction:
-    fontFamily: "Barlow, system-ui, sans-serif"
-    fontSize: "1.12rem"
+    fontFamily: "Sora, -apple-system, BlinkMacSystemFont, sans-serif"
+    fontSize: "1.0625rem"
   heading:
-    fontSize: "1.75rem"
-    fontFamily: "Barlow, system-ui, sans-serif"
-    fontWeight: 600
-    lineHeight: 1.08
-    letterSpacing: "-0.035em"
+    fontFamily: "Sora, -apple-system, BlinkMacSystemFont, sans-serif"
+    fontSize: "1.65rem"
+    fontWeight: 700
+    lineHeight: 1.1
+    letterSpacing: "-0.025em"
   body:
-    fontFamily: "Barlow, system-ui, sans-serif"
-    fontSize: "17px"
-    lineHeight: 1.65
+    fontFamily: "Sora, -apple-system, BlinkMacSystemFont, sans-serif"
+    fontSize: "16.5px"
+    lineHeight: 1.68
+  label:
+    fontFamily: "Sora, -apple-system, BlinkMacSystemFont, sans-serif"
+    fontSize: "0.9375rem"
+    fontWeight: 600
+  caption:
+    fontFamily: "Sora, -apple-system, BlinkMacSystemFont, sans-serif"
+    fontSize: "0.875rem"
+    lineHeight: 1.5
+  mono:
+    fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace"
+    fontSize: "0.75rem"
 rounded:
-  inline-code: "5px"
-  control: "8px"
-  panel: "10px"
-  illustration: "16px"
-  introduction: "20px"
+  inline-code: "6px"
+  item: "8px"
+  control: "10px"
+  panel: "12px"
+  stack-card: "16px"
 components:
   primary-button:
     backgroundColor: "{colors.rose}"
@@ -54,15 +83,19 @@ components:
     rounded: "{rounded.control}"
 ---
 
-# Split Screen
+# Click-In
 
-The project mark has three detached pieces. A rose display sits between pearl rails on a plum tile.
-The README and desktop installer use `.github/logo.svg`. At 16 px the favicon uses a straight screen and solid rails.
+The project mark pairs two sculpted porcelain Joy-Con grips mid-snap around a frosted rose iPadOS display on the
+luminous periwinkle tile from the on-device Installer icon. `.github/logo.svg` is the single vector source for the
+README, docs lockups, and desktop installer. `docs/favicon.svg` simplifies the same silhouette for 16 px tabs.
 
-The docs open in dark mode. Keep the handset beside the introduction on wide screens and below it on phones.
-Rose links lead to the installation guide and the three pages about the port. Keep the reading column narrow enough to
-follow a step while looking up at the console.
+Both the documentation and desktop installer open on twilight iris grounds with a porcelain light mode available.
+Periwinkle and sakura rose carry active selection, tier markers, and primary controls while keeping prose high contrast.
 
-The desktop installer uses the system font. Its sidebar holds the icon and wizard steps. Keep the current step and
-selected microSD recognizable by shape as well as colour. Simulation scenarios and the appearance switch live under
-**Simulation options** in the title bar.
+The documentation sets headings and prose in self-hosted Sora and keeps a calm reading column inside the twilight
+frame. The homepage pairs the title and guide links with a three-layer native boot stack diagram and preserves the
+hardware disclaimer below it.
+
+The desktop installer runs in GPUI with the system font and monospace device metrics. Its recessed sidebar carries the
+Click-In mark and numbered wizard steps, with tinted surface elevation and highlighted borders on active selections.
+Simulation scenarios and the light/dark switch live under **Simulation options** in the title bar.

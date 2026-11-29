@@ -6,21 +6,48 @@ mode: custom
 
 <div className="port-home">
   <div className="port-intro">
-    <div>
+    <div className="port-intro-copy">
       <h1>iPadOS on the Switch OLED.</h1>
       <p>Apple’s operating system, running directly on the console’s Tegra hardware.</p>
-      <a href="/installation">Installation <span aria-hidden="true">→</span></a>
+      <div className="port-actions">
+        <a className="port-cta" href="/installation">Installation <span aria-hidden="true">→</span></a>
+        <a className="port-secondary" href="/how-it-works">How it works</a>
+      </div>
     </div>
-    <div className="port-illustration" aria-hidden="true" />
+
+    <div className="port-stack-card" aria-label="Native boot stack">
+      <div className="port-stack-head">
+        <span>Native boot stack</span>
+        <img src="/assets/click-in.svg" alt="" width="34" height="34" />
+      </div>
+      <div className="port-stack-layer" data-tier="userland">
+        <strong>iPadOS 26 &amp; 27</strong>
+        <span>arm64e → arm64</span>
+      </div>
+      <div className="port-stack-layer" data-tier="kernel">
+        <strong>XNU + Switch drivers</strong>
+        <span>Metal → Vulkan</span>
+      </div>
+      <div className="port-stack-layer" data-tier="hardware">
+        <strong>Switch OLED · Tegra X1+</strong>
+        <span>hekate</span>
+      </div>
+    </div>
   </div>
 
-  <div className="port-contents">
-    <h2>Inside the port</h2>
-    <div className="port-links" role="navigation" aria-label="Inside the port">
-      <a href="/what-works">What works and what doesn't <span aria-hidden="true">→</span></a>
-      <a href="/how-it-works">How it works <span aria-hidden="true">→</span></a>
-      <a href="/contributing">Contributing <span aria-hidden="true">→</span></a>
-    </div>
+  <div className="port-links" role="navigation" aria-label="Inside the port">
+    <a href="/what-works">
+      <strong>What works and what doesn't <span aria-hidden="true">→</span></strong>
+      <span>OLED display, touch, GPU, Wi-Fi, and current gaps.</span>
+    </a>
+    <a href="/how-it-works">
+      <strong>How it works <span aria-hidden="true">→</span></strong>
+      <span>Boot chain, arm64e translation, and Metal on Maxwell.</span>
+    </a>
+    <a href="/contributing">
+      <strong>Contributing <span aria-hidden="true">→</span></strong>
+      <span>Building from source, tests, and pull request rules.</span>
+    </a>
   </div>
 
   <div className="port-details">

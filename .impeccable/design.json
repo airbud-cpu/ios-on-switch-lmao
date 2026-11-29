@@ -1,26 +1,30 @@
 {
   "schemaVersion": 2,
-  "generatedAt": "2026-11-28T13:06:24Z",
-  "title": "Split Screen",
+  "generatedAt": "2026-11-28T17:04:00Z",
+  "title": "Click-In",
   "extensions": {
     "colorMeta": {
       "rose": {
         "role": "primary",
-        "displayName": "Rose"
+        "displayName": "Rail Rose"
       },
-      "plum": {
+      "periwinkle": {
+        "role": "accent",
+        "displayName": "Periwinkle"
+      },
+      "twilight": {
         "role": "neutral",
-        "displayName": "Plum"
+        "displayName": "Twilight Iris"
       },
       "selection": {
         "role": "neutral",
-        "displayName": "Selected surface"
+        "displayName": "Selected glass"
       }
     },
     "breakpoints": [
       {
         "name": "Single column",
-        "value": "700px"
+        "value": "720px"
       }
     ]
   },
@@ -29,17 +33,18 @@
       "name": "Selected row",
       "kind": "nav",
       "refersTo": "selected-row",
-      "description": "The current page or wizard step.",
+      "description": "Current documentation page, active wizard step, or selected card with highlighted border and tinted surface.",
       "html": "<a class=\"selected\" href=\"#\">Installation</a>",
-      "css": ".selected { background: #45374F; color: #FCF5FF; border-radius: 8px; padding: 8px 12px; font-weight: 600; }"
+      "css": ".selected { background: #271E4D; border: 1px solid #4D3D86; color: #F7F4FF; border-radius: 10px; padding: 8px 12px; font-weight: 600; }"
     }
   ],
   "narrative": {
-    "northStar": "Split Screen",
-    "overview": "A rose display between pearl rails supplies the project mark. Plum surfaces carry the documentation and desktop wizard.",
+    "northStar": "Click-In",
+    "overview": "Sculpted porcelain Joy-Con shoulders mid-snap around a frosted rose iPadOS display on a luminous periwinkle tile. Twilight iris surfaces, periwinkle borders, and sakura-rose actions unify the docs and desktop installer.",
     "keyCharacteristics": [
-      "Dark plum by default with a light reading mode.",
-      "Rose actions and a visible mark on the current selection."
+      "Twilight iris dark default paired with a porcelain iris light mode.",
+      "Tinted glass surfaces and crisp periwinkle border highlights on active navigation and selections.",
+      "Self-hosted Sora typography on the docs site and native system fonts with monospace disk telemetry in GPUI."
     ]
   }
 }
