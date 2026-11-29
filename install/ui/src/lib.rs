@@ -1,16 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 mod disk_watch;
-pub mod mock;
+mod driver;
 pub mod theme;
 mod views;
 
-pub use disk_watch::disk_confirm_token;
+use std::sync::Arc;
 
 use gpui::{AppContext, Bounds, WindowBounds, px, size};
-use gpui_kit::component::TitleBar;
-
-use crate::views::InstallerApp;
 use gpui_kit::assets::Assets;
+use gpui_kit::component::TitleBar;
+use switch_ipc::{IpcClient, SessionInfo};
+use switch_session::{InstallerController, SessionSnapshot};
+
+pub use switch_session::disk_confirm_token;
+
+use crate::disk_watch::WakeSignal;
+use crate::driver::SessionDriver;
+use crate::views::InstallerApp;
 
 pub const WINDOW_MIN_WIDTH: f32 = 920.0;
 pub const WINDOW_MIN_HEIGHT: f32 = 680.0;
@@ -19,8 +25,43 @@ pub const WINDOW_DEFAULT_HEIGHT: f32 = 760.0;
 pub const WINDOW_MAX_WIDTH: f32 = 1200.0;
 pub const WINDOW_MAX_HEIGHT: f32 = 860.0;
 
+pub fn run_gui(controller: Arc<InstallerController>, ipc_info: Option<SessionInfo>) {
+    let (driver, wake) = SessionDriver::local(controller, ipc_info);
+    run_with_driver(driver, wake);
+}
+
+pub fn run_gui_attached(client: IpcClient, initial_snapshot: SessionSnapshot) {
+    let (driver, wake) = SessionDriver::remote(client, initial_snapshot);
+    run_with_driver(driver, wake);
+}
+
 pub fn run_demo() {
-    gpui_kit::application().with_assets(Assets).run(|cx| {
+    let version = option_env!("CARGO_PKG_VERSION").unwrap_or("0.1.0");
+
+    #[cfg(feature = "mock")]
+    {
+        let backend = Arc::new(switch_session::MockBackend::new(switch_session::DemoScenario::Standard));
+        let session_id = format!("dev-{}", std::process::id());
+        let controller =
+            InstallerController::new(backend, session_id, version, switch_session::LocalOverrides::default());
+        let server = switch_ipc::IpcServer::bind(Arc::clone(&controller)).ok();
+        let ipc_info = server.as_ref().map(|s| s.info().clone());
+        run_gui(controller, ipc_info);
+        drop(server);
+    }
+
+    #[cfg(not(feature = "mock"))]
+    {
+        let backend = Arc::new(disk_watch::PreviewBackend);
+        let session_id = format!("preview-{}", std::process::id());
+        let controller =
+            InstallerController::new(backend, session_id, version, switch_session::LocalOverrides::default());
+        run_gui(controller, None);
+    }
+}
+
+fn run_with_driver(driver: SessionDriver, wake: WakeSignal) {
+    gpui_kit::application().with_assets(Assets).run(move |cx| {
         gpui_kit::init(cx);
         let mut options = TitleBar::window_options();
         options.window_bounds = Some(WindowBounds::Windowed(Bounds::centered(
@@ -30,8 +71,10 @@ pub fn run_demo() {
         )));
         options.window_min_size = Some(size(px(WINDOW_MIN_WIDTH), px(WINDOW_MIN_HEIGHT)));
 
-        gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| InstallerApp::new(window, cx)))
-            .expect("open installer window");
+        gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| InstallerApp::new(driver, wake, window, cx))
+        })
+        .expect("open installer window");
         apply_native_max_size(f64::from(WINDOW_MAX_WIDTH), f64::from(WINDOW_MAX_HEIGHT));
         cx.activate(true);
     });

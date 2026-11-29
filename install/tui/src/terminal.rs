@@ -48,12 +48,12 @@ pub enum FinalStatus {
     Error(ErrorSummary),
 }
 
-struct TerminalGuard {
-    terminal: Terminal<CrosstermBackend<Stdout>>,
+pub(crate) struct TerminalGuard {
+    pub(crate) terminal: Terminal<CrosstermBackend<Stdout>>,
 }
 
 impl TerminalGuard {
-    fn enter() -> Result<Self, TuiError> {
+    pub(crate) fn enter() -> Result<Self, TuiError> {
         if !stdout().is_tty() {
             return Err(TuiError::NotATty);
         }

@@ -46,7 +46,7 @@ fn default_sessions_base() -> PathBuf {
             return PathBuf::from(xdg).join("switch-ios").join("sessions");
         }
         let uid = unsafe { libc::geteuid() };
-        env::temp_dir().join(format!("switch-ios-{uid}")).join("sessions")
+        PathBuf::from(format!("/tmp/switch-ios-{uid}")).join("sessions")
     }
     #[cfg(windows)]
     {
@@ -55,6 +55,26 @@ fn default_sessions_base() -> PathBuf {
         }
         env::temp_dir().join("switch-ios").join("sessions")
     }
+}
+
+/// Ensures the Unix domain socket path stays safely below macOS `sun_path` (104 bytes) even when
+/// `SWITCH_INSTALLER_RUNTIME_DIR` or `TMPDIR` is deeply nested.
+#[cfg(unix)]
+pub(crate) fn unix_socket_path(dir: &Path, session_id: &str) -> Result<PathBuf> {
+    const MAX_SUN_PATH_BYTES: usize = 96;
+    let direct = dir.join(format!("{session_id}.sock"));
+    if direct.as_os_str().len() <= MAX_SUN_PATH_BYTES {
+        return Ok(direct);
+    }
+    let uid = unsafe { libc::geteuid() };
+    let short_dir = PathBuf::from(format!("/tmp/sw-{uid}"));
+    create_private_dir(&short_dir)?;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in direct.to_string_lossy().as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Ok(short_dir.join(format!("s-{hash:016x}.sock")))
 }
 
 fn create_private_dir(dir: &Path) -> io::Result<()> {

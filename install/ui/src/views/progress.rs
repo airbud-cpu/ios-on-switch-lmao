@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use gpui::{Context, FontWeight, IntoElement, ParentElement, ScrollHandle, SharedString, Styled, div, px, relative};
 use gpui_kit::component::ActiveTheme;
+use switch_session::{ActiveRunState, RunOutcome, SessionSnapshot, StageState, StageStatus, format_duration};
 
-use crate::mock::{RunOutcome, SimulatedRun, StageState, StageStatus, WizardState, format_duration};
-use crate::theme::{BalloonState, Palette, StatusMark, complete_plate, status_mark, step_balloon, warning_plate};
+use crate::theme::{
+    BalloonState, Palette, StatusMark, complete_plate, pill_badge, status_mark, step_balloon, warning_plate,
+};
 
 use super::InstallerApp;
 use super::log_console::render_console;
 
-pub fn render_progress(
-    state: &WizardState,
+pub(crate) fn render_progress(
+    state: &SessionSnapshot,
     log_scroll: &ScrollHandle,
     log_copied: bool,
     p: &Palette,
@@ -26,23 +28,30 @@ pub fn render_progress(
             ejected,
             preserved_note,
             next_steps,
-        } => render_done_plate(*ejected, preserved_note, next_steps, p).into_any_element(),
+            log_path,
+        } => render_done_plate(*ejected, preserved_note, next_steps, log_path.as_deref(), &mono, p).into_any_element(),
         RunOutcome::Failed {
             title,
             message,
             failed_stage,
             card_state,
-        } => render_failed_plate(title, message, failed_stage, card_state, &mono, p).into_any_element(),
-        RunOutcome::Cancelled { message } => {
-            let body = div()
-                .w_full()
-                .min_w_0()
-                .whitespace_normal()
-                .text_xs()
-                .text_color(p.body)
-                .child(message.clone())
-                .into_any_element();
-            warning_plate("Installation Cancelled", body, p).into_any_element()
+            log_path,
+        } => render_failed_plate(title, message, failed_stage, card_state, log_path.as_deref(), &mono, p)
+            .into_any_element(),
+        RunOutcome::Cancelled { message, log_path } => {
+            let mut body = div().w_full().min_w_0().flex().flex_col().gap(px(8.0)).child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_xs()
+                    .text_color(p.body)
+                    .child(message.clone()),
+            );
+            if let Some(path) = log_path.as_deref() {
+                body = body.child(render_log_path_box(path, &mono, p));
+            }
+            warning_plate("Installation Cancelled", body.into_any_element(), p).into_any_element()
         }
     };
 
@@ -58,13 +67,36 @@ pub fn render_progress(
         .child(render_console(run, log_scroll, log_copied, &mono, p, cx))
 }
 
-fn render_live_card(run: &SimulatedRun, mono: &SharedString, p: &Palette) -> impl IntoElement {
+fn render_live_card(run: &ActiveRunState, mono: &SharedString, p: &Palette) -> impl IntoElement {
     let pct = (run.overall_fraction() * 100.0).round() as u32;
     let active = run.active_stage();
-    let stage_title = active.map_or("Finishing", |s| s.label);
-    let detail = active.map_or("Finalizing", |s| s.detail.as_str());
+    let stage_title = active.map_or("Starting installation", |s| s.label.as_str());
+    let substage = active.and_then(|s| s.substage.as_deref());
+    let detail = active
+        .map(|s| s.detail.as_str())
+        .filter(|d| !d.is_empty())
+        .unwrap_or("Preparing...");
     let stats = active.map_or_else(String::new, StageState::progress_summary);
     let elapsed = format_duration(run.total_elapsed());
+
+    let mut title_row = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            div()
+                .whitespace_normal()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.ink)
+                .child(stage_title.to_owned()),
+        );
+    if let Some(sub) = substage {
+        title_row = title_row.child(pill_badge(sub.to_owned(), p.iris_soft, p.iris_ink));
+    }
 
     let stage_rows = run.stages.chunks(2).map(|pair| {
         let mut row = div().w_full().min_w_0().flex().gap(px(6.0));
@@ -77,15 +109,7 @@ fn render_live_card(run: &SimulatedRun, mono: &SharedString, p: &Palette) -> imp
         row
     });
 
-    let pipeline = div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(5.0))
-        .children(stage_rows);
-
-    div()
+    let mut card = div()
         .w_full()
         .min_w_0()
         .px(px(16.0))
@@ -105,16 +129,7 @@ fn render_live_card(run: &SimulatedRun, mono: &SharedString, p: &Palette) -> imp
                 .items_baseline()
                 .justify_between()
                 .gap(px(12.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.ink)
-                        .child(stage_title),
-                )
+                .child(title_row)
                 .child(
                     div()
                         .flex_shrink_0()
@@ -180,17 +195,29 @@ fn render_live_card(run: &SimulatedRun, mono: &SharedString, p: &Palette) -> imp
                         .text_color(p.ink_2)
                         .child(stats),
                 ),
-        )
-        .child(div().w_full().h(px(1.0)).bg(p.rule))
-        .child(pipeline)
+        );
+
+    if !run.stages.is_empty() {
+        let pipeline = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .children(stage_rows);
+        card = card.child(div().w_full().h(px(1.0)).bg(p.rule)).child(pipeline);
+    }
+
+    card
 }
 
 fn render_stage_tile(stage: &StageState, mono: &SharedString, p: &Palette) -> impl IntoElement {
     let active = stage.status == StageStatus::Active;
+    let skipped = stage.status == StageStatus::Skipped;
     let mark = match stage.status {
         StageStatus::Done => StatusMark::Filled,
         StageStatus::Active => StatusMark::Active,
-        StageStatus::Pending => StatusMark::Open,
+        StageStatus::Pending | StageStatus::Skipped => StatusMark::Open,
         StageStatus::Failed => StatusMark::Failed,
     };
 
@@ -222,12 +249,12 @@ fn render_stage_tile(stage: &StageState, mono: &SharedString, p: &Palette) -> im
                         } else {
                             FontWeight::NORMAL
                         })
-                        .text_color(if stage.status == StageStatus::Pending {
+                        .text_color(if matches!(stage.status, StageStatus::Pending | StageStatus::Skipped) {
                             p.ink_2
                         } else {
                             p.ink
                         })
-                        .child(stage.short_label),
+                        .child(stage.short_label.clone()),
                 ),
         )
         .child(
@@ -263,6 +290,10 @@ fn render_stage_tile(stage: &StageState, mono: &SharedString, p: &Palette) -> im
         .justify_center()
         .child(content);
 
+    if skipped {
+        tile = tile.opacity(0.62);
+    }
+
     if active {
         tile = tile.child(
             div().w_full().px(px(10.0)).pb(px(4.0)).child(
@@ -279,7 +310,14 @@ fn render_stage_tile(stage: &StageState, mono: &SharedString, p: &Palette) -> im
     tile
 }
 
-fn render_done_plate(ejected: bool, preserved_note: &str, next_steps: &[String], p: &Palette) -> impl IntoElement {
+fn render_done_plate(
+    ejected: bool,
+    preserved_note: &str,
+    next_steps: &[String],
+    log_path: Option<&str>,
+    mono: &SharedString,
+    p: &Palette,
+) -> impl IntoElement {
     let steps = div()
         .w_full()
         .min_w_0()
@@ -305,7 +343,7 @@ fn render_done_plate(ejected: bool, preserved_note: &str, next_steps: &[String],
                 )
         }));
 
-    let body = div()
+    let mut body = div()
         .w_full()
         .min_w_0()
         .flex()
@@ -334,10 +372,13 @@ fn render_done_plate(ejected: bool, preserved_note: &str, next_steps: &[String],
                 ),
         )
         .child(div().w_full().h(px(1.0)).bg(p.rule))
-        .child(steps)
-        .into_any_element();
+        .child(steps);
 
-    complete_plate("Installation Complete", body, p)
+    if let Some(path) = log_path {
+        body = body.child(render_log_path_box(path, mono, p));
+    }
+
+    complete_plate("Installation Complete", body.into_any_element(), p)
 }
 
 fn render_failed_plate(
@@ -345,10 +386,11 @@ fn render_failed_plate(
     message: &str,
     failed_stage: &str,
     card_state: &str,
+    log_path: Option<&str>,
     mono: &SharedString,
     p: &Palette,
 ) -> impl IntoElement {
-    let body = div()
+    let mut body = div()
         .w_full()
         .min_w_0()
         .flex()
@@ -390,8 +432,28 @@ fn render_failed_plate(
                 .text_xs()
                 .text_color(p.body)
                 .child(format!("Card state: {card_state}")),
-        )
-        .into_any_element();
+        );
 
-    warning_plate(title.to_owned(), body, p)
+    if let Some(path) = log_path {
+        body = body.child(render_log_path_box(path, mono, p));
+    }
+
+    warning_plate(title.to_owned(), body.into_any_element(), p)
+}
+
+fn render_log_path_box(path: &str, mono: &SharedString, p: &Palette) -> impl IntoElement {
+    div()
+        .w_full()
+        .min_w_0()
+        .whitespace_normal()
+        .px(px(10.0))
+        .py(px(7.0))
+        .bg(p.track)
+        .border_1()
+        .border_color(p.rule)
+        .rounded(px(8.0))
+        .font_family(mono.clone())
+        .text_xs()
+        .text_color(p.ink_2)
+        .child(format!("Log file: {path}"))
 }

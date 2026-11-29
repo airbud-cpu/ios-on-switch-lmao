@@ -3,16 +3,16 @@ use gpui::{Context, Entity, FontWeight, IntoElement, ParentElement, SharedString
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::slider::{Slider, SliderState};
 use gpui_kit::component::{ActiveTheme, Disableable};
+use switch_session::{COARSE_STEP_BYTES, FINE_STEP_BYTES, GIB, SessionSnapshot, format_bytes, format_gib};
 
-use crate::mock::{COARSE_STEP_BYTES, FINE_STEP_BYTES, GIB, WizardState, format_bytes, format_gib};
 use crate::theme::{Palette, section_header, segmented_bar};
 
 use super::InstallerApp;
 
 const PRESET_GIBS: [u64; 4] = [32, 64, 128, 256];
 
-pub fn render_size_config(
-    state: &WizardState,
+pub(crate) fn render_size_config(
+    state: &SessionSnapshot,
     slider: &Entity<SliderState>,
     p: &Palette,
     cx: &mut Context<InstallerApp>,

@@ -5,13 +5,13 @@ use gpui::{
 };
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::button::Button;
+use switch_session::{HostSpaceShortfall, Mode, SessionSnapshot, format_bytes, format_gib};
 
-use crate::mock::{HostSpaceShortfall, Mode, WizardState, format_bytes, format_gib};
 use crate::theme::{Palette, section_header, warning_plate};
 
 use super::InstallerApp;
 
-pub fn render_setup(state: &WizardState, p: &Palette, cx: &mut Context<InstallerApp>) -> impl IntoElement {
+pub(crate) fn render_setup(state: &SessionSnapshot, p: &Palette, cx: &mut Context<InstallerApp>) -> impl IntoElement {
     let mono = cx.theme().mono_font_family.clone();
     let card_note = state
         .selected_card()
@@ -108,100 +108,116 @@ pub fn render_setup(state: &WizardState, p: &Palette, cx: &mut Context<Installer
     );
 
     if state.mode.needs_build() {
-        let rows = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .children(state.builds.iter().enumerate().map(|(idx, build)| {
-                let supported = build.is_supported();
-                let selected = state.selected_build_id == build.id && supported;
-                let build_id = build.id.clone();
+        let builds_block = if state.builds.is_empty() {
+            div()
+                .w_full()
+                .min_w_0()
+                .whitespace_normal()
+                .p(px(14.0))
+                .bg(p.paper_2)
+                .border_1()
+                .border_color(p.rule)
+                .rounded(px(10.0))
+                .text_xs()
+                .text_color(p.ink_2)
+                .child("No iPadOS releases loaded. Check your catalog configuration or switch to Partition microSD.")
+                .into_any_element()
+        } else {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .children(state.builds.iter().enumerate().map(|(idx, build)| {
+                    let supported = build.is_supported();
+                    let selected = state.selected_build_id.as_deref() == Some(build.id.as_str()) && supported;
+                    let build_id = build.id.clone();
 
-                let mut row = div()
-                    .id(("build-row", idx))
-                    .w_full()
-                    .px(px(14.0))
-                    .py(px(9.0))
-                    .rounded(px(10.0))
-                    .border_1()
-                    .border_color(if selected { p.rule_strong } else { p.rule })
-                    .bg(if selected { p.selected } else { p.paper_2 })
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0));
-
-                if supported {
-                    row = row.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.selected_build_id = build_id.clone();
-                        cx.notify();
-                    }));
-                    if !selected {
-                        row = row.hover(|s| s.border_color(p.iris));
-                    }
-                } else {
-                    row = row.opacity(0.68);
-                }
-
-                let left = div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_baseline()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if supported { p.ink } else { p.ink_2 })
-                                    .child(build.label.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_family(mono.clone())
-                                    .text_color(p.ink_2)
-                                    .child(format!("{} · {}", build.id, build.product)),
-                            ),
-                    )
-                    .child(
-                        div().whitespace_normal().text_xs().text_color(p.ink_2).child(
-                            build
-                                .unsupported_reason
-                                .clone()
-                                .unwrap_or_else(|| build.download_summary.clone()),
-                        ),
-                    );
-
-                let right_badge = if !supported {
-                    div()
-                        .flex_shrink_0()
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded_full()
+                    let mut row = div()
+                        .id(("build-row", idx))
+                        .w_full()
+                        .px(px(14.0))
+                        .py(px(9.0))
+                        .rounded(px(10.0))
                         .border_1()
-                        .border_color(p.rule)
-                        .text_color(p.ink_2)
-                        .text_xs()
-                        .child("Incompatible")
-                } else {
-                    div()
-                        .flex_shrink_0()
-                        .text_xs()
-                        .font_family(mono.clone())
-                        .text_color(if selected { p.body } else { p.ink_2 })
-                        .child(build.release_tag.clone())
-                };
+                        .border_color(if selected { p.rule_strong } else { p.rule })
+                        .bg(if selected { p.selected } else { p.paper_2 })
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0));
 
-                row.child(left).child(right_badge)
-            }));
+                    if supported {
+                        row = row.cursor_pointer().on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_build(build_id.clone(), window, cx);
+                        }));
+                        if !selected {
+                            row = row.hover(|s| s.border_color(p.iris));
+                        }
+                    } else {
+                        row = row.opacity(0.68);
+                    }
+
+                    let left = div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_baseline()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if supported { p.ink } else { p.ink_2 })
+                                        .child(build.label.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(mono.clone())
+                                        .text_color(p.ink_2)
+                                        .child(format!("{} · {}", build.id, build.product)),
+                                ),
+                        )
+                        .child(
+                            div().whitespace_normal().text_xs().text_color(p.ink_2).child(
+                                build
+                                    .unsupported_reason
+                                    .clone()
+                                    .unwrap_or_else(|| build.download_summary.clone()),
+                            ),
+                        );
+
+                    let right_badge = if !supported {
+                        div()
+                            .flex_shrink_0()
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(p.rule)
+                            .text_color(p.ink_2)
+                            .text_xs()
+                            .child("Incompatible")
+                    } else {
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .font_family(mono.clone())
+                            .text_color(if selected { p.body } else { p.ink_2 })
+                            .child(build.release_tag.clone())
+                    };
+
+                    row.child(left).child(right_badge)
+                }))
+                .into_any_element()
+        };
 
         content = content.child(
             div()
@@ -209,7 +225,7 @@ pub fn render_setup(state: &WizardState, p: &Palette, cx: &mut Context<Installer
                 .flex_col()
                 .gap(px(6.0))
                 .child(section_header("iPadOS release", None, p))
-                .child(rows),
+                .child(builds_block),
         );
     } else {
         content = content.child(
@@ -238,8 +254,8 @@ pub fn render_setup(state: &WizardState, p: &Palette, cx: &mut Context<Installer
     content
 }
 
-pub fn render_host_space_warning(
-    state: &WizardState,
+pub(crate) fn render_host_space_warning(
+    state: &SessionSnapshot,
     shortfall: HostSpaceShortfall,
     mono: &SharedString,
     p: &Palette,
@@ -263,7 +279,7 @@ pub fn render_host_space_warning(
             .child(detail),
     );
 
-    if !state.host_cache_path.is_empty() {
+    if !state.host_space.cache_path.is_empty() {
         body = body.child(
             div()
                 .w_full()
@@ -278,7 +294,7 @@ pub fn render_host_space_warning(
                 .font_family(mono.clone())
                 .text_xs()
                 .text_color(p.ink_2)
-                .child(format!("Cache folder: {}", state.host_cache_path)),
+                .child(format!("Cache folder: {}", state.host_space.cache_path)),
         );
     }
 
@@ -288,7 +304,7 @@ pub fn render_host_space_warning(
                 .outline()
                 .compact()
                 .label("Check again")
-                .on_click(cx.listener(|this, _, _, cx| this.refresh_host_space(cx))),
+                .on_click(cx.listener(|this, _, _, _| this.refresh_host_space())),
         ),
     );
 

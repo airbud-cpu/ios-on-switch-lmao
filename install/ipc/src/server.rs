@@ -40,7 +40,7 @@ impl IpcServer {
 
         #[cfg(unix)]
         let (info, accept_thread) = {
-            let sock_path = dir.join(format!("{session_id}.sock"));
+            let sock_path = crate::transport::unix_socket_path(&dir, &session_id)?;
             let _ = fs::remove_file(&sock_path);
             let listener = std::os::unix::net::UnixListener::bind(&sock_path)?;
             crate::transport::set_private_file_permissions(&sock_path)?;

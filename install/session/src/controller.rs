@@ -370,7 +370,6 @@ impl InstallerController {
             return;
         }
         inner.snapshot.connected_clients = count;
-        inner.snapshot.revision += 1;
         let rev = inner.snapshot.revision;
         broadcast(
             &mut inner,

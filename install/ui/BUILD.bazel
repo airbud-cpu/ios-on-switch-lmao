@@ -1,4 +1,3 @@
-load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("//bazel/lint:defs.bzl", "lint_files")
 
@@ -6,19 +5,13 @@ package(default_visibility = ["//visibility:public"])
 
 lint_files()
 
-bool_flag(
+alias(
     name = "mock",
-    build_setting_default = False,
-    scope = "target",
-)
-
-config_setting(
-    name = "mock_on",
-    flag_values = {":mock": "true"},
+    actual = "//install/session:mock",
 )
 
 _MOCK_FEATURES = select({
-    ":mock_on": ["mock"],
+    "//install/session:mock_on": ["mock"],
     "//conditions:default": [],
 })
 
@@ -26,11 +19,8 @@ rust_library(
     name = "switch_ui",
     srcs = [
         "src/disk_watch.rs",
+        "src/driver.rs",
         "src/lib.rs",
-        "src/mock/fixtures.rs",
-        "src/mock/mod.rs",
-        "src/mock/sim.rs",
-        "src/mock/types.rs",
         "src/theme.rs",
         "src/views/card.rs",
         "src/views/chrome.rs",
@@ -50,6 +40,8 @@ rust_library(
     crate_root = "src/lib.rs",
     deps = [
         "//install/disk:switch_disk",
+        "//install/ipc:switch_ipc",
+        "//install/session:switch_session",
         "@installer_crates//:gpui-kit",
         "@installer_crates//:gpui-pre",
     ],
@@ -63,6 +55,7 @@ rust_test(
     crate_root = "tests/mock_test.rs",
     deps = [
         ":switch_ui",
+        "//install/session:switch_session",
     ],
 )
 

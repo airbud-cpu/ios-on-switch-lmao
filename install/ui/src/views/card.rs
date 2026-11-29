@@ -5,13 +5,17 @@ use gpui::{
 };
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use switch_session::{CardOption, GateRejection, SessionSnapshot, format_bytes};
 
-use crate::mock::{CardOption, GateRejection, WizardState, format_bytes};
 use crate::theme::{Palette, StatusMark, pill_badge, segmented_bar, status_mark, warning_plate};
 
 use super::InstallerApp;
 
-pub fn render_card_picker(state: &WizardState, p: &Palette, cx: &mut Context<InstallerApp>) -> impl IntoElement {
+pub(crate) fn render_card_picker(
+    state: &SessionSnapshot,
+    p: &Palette,
+    cx: &mut Context<InstallerApp>,
+) -> impl IntoElement {
     let mono = cx.theme().mono_font_family.clone();
 
     if let Some(GateRejection::HekateNotFound {
@@ -56,7 +60,7 @@ pub fn render_card_picker(state: &WizardState, p: &Palette, cx: &mut Context<Ins
                     Button::new("hekate-reject-back")
                         .outline()
                         .label("Choose a different card")
-                        .on_click(cx.listener(|this, _, _, cx| this.dismiss_rejection(cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.dismiss_rejection(window, cx))),
                 ),
             )
             .into_any_element();
@@ -176,7 +180,7 @@ pub fn render_card_picker(state: &WizardState, p: &Palette, cx: &mut Context<Ins
 fn render_card_row(
     idx: usize,
     card: &CardOption,
-    state: &WizardState,
+    state: &SessionSnapshot,
     mono: &SharedString,
     p: &Palette,
     cx: &mut Context<InstallerApp>,
@@ -210,7 +214,7 @@ fn render_card_row(
         plate = plate.opacity(0.68);
     }
 
-    let badge_text = if card.has_hekate {
+    let badge_text = if card.has_hekate || card.is_image_file {
         card.slot.label()
     } else {
         "FAT32".to_owned()

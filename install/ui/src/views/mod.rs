@@ -18,35 +18,41 @@ use gpui::{
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
+use switch_session::{GIB, HardmodStatus, Mode, SessionCommand, SessionSnapshot, SwitchModel, WizardStep};
 
-#[cfg(not(feature = "mock"))]
-use crate::disk_watch::probe_host_space;
-use crate::disk_watch::{WakeSignal, default_cache_dir, probe_live_cards};
-use crate::mock::{DemoScenario, GIB, HardmodStatus, Mode, SwitchModel, WizardState, WizardStep};
+#[cfg(feature = "mock")]
+use switch_session::DemoScenario;
+
+use crate::disk_watch::WakeSignal;
+use crate::driver::SessionDriver;
 use crate::theme::{Palette, apply_installer_theme};
 use crate::{WINDOW_MAX_HEIGHT, WINDOW_MAX_WIDTH, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH};
 
-pub struct InstallerApp {
-    pub(crate) state: WizardState,
+pub(crate) struct InstallerApp {
+    driver: SessionDriver,
+    pub(crate) snapshot: SessionSnapshot,
+    pub(crate) remote_disconnected: bool,
     brand_mark: Arc<RenderImage>,
     pub(crate) dark: bool,
     #[cfg(feature = "mock")]
     pub(crate) show_simulation_controls: bool,
     confirm_input: Entity<InputState>,
     size_slider: Entity<SliderState>,
+    slider_bounds: (f32, f32),
+    syncing_widgets: bool,
     log_scroll: ScrollHandle,
     last_log_count: usize,
     pub(crate) log_copied: bool,
     _confirm_sub: Subscription,
     _slider_sub: Subscription,
     _bounds_sub: Subscription,
+    _session_task: Task<()>,
     _disk_watcher: Option<switch_disk::Watcher>,
-    _disk_watch_task: Task<()>,
-    run_task: Option<Task<()>>,
+    _disk_watch_task: Option<Task<()>>,
 }
 
 impl InstallerApp {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(driver: SessionDriver, wake: WakeSignal, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let brand_mark = cx
             .svg_renderer()
             .render_single_frame(include_bytes!("../../../../.github/logo.svg"), 1.0)
@@ -54,21 +60,36 @@ impl InstallerApp {
         window.set_window_title("Switch iPadOS Installer");
         let dark = true;
         apply_installer_theme(dark, cx);
-        #[cfg(feature = "mock")]
-        let initial_scenario = DemoScenario::Standard;
-        #[cfg(not(feature = "mock"))]
-        let initial_scenario = DemoScenario::NoCards;
-        let state = WizardState::new(initial_scenario);
 
-        let confirm_input = cx.new(|cx| InputState::new(window, cx).placeholder("Enter device name"));
+        let snapshot = driver.snapshot();
+        let remote_disconnected = driver.is_disconnected();
+        let initial_confirm = snapshot.confirm_text.clone();
+        let last_log_count = snapshot.run.as_ref().map_or(0, |r| r.logs.len());
+
+        let confirm_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("Enter device name");
+            if !initial_confirm.is_empty() {
+                input.set_value(initial_confirm, window, cx);
+            }
+            input
+        });
         let confirm_sub = cx.subscribe_in(&confirm_input, window, |this, input, event: &InputEvent, _, cx| {
+            if this.syncing_widgets {
+                return;
+            }
             if matches!(event, InputEvent::Change) {
-                this.state.confirm_text = input.read(cx).value().to_string();
-                cx.notify();
+                let text = input.read(cx).value().to_string();
+                if text != this.snapshot.confirm_text {
+                    this.snapshot.confirm_text = text.clone();
+                    if let Some(next) = this.driver.dispatch(SessionCommand::SetConfirmText { text }) {
+                        this.snapshot = next;
+                    }
+                    cx.notify();
+                }
             }
         });
 
-        let (size_slider, slider_sub) = build_size_slider(&state, window, cx);
+        let (size_slider, slider_bounds, slider_sub) = build_size_slider(&snapshot, window, cx);
         let bounds_sub = cx.observe_window_bounds(window, |_, window, cx| {
             if window.is_fullscreen() {
                 return;
@@ -83,32 +104,14 @@ impl InstallerApp {
             }
         });
 
-        let wake = WakeSignal::default();
-        let disk_signal = wake.clone();
-        let disk_watcher = switch_disk::watch(move |_| {
-            disk_signal.notify();
-        })
-        .ok();
-        wake.notify();
-
-        let disk_watch_task = cx.spawn_in(window, async move |this, cx| {
+        let session_task = cx.spawn_in(window, async move |this, cx| {
             loop {
                 wake.wait().await;
-                cx.background_executor().timer(Duration::from_millis(150)).await;
-                let (live, cache_path, host_avail) = cx
-                    .background_executor()
-                    .spawn(async {
-                        let cache_dir = default_cache_dir();
-                        let avail = check_host_space(&cache_dir);
-                        (probe_live_cards(), cache_dir.display().to_string(), avail)
-                    })
-                    .await;
                 let alive = this
                     .update_in(cx, |app, window, cx| {
-                        app.state.sync_live_cards(live);
-                        app.state.set_host_space(cache_path, host_avail);
-                        app.rebuild_size_slider(window, cx);
-                        cx.notify();
+                        let next = app.driver.snapshot();
+                        let disconnected = app.driver.is_disconnected();
+                        app.apply_snapshot(next, disconnected, window, cx);
                     })
                     .is_ok();
                 if !alive {
@@ -117,100 +120,188 @@ impl InstallerApp {
             }
         });
 
+        let (disk_watcher, disk_watch_task) = if driver.is_local() && !snapshot.mock {
+            let disk_wake = WakeSignal::default();
+            let disk_signal = disk_wake.clone();
+            let watcher = switch_disk::watch(move |_| {
+                disk_signal.notify();
+            })
+            .ok();
+            let task = cx.spawn(async move |this, cx| {
+                loop {
+                    disk_wake.wait().await;
+                    cx.background_executor().timer(Duration::from_millis(150)).await;
+                    let alive = this
+                        .update(cx, |app, _| {
+                            let _ = app.driver.dispatch(SessionCommand::RefreshCards);
+                            let _ = app.driver.dispatch(SessionCommand::RefreshHostSpace);
+                        })
+                        .is_ok();
+                    if !alive {
+                        break;
+                    }
+                }
+            });
+            (watcher, Some(task))
+        } else {
+            (None, None)
+        };
+
         Self {
-            state,
+            driver,
+            snapshot,
+            remote_disconnected,
             brand_mark,
             dark,
             #[cfg(feature = "mock")]
             show_simulation_controls: false,
             confirm_input,
             size_slider,
+            slider_bounds,
+            syncing_widgets: false,
             log_scroll: ScrollHandle::new(),
-            last_log_count: 0,
+            last_log_count,
             log_copied: false,
             _confirm_sub: confirm_sub,
             _slider_sub: slider_sub,
             _bounds_sub: bounds_sub,
+            _session_task: session_task,
             _disk_watcher: disk_watcher,
             _disk_watch_task: disk_watch_task,
-            run_task: None,
         }
     }
 
-    pub(crate) fn select_model(&mut self, model: SwitchModel, cx: &mut Context<Self>) {
-        self.state.select_model(model);
+    pub(crate) fn dispatch(&mut self, cmd: SessionCommand, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(next) = self.driver.dispatch(cmd) {
+            let disconnected = self.driver.is_disconnected();
+            self.apply_snapshot(next, disconnected, window, cx);
+        }
+    }
+
+    fn apply_snapshot(
+        &mut self,
+        next: SessionSnapshot,
+        disconnected: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_step = self.snapshot.step;
+        let prev_card = self.snapshot.selected_card_id.clone();
+        let prev_log_count = self.snapshot.run.as_ref().map_or(0, |r| r.logs.len());
+        let next_log_count = next.run.as_ref().map_or(0, |r| r.logs.len());
+
+        self.snapshot = next;
+        self.remote_disconnected = disconnected;
+
+        let context_changed = self.snapshot.step != prev_step || self.snapshot.selected_card_id != prev_card;
+        if context_changed || !self.driver.has_pending_confirm_edits() {
+            self.sync_confirm_input(window, cx);
+        }
+        self.sync_size_slider(window, cx);
+
+        if (self.snapshot.step == WizardStep::Progress && prev_step != WizardStep::Progress)
+            || next_log_count < prev_log_count
+        {
+            self.reset_log_view();
+        } else {
+            self.follow_new_logs();
+        }
         cx.notify();
     }
 
-    pub(crate) fn select_hardmod(&mut self, status: HardmodStatus, cx: &mut Context<Self>) {
-        self.state.select_hardmod(status);
-        cx.notify();
+    fn sync_confirm_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.confirm_input.read(cx).value();
+        if current.as_str() != self.snapshot.confirm_text.as_str() {
+            self.syncing_widgets = true;
+            let target = self.snapshot.confirm_text.clone();
+            self.confirm_input.update(cx, |input, cx| {
+                input.set_value(target, window, cx);
+            });
+            self.syncing_widgets = false;
+        }
     }
 
-    pub(crate) fn dismiss_rejection(&mut self, cx: &mut Context<Self>) {
-        self.state.dismiss_rejection();
-        cx.notify();
+    fn sync_size_slider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let bounds = slider_bounds_for(&self.snapshot);
+        if (bounds.0 - self.slider_bounds.0).abs() > 0.01 || (bounds.1 - self.slider_bounds.1).abs() > 0.01 {
+            let (slider, new_bounds, sub) = build_size_slider(&self.snapshot, window, cx);
+            self.size_slider = slider;
+            self.slider_bounds = new_bounds;
+            self._slider_sub = sub;
+            return;
+        }
+        let target_gib = ((self.snapshot.ios_size_bytes as f64 / GIB as f64) as f32).clamp(bounds.0, bounds.1);
+        let current_gib = self.size_slider.read(cx).value().start();
+        if (current_gib - target_gib).abs() > 0.01 {
+            self.syncing_widgets = true;
+            self.size_slider.update(cx, |s, cx| s.set_value(target_gib, window, cx));
+            self.syncing_widgets = false;
+        }
+    }
+
+    pub(crate) fn select_model(&mut self, model: SwitchModel, window: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch(SessionCommand::SelectModel { model }, window, cx);
+    }
+
+    pub(crate) fn select_hardmod(&mut self, status: HardmodStatus, window: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch(SessionCommand::SelectHardmod { status }, window, cx);
+    }
+
+    pub(crate) fn dismiss_rejection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch(SessionCommand::DismissRejection, window, cx);
     }
 
     pub(crate) fn select_mode(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
-        self.state.select_mode(mode);
-        self.rebuild_size_slider(window, cx);
-        cx.notify();
+        self.dispatch(SessionCommand::SelectMode { mode }, window, cx);
+    }
+
+    pub(crate) fn select_build(&mut self, build_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch(SessionCommand::SelectBuild { build_id }, window, cx);
     }
 
     pub(crate) fn select_card(&mut self, card_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.state.select_card(card_id);
-        self.clear_confirm_input(window, cx);
-        self.rebuild_size_slider(window, cx);
-        cx.notify();
+        self.dispatch(
+            SessionCommand::SelectCard {
+                card_id: card_id.to_owned(),
+            },
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn choose_resume_journal(&mut self, card_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.state.choose_resume_journal(card_id);
-        self.clear_confirm_input(window, cx);
-        cx.notify();
+        self.dispatch(
+            SessionCommand::ChooseResumeJournal {
+                card_id: card_id.to_owned(),
+            },
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn set_ios_size(&mut self, bytes: u64, window: &mut Window, cx: &mut Context<Self>) {
-        self.state.set_ios_size(bytes);
-        let gib = (self.state.ios_size_bytes as f64 / GIB as f64) as f32;
-        self.size_slider.update(cx, |s, cx| s.set_value(gib, window, cx));
-        cx.notify();
+        self.dispatch(SessionCommand::SetIosSize { bytes }, window, cx);
     }
 
-    pub(crate) fn adjust_ios_size(&mut self, delta: i64, window: &mut Window, cx: &mut Context<Self>) {
-        self.state.adjust_ios_size(delta);
-        let gib = (self.state.ios_size_bytes as f64 / GIB as f64) as f32;
-        self.size_slider.update(cx, |s, cx| s.set_value(gib, window, cx));
-        cx.notify();
+    pub(crate) fn adjust_ios_size(&mut self, delta_bytes: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch(SessionCommand::AdjustIosSize { delta_bytes }, window, cx);
     }
 
-    pub(crate) fn refresh_host_space(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            let (cache_path, host_avail) = cx
-                .background_executor()
-                .spawn(async {
-                    let cache_dir = default_cache_dir();
-                    let avail = check_host_space(&cache_dir);
-                    (cache_dir.display().to_string(), avail)
-                })
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                app.state.set_host_space(cache_path, host_avail);
-                cx.notify();
-            });
-        })
-        .detach();
+    pub(crate) fn refresh_host_space(&mut self) {
+        let _ = self.driver.dispatch(SessionCommand::RefreshHostSpace);
+    }
+
+    pub(crate) fn jump_to_step(&mut self, step: WizardStep, window: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch(SessionCommand::JumpToStep { step }, window, cx);
+    }
+
+    pub(crate) fn prev_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch(SessionCommand::PrevStep, window, cx);
     }
 
     #[cfg(feature = "mock")]
     pub(crate) fn set_scenario(&mut self, scenario: DemoScenario, window: &mut Window, cx: &mut Context<Self>) {
-        self.run_task = None;
-        self.state.set_scenario(scenario);
-        self.clear_confirm_input(window, cx);
-        self.rebuild_size_slider(window, cx);
-        self.refresh_host_space(cx);
-        cx.notify();
+        self.dispatch(SessionCommand::SetScenario { scenario }, window, cx);
     }
 
     #[cfg(feature = "mock")]
@@ -220,76 +311,48 @@ impl InstallerApp {
         cx.notify();
     }
 
-    pub(crate) fn clear_confirm_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.state.confirm_text.clear();
-        self.confirm_input.update(cx, |input, cx| {
-            input.set_value("", window, cx);
-        });
-    }
-
-    fn rebuild_size_slider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (slider, sub) = build_size_slider(&self.state, window, cx);
-        self.size_slider = slider;
-        self._slider_sub = sub;
-    }
-
     pub(crate) fn copy_logs(&mut self, cx: &mut Context<Self>) {
-        if let Some(run) = self.state.run.as_ref() {
-            cx.write_to_clipboard(ClipboardItem::new_string(run.logs.join("\n")));
+        if let Some(run) = self.snapshot.run.as_ref() {
+            let text = run
+                .logs
+                .iter()
+                .map(|entry| entry.message.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
             self.log_copied = true;
             cx.notify();
         }
     }
 
     pub(crate) fn advance_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let prev = self.state.step;
-        self.state.next_step();
-        if self.state.step == WizardStep::Setup && prev != WizardStep::Setup {
-            self.refresh_host_space(cx);
-        } else if self.state.step == WizardStep::Confirm && prev != WizardStep::Confirm {
-            self.clear_confirm_input(window, cx);
-            self.refresh_host_space(cx);
-        } else if self.state.step == WizardStep::Progress {
-            self.reset_log_view();
-            self.spawn_run_loop(cx);
+        let prev = self.snapshot.step;
+        self.dispatch(SessionCommand::NextStep, window, cx);
+        if matches!(self.snapshot.step, WizardStep::Setup | WizardStep::Confirm) && self.snapshot.step != prev {
+            self.refresh_host_space();
         }
-        cx.notify();
     }
 
-    pub(crate) fn retry_install(&mut self, cx: &mut Context<Self>) {
-        self.state.start_run();
-        self.reset_log_view();
-        self.spawn_run_loop(cx);
-        cx.notify();
+    pub(crate) fn retry_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch(SessionCommand::RetryInstall, window, cx);
     }
 
-    pub(crate) fn cancel_install(&mut self, cx: &mut Context<Self>) {
-        if let Some(run) = self.state.run.as_mut()
-            && run.cancel()
-        {
-            self.run_task = None;
-            self.follow_new_logs();
-            cx.notify();
-        }
+    pub(crate) fn cancel_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch(SessionCommand::CancelInstall, window, cx);
     }
 
     pub(crate) fn restart_wizard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.run_task = None;
-        self.state.restart();
-        self.reset_log_view();
-        self.clear_confirm_input(window, cx);
-        self.rebuild_size_slider(window, cx);
-        cx.notify();
+        self.dispatch(SessionCommand::Restart, window, cx);
     }
 
     fn reset_log_view(&mut self) {
-        self.last_log_count = self.state.run.as_ref().map_or(0, |r| r.logs.len());
+        self.last_log_count = self.snapshot.run.as_ref().map_or(0, |r| r.logs.len());
         self.log_copied = false;
         self.log_scroll.scroll_to_bottom();
     }
 
     fn follow_new_logs(&mut self) {
-        let count = self.state.run.as_ref().map_or(0, |r| r.logs.len());
+        let count = self.snapshot.run.as_ref().map_or(0, |r| r.logs.len());
         if count > self.last_log_count {
             self.last_log_count = count;
             self.log_copied = false;
@@ -300,33 +363,12 @@ impl InstallerApp {
             }
         }
     }
-
-    fn spawn_run_loop(&mut self, cx: &mut Context<Self>) {
-        let tick_interval = Duration::from_millis(120);
-        self.run_task = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(tick_interval).await;
-                let keep_going = this
-                    .update(cx, |app, cx| {
-                        let mode = app.state.mode;
-                        let cont = app.state.run.as_mut().is_some_and(|run| run.tick(tick_interval, mode));
-                        app.follow_new_logs();
-                        cx.notify();
-                        cont
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
-                }
-            }
-        }));
-    }
 }
 
 impl Render for InstallerApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_mode(self.dark);
-        let step = self.state.step;
+        let step = self.snapshot.step;
 
         let step_header = div()
             .w_full()
@@ -353,7 +395,7 @@ impl Render for InstallerApp {
             );
 
         let content_area = if step == WizardStep::Progress {
-            let body = progress::render_progress(&self.state, &self.log_scroll, self.log_copied, &p, cx);
+            let body = progress::render_progress(&self.snapshot, &self.log_scroll, self.log_copied, &p, cx);
             div()
                 .w_full()
                 .flex_1()
@@ -380,13 +422,15 @@ impl Render for InstallerApp {
                 .into_any_element()
         } else {
             let body = match step {
-                WizardStep::Model => console::render_model_step(&self.state, &p, cx).into_any_element(),
-                WizardStep::Hardmod => console::render_hardmod_step(&self.state, &p, cx).into_any_element(),
-                WizardStep::Card => card::render_card_picker(&self.state, &p, cx).into_any_element(),
-                WizardStep::Setup => setup::render_setup(&self.state, &p, cx).into_any_element(),
-                WizardStep::Size => size::render_size_config(&self.state, &self.size_slider, &p, cx).into_any_element(),
+                WizardStep::Model => console::render_model_step(&self.snapshot, &p, cx).into_any_element(),
+                WizardStep::Hardmod => console::render_hardmod_step(&self.snapshot, &p, cx).into_any_element(),
+                WizardStep::Card => card::render_card_picker(&self.snapshot, &p, cx).into_any_element(),
+                WizardStep::Setup => setup::render_setup(&self.snapshot, &p, cx).into_any_element(),
+                WizardStep::Size => {
+                    size::render_size_config(&self.snapshot, &self.size_slider, &p, cx).into_any_element()
+                }
                 WizardStep::Confirm => {
-                    confirm::render_confirm(&self.state, &self.confirm_input, &p, cx).into_any_element()
+                    confirm::render_confirm(&self.snapshot, &self.confirm_input, &p, cx).into_any_element()
                 }
                 WizardStep::Progress => unreachable!(),
             };
@@ -441,30 +485,24 @@ impl Render for InstallerApp {
     }
 }
 
-fn check_host_space(cache_dir: &std::path::Path) -> Option<u64> {
-    #[cfg(feature = "mock")]
-    {
-        let _ = cache_dir;
-        None
-    }
-    #[cfg(not(feature = "mock"))]
-    {
-        probe_host_space(cache_dir)
-    }
-}
-
-fn build_size_slider(
-    state: &WizardState,
-    window: &mut Window,
-    cx: &mut Context<InstallerApp>,
-) -> (Entity<SliderState>, Subscription) {
-    let (min_gib, max_gib) = state
+fn slider_bounds_for(snapshot: &SessionSnapshot) -> (f32, f32) {
+    snapshot
         .selected_card()
         .and_then(|c| c.size_constraints.as_ref())
         .map_or((16.0_f32, 256.0_f32), |c| {
-            ((c.min_bytes / GIB) as f32, (c.max_bytes / GIB).max(16) as f32)
-        });
-    let current_gib = ((state.ios_size_bytes as f64 / GIB as f64) as f32).clamp(min_gib, max_gib);
+            let min = (c.min_bytes / GIB).max(1);
+            let max = (c.max_bytes / GIB).max(min);
+            (min as f32, max as f32)
+        })
+}
+
+fn build_size_slider(
+    snapshot: &SessionSnapshot,
+    window: &mut Window,
+    cx: &mut Context<InstallerApp>,
+) -> (Entity<SliderState>, (f32, f32), Subscription) {
+    let (min_gib, max_gib) = slider_bounds_for(snapshot);
+    let current_gib = ((snapshot.ios_size_bytes as f64 / GIB as f64) as f32).clamp(min_gib, max_gib);
 
     let slider = cx.new(|_| {
         SliderState::new()
@@ -473,11 +511,15 @@ fn build_size_slider(
             .step(1.0)
             .default_value(current_gib)
     });
-    let sub = cx.subscribe_in(&slider, window, |this, _, event: &SliderEvent, _, cx| {
+    let sub = cx.subscribe_in(&slider, window, |this, _, event: &SliderEvent, window, cx| {
+        if this.syncing_widgets {
+            return;
+        }
         let (SliderEvent::Change(val) | SliderEvent::Release(val)) = event;
         let bytes = (val.start().round().max(1.0) as u64).saturating_mul(GIB);
-        this.state.set_ios_size(bytes);
-        cx.notify();
+        if bytes != this.snapshot.ios_size_bytes {
+            this.dispatch(SessionCommand::SetIosSize { bytes }, window, cx);
+        }
     });
-    (slider, sub)
+    (slider, (min_gib, max_gib), sub)
 }

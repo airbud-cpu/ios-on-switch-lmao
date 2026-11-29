@@ -1,55 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use std::env;
 use std::future::Future;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
-
-use switch_disk::{Bus, Disk};
-
-use crate::mock::{
-    ALIGN_BYTES, CardOption, GIB, RelocationEstimate, SizeConstraints, SlotStatus, align_down, format_bytes,
-};
-
-const MIN_IOS_BYTES: u64 = 16 * GIB;
-const APP_DATA_DIR_NAME: &str = "switch-ios";
-
-pub fn default_cache_dir() -> PathBuf {
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(home) = env::var_os("HOME") {
-            return PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-                .join(APP_DATA_DIR_NAME)
-                .join("cache");
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(local) = env::var_os("LOCALAPPDATA") {
-            return PathBuf::from(local).join(APP_DATA_DIR_NAME).join("cache");
-        }
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        if let Some(xdg) = env::var_os("XDG_CACHE_HOME")
-            && !xdg.is_empty()
-        {
-            return PathBuf::from(xdg).join(APP_DATA_DIR_NAME);
-        }
-        if let Some(home) = env::var_os("HOME") {
-            return PathBuf::from(home).join(".cache").join(APP_DATA_DIR_NAME);
-        }
-    }
-    env::temp_dir().join(APP_DATA_DIR_NAME).join("cache")
-}
-
-#[cfg(not(feature = "mock"))]
-pub fn probe_host_space(cache_dir: &std::path::Path) -> Option<u64> {
-    switch_disk::available_space(cache_dir).ok()
-}
 
 #[derive(Default)]
 struct WakeState {
@@ -58,10 +11,10 @@ struct WakeState {
 }
 
 #[derive(Clone, Default)]
-pub struct WakeSignal(Arc<Mutex<WakeState>>);
+pub(crate) struct WakeSignal(Arc<Mutex<WakeState>>);
 
 impl WakeSignal {
-    pub fn notify(&self) {
+    pub(crate) fn notify(&self) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         state.pending = true;
         if let Some(waker) = state.waker.take() {
@@ -69,12 +22,12 @@ impl WakeSignal {
         }
     }
 
-    pub fn wait(&self) -> WakeWaiter {
+    pub(crate) fn wait(&self) -> WakeWaiter {
         WakeWaiter(self.0.clone())
     }
 }
 
-pub struct WakeWaiter(Arc<Mutex<WakeState>>);
+pub(crate) struct WakeWaiter(Arc<Mutex<WakeState>>);
 
 impl Future for WakeWaiter {
     type Output = ();
@@ -91,107 +44,206 @@ impl Future for WakeWaiter {
     }
 }
 
-pub fn probe_live_cards() -> Vec<CardOption> {
-    let Ok(disks) = switch_disk::list() else {
-        return Vec::new();
-    };
-    disks
-        .into_iter()
-        .filter(|d| d.pickable() && d.bus != Bus::Virtual)
-        .map(disk_to_card)
-        .collect()
-}
+#[cfg(not(feature = "mock"))]
+mod preview {
+    use std::env;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
 
-pub fn disk_confirm_token(path: &std::path::Path) -> String {
-    let raw = path.to_string_lossy();
-    if let Some(rest) = raw.strip_prefix(r"\\.\").or_else(|| raw.strip_prefix(r"\\?\")) {
-        return rest.to_owned();
+    use switch_disk::{Bus, Disk};
+    use switch_session::{
+        ALIGN_BYTES, BackendError, BackendRunEvent, BuildOption, CardOption, GIB, HostSpaceInfo, InstallerBackend,
+        RelocationEstimate, RunStartRequest, SizeConstraints, SlotStatus, align_down, compute_card_fingerprint,
+        disk_confirm_token, format_bytes,
+    };
+
+    const MIN_IOS_BYTES: u64 = 16 * GIB;
+    const APP_DATA_DIR_NAME: &str = "switch-ios";
+
+    pub struct PreviewBackend;
+
+    impl InstallerBackend for PreviewBackend {
+        fn list_cards(&self) -> Result<Vec<CardOption>, BackendError> {
+            Ok(probe_live_cards())
+        }
+
+        fn list_builds(&self) -> Result<Vec<BuildOption>, BackendError> {
+            Ok(Vec::new())
+        }
+
+        fn probe_host_space(&self) -> HostSpaceInfo {
+            let cache_dir = default_cache_dir();
+            HostSpaceInfo {
+                cache_path: cache_dir.display().to_string(),
+                available_bytes: switch_disk::available_space(&cache_dir).ok(),
+                total_bytes: switch_disk::total_space(&cache_dir).ok(),
+            }
+        }
+
+        fn start_run(
+            &self,
+            _req: RunStartRequest,
+            _cancel: Arc<AtomicBool>,
+            _on_event: Box<dyn Fn(BackendRunEvent) + Send + Sync>,
+        ) -> Result<(), BackendError> {
+            Err(BackendError::Message(
+                "Preview mode is read-only. Launch the installer binary for live writes.".to_owned(),
+            ))
+        }
     }
-    path.file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| raw.into_owned())
-}
 
-fn disk_to_card(disk: Disk) -> CardOption {
-    let device_path = disk.path.to_string_lossy().into_owned();
-    let id = disk_confirm_token(&disk.path);
+    fn default_cache_dir() -> PathBuf {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(home) = env::var_os("HOME") {
+                return PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join(APP_DATA_DIR_NAME)
+                    .join("cache");
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(local) = env::var_os("LOCALAPPDATA") {
+                return PathBuf::from(local).join(APP_DATA_DIR_NAME).join("cache");
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            if let Some(xdg) = env::var_os("XDG_CACHE_HOME")
+                && !xdg.is_empty()
+            {
+                return PathBuf::from(xdg).join(APP_DATA_DIR_NAME);
+            }
+            if let Some(home) = env::var_os("HOME") {
+                return PathBuf::from(home).join(".cache").join(APP_DATA_DIR_NAME);
+            }
+        }
+        env::temp_dir().join(APP_DATA_DIR_NAME).join("cache")
+    }
 
-    let name = if disk.model.trim().is_empty() {
-        format!("{} storage", bus_label(&disk.bus))
-    } else {
-        disk.model.trim().to_owned()
-    };
+    pub fn probe_live_cards() -> Vec<CardOption> {
+        let Ok(disks) = switch_disk::list() else {
+            return Vec::new();
+        };
+        disks
+            .into_iter()
+            .filter(|d| d.pickable() && d.bus != Bus::Virtual)
+            .map(disk_to_card)
+            .collect()
+    }
 
-    let has_hekate = disk.mounted().any(|vol| {
-        vol.mount_point.join("bootloader/hekate_ipl.ini").is_file()
-            && vol.mount_point.join("bootloader/payloads").is_dir()
-    });
+    fn disk_to_card(disk: Disk) -> CardOption {
+        let device_path = disk.path.to_string_lossy().into_owned();
+        let id = disk_confirm_token(&disk.path);
 
-    let slot = disk
-        .partitions
-        .iter()
-        .find(|part| {
-            let lower = part.name.to_ascii_lowercase();
-            lower == "ios" || lower == "ios-setup" || lower.contains("switchroot")
-        })
-        .map_or(SlotStatus::None, |part| SlotStatus::ExistingIos {
-            size_bytes: part.size,
-            partition_index: part.number,
+        let name = if disk.model.trim().is_empty() {
+            format!("{} storage", bus_label(&disk.bus))
+        } else {
+            disk.model.trim().to_owned()
+        };
+
+        let hekate_vol = disk.mounted().find(|vol| {
+            vol.mount_point.join("bootloader/hekate_ipl.ini").is_file()
+                && vol.mount_point.join("bootloader/payloads").is_dir()
+        });
+        let has_hekate = hekate_vol.is_some();
+        let mount_point = hekate_vol.map(|vol| vol.mount_point.display().to_string());
+
+        let slot = detect_slot(&disk);
+        let scheme = format!("{} · {}", bus_label(&disk.bus), partition_summary(&disk));
+        let layout_summary = match disk.mounted().next() {
+            Some(vol) => format!("{} at {}", vol.file_system, vol.mount_point.display()),
+            None => format!("{} unmounted", format_bytes(disk.size)),
+        };
+
+        let size_constraints = (disk.size >= 32 * GIB).then(|| {
+            let reserved = (disk.size / 10).max(8 * GIB);
+            let max_bytes = align_down(disk.size.saturating_sub(reserved), ALIGN_BYTES).max(MIN_IOS_BYTES);
+            SizeConstraints {
+                min_bytes: MIN_IOS_BYTES,
+                max_bytes,
+                default_bytes: None,
+                total_card_bytes: disk.size,
+                fat_total_bytes: disk.size.saturating_sub(reserved / 2),
+                fat_used_bytes: reserved / 2,
+                other_partitions_bytes: reserved / 2,
+                relocate_estimate: RelocationEstimate::Proportional,
+            }
         });
 
-    let scheme = format!("{} · {}", bus_label(&disk.bus), partition_summary(&disk));
-    let layout_summary = match disk.mounted().next() {
-        Some(vol) => format!("{} at {}", vol.file_system, vol.mount_point.display()),
-        None => format!("{} unmounted", format_bytes(disk.size)),
-    };
-
-    let size_constraints = (disk.size >= 32 * GIB).then(|| {
-        let reserved = (disk.size / 10).max(8 * GIB);
-        let max_bytes = align_down(disk.size.saturating_sub(reserved), ALIGN_BYTES).max(MIN_IOS_BYTES);
-        SizeConstraints {
-            min_bytes: MIN_IOS_BYTES,
-            max_bytes,
-            total_card_bytes: disk.size,
-            fat_total_bytes: disk.size.saturating_sub(reserved / 2),
-            fat_used_bytes: reserved / 2,
-            other_partitions_bytes: reserved / 2,
-            relocate_estimate: RelocationEstimate::Proportional,
+        let card_fingerprint = compute_card_fingerprint(&id, &device_path, disk.size, &layout_summary);
+        CardOption {
+            id,
+            device_path,
+            name,
+            capacity_bytes: disk.size,
+            scheme,
+            layout_summary,
+            card_fingerprint,
+            has_hekate,
+            mount_point,
+            confirm_case_sensitive: cfg!(not(target_os = "windows")),
+            is_image_file: false,
+            slot,
+            pending_journal: None,
+            size_constraints,
+            unusable_reason: None,
         }
-    });
+    }
 
-    CardOption {
-        id,
-        device_path,
-        name,
-        capacity_bytes: disk.size,
-        scheme,
-        layout_summary,
-        has_hekate,
-        slot,
-        pending_journal: None,
-        size_constraints,
-        unusable_reason: None,
+    fn detect_slot(disk: &Disk) -> SlotStatus {
+        for part in &disk.partitions {
+            if part.name.eq_ignore_ascii_case("ios-setup") {
+                return SlotStatus::ExistingSetup {
+                    size_bytes: part.size,
+                    partition_index: part.number,
+                };
+            }
+        }
+        for part in &disk.partitions {
+            if part.name.eq_ignore_ascii_case("ios") {
+                return SlotStatus::ExistingIos {
+                    size_bytes: part.size,
+                    partition_index: part.number,
+                };
+            }
+        }
+        for part in &disk.partitions {
+            let lower = part.name.to_ascii_lowercase();
+            if lower.contains("switchroot") || lower == "userdata" {
+                return SlotStatus::FreshCandidate {
+                    name: part.name.clone(),
+                    size_bytes: part.size,
+                    partition_index: part.number,
+                };
+            }
+        }
+        SlotStatus::None
+    }
+
+    fn bus_label(bus: &Bus) -> &'static str {
+        match bus {
+            Bus::Sd => "SD",
+            Bus::Usb => "USB",
+            Bus::Sata => "SATA",
+            Bus::Nvme => "NVMe",
+            Bus::Scsi => "SCSI",
+            Bus::Virtual => "Virtual",
+            Bus::Other(_) => "Removable",
+        }
+    }
+
+    fn partition_summary(disk: &Disk) -> String {
+        match disk.partitions.len() {
+            0 => "No partitions".to_owned(),
+            1 => "1 partition".to_owned(),
+            n => format!("{n} partitions"),
+        }
     }
 }
 
-fn bus_label(bus: &Bus) -> &'static str {
-    match bus {
-        Bus::Sd => "SD",
-        Bus::Usb => "USB",
-        Bus::Sata => "SATA",
-        Bus::Nvme => "NVMe",
-        Bus::Scsi => "SCSI",
-        Bus::Virtual => "Virtual",
-        Bus::Other(_) => "Removable",
-    }
-}
-
-fn partition_summary(disk: &Disk) -> String {
-    match disk.partitions.len() {
-        0 => "No partitions".to_owned(),
-        1 => "1 partition".to_owned(),
-        n => format!("{n} partitions"),
-    }
-}
+#[cfg(not(feature = "mock"))]
+pub(crate) use preview::PreviewBackend;

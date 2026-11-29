@@ -4,16 +4,20 @@ use gpui::{
 };
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::button::Button;
+use switch_session::{GateRejection, HardmodStatus, SessionSnapshot, SwitchModel};
 
-use crate::mock::{GateRejection, HardmodStatus, SwitchModel, WizardState};
 use crate::theme::{Palette, StatusMark, pill_badge, status_mark, warning_plate};
 
 use super::InstallerApp;
 
-pub fn render_model_step(state: &WizardState, p: &Palette, cx: &mut Context<InstallerApp>) -> impl IntoElement {
+pub(crate) fn render_model_step(
+    state: &SessionSnapshot,
+    p: &Palette,
+    cx: &mut Context<InstallerApp>,
+) -> impl IntoElement {
     let mono = cx.theme().mono_font_family.clone();
 
-    if let Some(GateRejection::UnsupportedModel(model)) = state.rejection {
+    if let Some(GateRejection::UnsupportedModel { model }) = state.rejection {
         let body = div()
             .w_full()
             .min_w_0()
@@ -38,7 +42,7 @@ pub fn render_model_step(state: &WizardState, p: &Palette, cx: &mut Context<Inst
                     Button::new("model-reject-back")
                         .outline()
                         .label("Choose a different model")
-                        .on_click(cx.listener(|this, _, _, cx| this.dismiss_rejection(cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.dismiss_rejection(window, cx))),
                 ),
             )
             .into_any_element();
@@ -73,7 +77,7 @@ pub fn render_model_step(state: &WizardState, p: &Palette, cx: &mut Context<Inst
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
-                    .on_click(cx.listener(move |this, _, _, cx| this.select_model(model, cx)));
+                    .on_click(cx.listener(move |this, _, window, cx| this.select_model(model, window, cx)));
 
                 if !selected {
                     card = card.hover(|s| s.border_color(p.iris));
@@ -124,7 +128,11 @@ pub fn render_model_step(state: &WizardState, p: &Palette, cx: &mut Context<Inst
     div().w_full().flex().flex_col().gap(px(10.0)).children(rows)
 }
 
-pub fn render_hardmod_step(state: &WizardState, p: &Palette, cx: &mut Context<InstallerApp>) -> impl IntoElement {
+pub(crate) fn render_hardmod_step(
+    state: &SessionSnapshot,
+    p: &Palette,
+    cx: &mut Context<InstallerApp>,
+) -> impl IntoElement {
     if state.rejection == Some(GateRejection::NotHardmodded) {
         let body = div()
             .w_full()
@@ -148,7 +156,7 @@ pub fn render_hardmod_step(state: &WizardState, p: &Palette, cx: &mut Context<In
                     Button::new("hardmod-reject-back")
                         .outline()
                         .label("Go back")
-                        .on_click(cx.listener(|this, _, _, cx| this.dismiss_rejection(cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.dismiss_rejection(window, cx))),
                 ),
             )
             .into_any_element();
@@ -183,7 +191,7 @@ pub fn render_hardmod_step(state: &WizardState, p: &Palette, cx: &mut Context<In
                 .items_center()
                 .justify_between()
                 .gap(px(12.0))
-                .on_click(cx.listener(move |this, _, _, cx| this.select_hardmod(status, cx)));
+                .on_click(cx.listener(move |this, _, window, cx| this.select_hardmod(status, window, cx)));
 
             if !selected {
                 card = card.hover(|s| s.border_color(p.iris));

@@ -5,14 +5,14 @@ use gpui::{
 };
 use gpui_kit::component::button::Button;
 use gpui_kit::component::scroll::ScrollableElement;
+use switch_session::{ActiveRunState, LogEntry, LogLevel, RunOutcome};
 
-use crate::mock::{RunOutcome, SimulatedRun};
 use crate::theme::{Palette, StatusMark, status_mark};
 
 use super::InstallerApp;
 
-pub fn render_console(
-    run: &SimulatedRun,
+pub(crate) fn render_console(
+    run: &ActiveRunState,
     log_scroll: &ScrollHandle,
     log_copied: bool,
     mono: &SharedString,
@@ -86,7 +86,7 @@ pub fn render_console(
                 ),
         );
 
-    let rows = run.logs.iter().map(|line| render_log_line(line, mono, p));
+    let rows = run.logs.iter().map(|entry| render_log_entry(entry, mono, p));
 
     div()
         .w_full()
@@ -125,7 +125,8 @@ pub fn render_console(
         )
 }
 
-fn render_log_line(line: &str, mono: &SharedString, p: &Palette) -> impl IntoElement {
+fn render_log_entry(entry: &LogEntry, mono: &SharedString, p: &Palette) -> impl IntoElement {
+    let line = entry.message.as_str();
     let base = div()
         .w_full()
         .min_w_0()
@@ -163,15 +164,32 @@ fn render_log_line(line: &str, mono: &SharedString, p: &Palette) -> impl IntoEle
     } else if let Some(msg) = line.strip_prefix("[info] ") {
         ("[info]", msg, p.ink_2, p.body)
     } else {
-        return base.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .whitespace_normal()
-                .text_color(p.body)
-                .child(line.to_owned()),
-        );
+        let mut text = div().flex_1().min_w_0().whitespace_normal().child(line.to_owned());
+        text = match entry.level {
+            LogLevel::Error => text.text_color(p.danger_ink),
+            LogLevel::Warn => text.text_color(p.accent),
+            LogLevel::Milestone => text.font_weight(FontWeight::SEMIBOLD).text_color(p.ink),
+            LogLevel::Info => text.text_color(p.body),
+        };
+        return base.child(text);
     };
+
+    let body_text = div()
+        .flex_1()
+        .min_w_0()
+        .whitespace_normal()
+        .text_color(match entry.level {
+            LogLevel::Error => p.danger_ink,
+            LogLevel::Warn => p.accent,
+            LogLevel::Milestone => p.ink,
+            LogLevel::Info => body_color,
+        })
+        .font_weight(if entry.level == LogLevel::Milestone {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .child(rest.to_owned());
 
     base.child(
         div()
@@ -180,12 +198,5 @@ fn render_log_line(line: &str, mono: &SharedString, p: &Palette) -> impl IntoEle
             .text_color(prefix_color)
             .child(prefix),
     )
-    .child(
-        div()
-            .flex_1()
-            .min_w_0()
-            .whitespace_normal()
-            .text_color(body_color)
-            .child(rest.to_owned()),
-    )
+    .child(body_text)
 }

@@ -2,15 +2,15 @@
 use gpui::{Context, Entity, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, px};
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::input::{Input, InputState};
+use switch_session::{SessionSnapshot, format_bytes, format_gib};
 
-use crate::mock::{WizardState, format_bytes, format_gib};
 use crate::theme::{Palette, StatusMark, section_header, status_mark, warning_plate};
 
 use super::InstallerApp;
 use super::setup::render_host_space_warning;
 
-pub fn render_confirm(
-    state: &WizardState,
+pub(crate) fn render_confirm(
+    state: &SessionSnapshot,
     confirm_input: &Entity<InputState>,
     p: &Palette,
     cx: &mut Context<InstallerApp>,
@@ -30,14 +30,18 @@ pub fn render_confirm(
     };
 
     let size_text = if state.resume_journal {
-        "Resume existing 64 GiB journal".to_owned()
+        match card.pending_journal.as_ref().and_then(|j| j.ios_bytes) {
+            Some(bytes) => format!("Resume existing {} journal", format_gib(bytes)),
+            None => "Resume existing journal".to_owned(),
+        }
     } else if state.mode.needs_size() {
         format_gib(state.ios_size_bytes)
     } else {
         card.slot.label()
     };
 
-    let summary_rows = div()
+    let plan_hash = state.plan.as_ref().map(|plan| plan.plan_hash.as_str());
+    let mut summary_rows = div()
         .w_full()
         .bg(p.paper_2)
         .border_1()
@@ -67,75 +71,90 @@ pub fn render_confirm(
             &mono,
             p,
         ))
-        .child(spec_row("Partition Allocation", &size_text, true, &mono, p));
+        .child(spec_row(
+            "Partition Allocation",
+            &size_text,
+            plan_hash.is_none(),
+            &mono,
+            p,
+        ));
+
+    if let Some(hash) = plan_hash {
+        summary_rows = summary_rows.child(spec_row("Plan hash", hash, true, &mono, p));
+    }
+
+    let preserved = state.plan.as_ref().map_or(&[][..], |plan| plan.preserved.as_slice());
+    let overwritten = state.plan.as_ref().map_or(&[][..], |plan| plan.overwritten.as_slice());
 
     let columns = div()
         .w_full()
         .min_w_0()
         .flex()
         .gap(px(12.0))
-        .child(checklist_plate(
-            "Preserved",
-            StatusMark::Filled,
-            &state.preserved_items(),
-            p,
-        ))
+        .child(checklist_plate("Preserved", StatusMark::Filled, preserved, p))
         .child(checklist_plate(
             "Modified or overwritten",
             StatusMark::Active,
-            &state.overwritten_items(),
+            overwritten,
             p,
         ));
 
-    let warn_body = div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(10.0))
-        .child(
+    let mut warn_body = div().w_full().min_w_0().flex().flex_col().gap(px(10.0)).child(
+        div()
+            .whitespace_normal()
+            .text_xs()
+            .text_color(p.body)
+            .line_height(px(17.0))
+            .child(
+                "Starting writes directly to raw sectors on the selected microSD card. \
+                     Existing Horizon OS files, saves, and emuMMC partitions are preserved.",
+            ),
+    );
+
+    if cfg!(target_os = "windows") && !switch_disk::is_elevated() && !card.is_image_file {
+        warn_body = warn_body.child(
             div()
                 .whitespace_normal()
                 .text_xs()
-                .text_color(p.body)
+                .text_color(p.ink_2)
                 .line_height(px(17.0))
                 .child(
-                    "Starting writes directly to raw sectors on the selected microSD card. \
-                     Existing Horizon OS files, saves, and emuMMC partitions are preserved.",
+                    "Starting the install will prompt Windows User Account Control (UAC) for raw microSD write access.",
                 ),
-        )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(div().text_xs().text_color(p.ink).child("Type"))
-                        .child(
-                            div()
-                                .px(px(8.0))
-                                .py(px(2.0))
-                                .bg(p.track)
-                                .border_1()
-                                .border_color(p.rule_strong)
-                                .rounded(px(6.0))
-                                .font_family(mono.clone())
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.accent)
-                                .child(card.id.clone()),
-                        )
-                        .child(div().text_xs().text_color(p.ink).child("to unlock:")),
-                )
-                .child(div().w(px(240.0)).child(Input::new(confirm_input).cleanable(true))),
-        )
-        .into_any_element();
+        );
+    }
+
+    warn_body = warn_body.child(
+        div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().text_xs().text_color(p.ink).child("Type"))
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .bg(p.track)
+                            .border_1()
+                            .border_color(p.rule_strong)
+                            .rounded(px(6.0))
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.accent)
+                            .child(card.id.clone()),
+                    )
+                    .child(div().text_xs().text_color(p.ink).child("to unlock:")),
+            )
+            .child(div().w(px(240.0)).child(Input::new(confirm_input).cleanable(true))),
+    );
 
     let mut root = div()
         .w_full()
@@ -159,7 +178,7 @@ pub fn render_confirm(
         root = root.child(render_host_space_warning(state, shortfall, &mono, p, cx));
     }
 
-    root.child(warning_plate("Confirm Target Device", warn_body, p))
+    root.child(warning_plate("Confirm Target Device", warn_body.into_any_element(), p))
 }
 
 fn spec_row(key: &str, val: &str, last: bool, mono: &SharedString, p: &Palette) -> impl IntoElement {

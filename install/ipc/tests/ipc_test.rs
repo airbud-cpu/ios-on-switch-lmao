@@ -148,4 +148,27 @@ fn ipc_codriving_and_revision_conflict() {
     assert!(watcher_thread.join().expect("watcher join"));
     drop(agent);
     drop(server);
+
+    // Regression guard: deeply nested runtime dirs (>104 bytes) must still bind cleanly on macOS/Unix.
+    let deep = dir
+        .path()
+        .join("a_very_deep_nested_directory_name_segment_one")
+        .join("another_deep_nested_directory_name_segment_two")
+        .join("third_segment_past_macos_sun_len_limit");
+    unsafe {
+        std::env::set_var("SWITCH_INSTALLER_RUNTIME_DIR", &deep);
+    }
+    let ctrl_deep = InstallerController::new(
+        Arc::new(TestBackend),
+        "test-deep-ipc",
+        "0.1.0",
+        LocalOverrides::default(),
+    );
+    let server_deep = IpcServer::bind(Arc::clone(&ctrl_deep)).expect("bind under >104 byte runtime dir");
+    let (mut client_deep, snap_deep) =
+        IpcClient::connect(Some("test-deep-ipc"), false, "deep-client").expect("connect deep client");
+    assert_eq!(snap_deep.session_id, "test-deep-ipc");
+    assert_eq!(client_deep.status().expect("deep status").session_id, "test-deep-ipc");
+    drop(client_deep);
+    drop(server_deep);
 }

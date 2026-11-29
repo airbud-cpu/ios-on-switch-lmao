@@ -5,17 +5,77 @@ use gpui::{
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, Disableable, TitleBar};
+use switch_session::{RunOutcome, WizardStep};
 
 #[cfg(feature = "mock")]
-use crate::mock::DemoScenario;
-use crate::mock::{RunOutcome, WizardStep};
+use switch_session::DemoScenario;
+
 use crate::theme::Palette;
 
 use super::InstallerApp;
 
-#[cfg(feature = "mock")]
-pub fn render_header(app: &InstallerApp, p: &Palette, cx: &mut Context<InstallerApp>) -> impl IntoElement {
-    let title = TitleBar::new().child(div().w_full().pr(px(10.0)).flex().items_center().justify_end().child({
+pub(crate) fn render_header(app: &InstallerApp, p: &Palette, cx: &mut Context<InstallerApp>) -> impl IntoElement {
+    let mono = cx.theme().mono_font_family.clone();
+    let mut right = div()
+        .w_full()
+        .pr(px(10.0))
+        .flex()
+        .items_center()
+        .justify_end()
+        .gap(px(8.0));
+    let mut has_titlebar_items = false;
+
+    if app.remote_disconnected {
+        has_titlebar_items = true;
+        right = right.child(
+            div()
+                .flex_shrink_0()
+                .px(px(9.0))
+                .py(px(2.0))
+                .rounded_full()
+                .bg(p.rose_soft)
+                .border_1()
+                .border_color(p.rule)
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(div().size(px(6.0)).rounded_full().bg(p.danger_ink))
+                .child(
+                    div()
+                        .font_family(mono)
+                        .text_xs()
+                        .text_color(p.danger_ink)
+                        .child("Session disconnected"),
+                ),
+        );
+    } else if app.snapshot.connected_clients > 0 {
+        has_titlebar_items = true;
+        right = right.child(
+            div()
+                .flex_shrink_0()
+                .px(px(9.0))
+                .py(px(2.0))
+                .rounded_full()
+                .bg(p.iris_soft)
+                .border_1()
+                .border_color(p.rule)
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(div().size(px(6.0)).rounded_full().bg(p.iris))
+                .child(
+                    div()
+                        .font_family(mono)
+                        .text_xs()
+                        .text_color(p.iris_ink)
+                        .child(format!("Agent connected · rev {}", app.snapshot.revision)),
+                ),
+        );
+    }
+
+    #[cfg(feature = "mock")]
+    if app.snapshot.mock {
+        has_titlebar_items = true;
         let sim_btn = Button::new("simulation-options")
             .compact()
             .label("Simulation options")
@@ -23,26 +83,34 @@ pub fn render_header(app: &InstallerApp, p: &Palette, cx: &mut Context<Installer
                 this.show_simulation_controls = !this.show_simulation_controls;
                 cx.notify();
             }));
-        if app.show_simulation_controls {
+        right = right.child(if app.show_simulation_controls {
             sim_btn.outline()
         } else {
             sim_btn.ghost()
-        }
-    }));
-    let mut header = div().w_full().flex().flex_col().flex_shrink_0().child(title);
-    if app.show_simulation_controls {
+        });
+    }
+
+    let title = if has_titlebar_items {
+        TitleBar::new().child(right)
+    } else {
+        TitleBar::new()
+    };
+    let header = div().w_full().flex().flex_col().flex_shrink_0().child(title);
+
+    #[cfg(feature = "mock")]
+    let header = if app.snapshot.mock && app.show_simulation_controls {
         let scenarios = DemoScenario::ALL.into_iter().enumerate().map(|(idx, scenario)| {
             let button = Button::new(("scenario", idx))
                 .compact()
                 .label(scenario.label())
                 .on_click(cx.listener(move |this, _, window, cx| this.set_scenario(scenario, window, cx)));
-            if scenario == app.state.scenario {
+            if app.snapshot.scenario == Some(scenario) {
                 button.primary()
             } else {
                 button.outline()
             }
         });
-        header = header.child(
+        header.child(
             div()
                 .w_full()
                 .px(px(16.0))
@@ -67,21 +135,19 @@ pub fn render_header(app: &InstallerApp, p: &Palette, cx: &mut Context<Installer
                         })
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx))),
                 ),
-        );
-    }
+        )
+    } else {
+        header
+    };
+
     header
 }
 
-#[cfg(not(feature = "mock"))]
-pub fn render_header(_app: &InstallerApp, _p: &Palette, _cx: &mut Context<InstallerApp>) -> impl IntoElement {
-    div().w_full().flex().flex_col().flex_shrink_0().child(TitleBar::new())
-}
-
-pub fn render_sidebar(app: &InstallerApp, p: &Palette, cx: &mut Context<InstallerApp>) -> impl IntoElement {
+pub(crate) fn render_sidebar(app: &InstallerApp, p: &Palette, cx: &mut Context<InstallerApp>) -> impl IntoElement {
     let mono = cx.theme().mono_font_family.clone();
-    let steps = app.state.visible_steps();
-    let current = steps.iter().position(|step| *step == app.state.step).unwrap_or(0);
-    let rejected = app.state.rejection.is_some();
+    let steps = app.snapshot.visible_steps();
+    let current = steps.iter().position(|step| *step == app.snapshot.step).unwrap_or(0);
+    let rejected = app.snapshot.rejection.is_some();
     let items = steps.into_iter().enumerate().map(|(idx, step)| {
         let active = idx == current;
         let done = idx < current;
@@ -114,13 +180,12 @@ pub fn render_sidebar(app: &InstallerApp, p: &Palette, cx: &mut Context<Installe
             row = row
                 .bg(if rejected { p.rose_soft } else { p.selected })
                 .font_weight(FontWeight::SEMIBOLD);
-        } else if done && app.state.step != WizardStep::Progress {
+        } else if done && app.snapshot.step != WizardStep::Progress {
             row = row
                 .cursor_pointer()
                 .hover(|s| s.bg(p.paper_2))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.state.jump_to_step(step);
-                    cx.notify();
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.jump_to_step(step, window, cx);
                 }));
         } else if !done {
             row = row.opacity(0.68);
@@ -186,9 +251,9 @@ pub fn render_sidebar(app: &InstallerApp, p: &Palette, cx: &mut Context<Installe
         .child(div().flex().flex_col().gap(px(4.0)).children(items))
 }
 
-pub fn render_footer(app: &InstallerApp, p: &Palette, cx: &mut Context<InstallerApp>) -> impl IntoElement {
-    let step = app.state.step;
-    let rejected = app.state.rejection.is_some();
+pub(crate) fn render_footer(app: &InstallerApp, p: &Palette, cx: &mut Context<InstallerApp>) -> impl IntoElement {
+    let step = app.snapshot.step;
+    let rejected = app.snapshot.rejection.is_some();
     let can_back = (step != WizardStep::Model || rejected) && step != WizardStep::Progress;
 
     let mut right = div().flex().items_center().gap(px(8.0));
@@ -197,25 +262,24 @@ pub fn render_footer(app: &InstallerApp, p: &Palette, cx: &mut Context<Installer
             Button::new("wizard-back-btn")
                 .outline()
                 .label("Back")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.state.prev_step();
-                    cx.notify();
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.prev_step(window, cx);
                 })),
         );
     }
 
     match step {
         WizardStep::Progress => {
-            match app.state.run.as_ref().map(|r| &r.outcome) {
+            match app.snapshot.run.as_ref().map(|r| &r.outcome) {
                 Some(RunOutcome::Running) => {
-                    let locked = app.state.run.as_ref().is_some_and(|r| r.irreversible_entered);
+                    let locked = app.snapshot.run.as_ref().is_some_and(|r| r.irreversible_entered);
                     right = right.child(
                         Button::new("cancel-run-btn")
                             .outline()
                             .label("Cancel")
                             .disabled(locked)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cancel_install(cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cancel_install(window, cx);
                             })),
                     );
                 }
@@ -250,32 +314,39 @@ pub fn render_footer(app: &InstallerApp, p: &Palette, cx: &mut Context<Installer
                                     })),
                             )
                             .child(Button::new("fail-retry-btn").primary().label("Retry Install").on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.retry_install(cx);
+                                cx.listener(|this, _, window, cx| {
+                                    this.retry_install(window, cx);
                                 }),
                             ));
                 }
-                Some(RunOutcome::Cancelled { .. }) | None => {
+                Some(RunOutcome::Cancelled { .. }) => {
                     right = right
                         .child(
-                            Button::new("cancel-review-btn")
-                                .outline()
-                                .label("Back to Review")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.state.step = WizardStep::Confirm;
-                                    this.state.run = None;
-                                    this.clear_confirm_input(window, cx);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
                             Button::new("cancel-restart-btn")
-                                .primary()
+                                .outline()
                                 .label("Start Over")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.restart_wizard(window, cx);
                                 })),
+                        )
+                        .child(
+                            Button::new("cancel-retry-btn")
+                                .primary()
+                                .label("Retry Install")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.retry_install(window, cx);
+                                })),
                         );
+                }
+                None => {
+                    right = right.child(
+                        Button::new("progress-restart-btn")
+                            .primary()
+                            .label("Start Over")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.restart_wizard(window, cx);
+                            })),
+                    );
                 }
             }
         }
@@ -290,7 +361,7 @@ pub fn render_footer(app: &InstallerApp, p: &Palette, cx: &mut Context<Installer
                 Button::new("wizard-next-btn")
                     .primary()
                     .label(cta_label)
-                    .disabled(!app.state.can_advance())
+                    .disabled(!app.snapshot.can_advance())
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.advance_step(window, cx);
                     })),
