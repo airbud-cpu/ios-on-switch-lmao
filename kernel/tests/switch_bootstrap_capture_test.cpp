@@ -93,6 +93,11 @@ void switch_migration_home_prepare(bool has_seed, bool has_pending)
     packaged = has_seed;
     pending = has_pending;
 }
+int gpu_addon_capture_calls;
+void switch_gpu_addon_capture()
+{
+    ++gpu_addon_capture_calls;
+}
 #define IOLog printf
 #include "bootstrap_capture.h"
 #undef IOLog
@@ -108,6 +113,7 @@ protected:
         switch_bootstrap_ready = switch_bootstrap_recovery = data_lookup_error = 0;
         recovery_requested = false;
         packaged = pending = false;
+        gpu_addon_capture_calls = 0;
         files.clear();
         messages.clear();
     }
@@ -238,6 +244,7 @@ TEST_F(BootstrapCapture, CapturesOnlyDataAndLeavesActivationToTheRootService)
         EXPECT_EQ(switch_bootstrap_ready, 0);
         EXPECT_EQ(switch_bootstrap_recovery, recovery);
         EXPECT_EQ(data.holds, 0);
+        EXPECT_GT(gpu_addon_capture_calls, 0);
 #if DEVELOPMENT || DEBUG
         ASSERT_EQ(messages.size(), 1u);
         EXPECT_EQ(messages[0], std::string("SwitchBootstrap: captured TEST Data volume; recovery ") +

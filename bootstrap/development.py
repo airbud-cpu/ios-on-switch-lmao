@@ -19,7 +19,7 @@ from bootstrap import packages, signing
 
 SUFFIX = '+switch1'
 UPSTREAM = '9.7p1-1'
-SWITCH_SSH_VERSION = '1+switch2'
+SWITCH_SSH_VERSION = '1+switch3'
 LABEL = 'com.brunostjohn.switch.sshd'
 DIRECTORY = 'var/jb/etc/ssh/switch'
 CONFIG = '/' + DIRECTORY + '/sshd_config'
@@ -44,6 +44,7 @@ PubkeyAuthentication yes
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 UsePAM no
+UsePrivilegeSeparation no
 PermitRootLogin prohibit-password
 AllowUsers root
 AllowTcpForwarding no

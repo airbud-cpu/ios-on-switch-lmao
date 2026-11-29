@@ -1405,8 +1405,10 @@ host_test(
     ],
     data = [
         "//kernel/xnu-10063.141.1/bsd:kern/kern_memorystatus.c",
+        "//kernel/xnu-10063.141.1/bsd:kern/kern_memorystatus_notify.c",
         "//kernel/xnu-10063.141.1/bsd:sys/proc_internal.h",
         "//kernel/xnu-12377.121.6/bsd:kern/kern_memorystatus.c",
+        "//kernel/xnu-12377.121.6/bsd:kern/kern_memorystatus_notify.c",
         "//kernel/xnu-12377.121.6/bsd:sys/proc_internal.h",
     ],
     includes = ["."],
@@ -2624,4 +2626,72 @@ host_test(
     data = [
         "//kernel:lint_sources",
     ],
+)
+
+host_test(
+    name = "switch_gpu_addon_sandbox_test",
+    srcs = ["switch_gpu_addon_sandbox_test.cpp"],
+    additional_compiler_inputs = ["//kernel/switch:security/gpu_addon_rules.h"],
+    data = [
+        "//kernel/switch:security/bootstrap.c",
+        "//kernel/xnu-10063.141.1/security:mac_file.c",
+        "//kernel/xnu-10063.141.1/security:mac_vfs.c",
+        "//kernel/xnu-12377.121.6/security:mac_file.c",
+        "//kernel/xnu-12377.121.6/security:mac_vfs.c",
+    ],
+    includes = ["."],
+)
+
+[genrule(
+    name = "iokit_get_property_" + version,
+    srcs = ["//kernel/xnu-" + xnu + "/iokit:Kernel/IOUserClient.cpp"],
+    outs = ["iokit_get_property_" + version + ".h"],
+    cmd = """awk '
+        /^native_sandbox_allow_get_property\\(/ { on = 1; print "static bool" }
+        on { sub(/native_sandbox_allow_get_property\\(/, "native_sandbox_allow_get_property_%s("); print }
+        on && /^}$$/ { done = 1; exit }
+        END { if (!done) exit 1 }
+    ' $< > $@""" % version,
+) for version, xnu in [
+    ("17", "10063.141.1"),
+    ("27", "12377.121.6"),
+]]
+
+host_test(
+    name = "xnu_iokit_get_property_test",
+    srcs = [
+        "xnu_iokit_get_property_test.cpp",
+        ":iokit_get_property_17",
+        ":iokit_get_property_27",
+    ],
+    includes = ["."],
+)
+
+[genrule(
+    name = "vm_purgeable_wired_" + version,
+    srcs = ["//kernel/xnu-" + xnu + "/osfmk:vm/vm_object.c"],
+    outs = ["vm_purgeable_wired_" + version + ".h"],
+    cmd = """awk '
+        /^switch_vm_object_all_wired_unpurgeable\\(/ { on = 1; print "static inline bool" }
+        on { sub(/switch_vm_object_all_wired_unpurgeable\\(/, "switch_vm_object_all_wired_unpurgeable_%s("); print }
+        on && /^}$$/ { done = 1; exit }
+        END { if (!done) exit 1 }
+    ' $< > $@""" % version,
+) for version, xnu in [
+    ("17", "10063.141.1"),
+    ("27", "12377.121.6"),
+]]
+
+host_test(
+    name = "xnu_vm_purgeable_wired_test",
+    srcs = [
+        "xnu_vm_purgeable_wired_test.cpp",
+        ":vm_purgeable_wired_17",
+        ":vm_purgeable_wired_27",
+    ],
+    data = [
+        "//kernel/xnu-10063.141.1/osfmk:vm/vm_object.c",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_object.c",
+    ],
+    includes = ["."],
 )

@@ -5959,6 +5959,17 @@ vm_object_lock_request(
  * On entry the object must be locked and it must be
  * purgeable with no delayed copies pending.
  */
+static inline bool
+switch_vm_object_all_wired_unpurgeable(
+	unsigned int resident_page_count,
+	unsigned int wired_page_count,
+	unsigned int compressed_page_count)
+{
+	return wired_page_count > 0 &&
+	       wired_page_count >= resident_page_count &&
+	       compressed_page_count == 0;
+}
+
 uint64_t
 vm_object_purge(vm_object_t object, int flags)
 {
@@ -6009,7 +6020,10 @@ vm_object_purge(vm_object_t object, int flags)
 
 	object_page_count = object->resident_page_count;
 
-	vm_object_reap_pages(object, REAP_PURGEABLE);
+	if (object->resident_page_count > object->wired_page_count ||
+	    object->paging_in_progress != 0) {
+		vm_object_reap_pages(object, REAP_PURGEABLE);
+	}
 
 	if (object->resident_page_count >= object_page_count) {
 		total_purged_pgcount = 0;
@@ -6220,6 +6234,21 @@ vm_object_purgable_control(
 		if (object->volatile_empty) {
 			/* debugging mode: go straight to empty */
 			new_state = VM_PURGABLE_EMPTY;
+		}
+		if (new_state == VM_PURGABLE_VOLATILE) {
+			unsigned int compressed_page_count = 0;
+			if (VM_CONFIG_COMPRESSOR_IS_PRESENT && object->internal && object->pager != NULL) {
+				compressed_page_count = vm_compressor_pager_get_count(object->pager);
+			}
+			/*
+			 * All-wired objects (e.g. GPU-wired IOSurfaces) have zero reapable pages; keeping them
+			 * non-volatile avoids vm_object_purge() marking them VM_PURGABLE_EMPTY for 0 bytes freed
+			 * while preserving vm_purgeable.c's post-purge VM_PURGABLE_EMPTY invariant.
+			 */
+			if (switch_vm_object_all_wired_unpurgeable(object->resident_page_count,
+			    object->wired_page_count, compressed_page_count)) {
+				new_state = VM_PURGABLE_NONVOLATILE;
+			}
 		}
 	}
 
