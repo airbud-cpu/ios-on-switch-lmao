@@ -78,54 +78,6 @@ static gm20b::Variant<gm20b::Pipeline> *renderVariant(SwitchMetalPipeline *p, co
     return variant.get();
 }
 
-static void awaitSettled(const std::vector<gm20b::Variant<gm20b::Pipeline> *> &variants)
-{
-    if (variants.empty())
-        return;
-
-    struct State {
-        gm20b::ChangeWord changed;
-        std::atomic<uint32_t> waitGen{1};
-    };
-
-    auto shared = std::make_shared<State>();
-    for (gm20b::Variant<gm20b::Pipeline> *variant : variants) {
-        if (variant->observe([shared] {
-                shared->changed.changed();
-            }) == gm20b::Variant<gm20b::Pipeline>::State::Pending) {
-            variant->observeWait([shared] {
-                shared->waitGen.fetch_add(1, std::memory_order_acq_rel);
-                shared->changed.changed();
-            });
-        }
-    }
-    const auto allSettled = [&] {
-        for (gm20b::Variant<gm20b::Pipeline> *variant : variants)
-            if (variant->state() == gm20b::Variant<gm20b::Pipeline>::State::Pending)
-                return false;
-        return true;
-    };
-    uint32_t triedGen = 0;
-    while (!allSettled()) {
-        const uint32_t gen = shared->waitGen.load(std::memory_order_acquire);
-        if (gen != triedGen) {
-            bool retry = false;
-            for (gm20b::Variant<gm20b::Pipeline> *variant : variants) {
-                if (variant->state() == gm20b::Variant<gm20b::Pipeline>::State::Pending && variant->waitPending()) {
-                    retry = true;
-                    break;
-                }
-            }
-            if (!retry)
-                triedGen = gen;
-            continue;
-        }
-        shared->changed.waitOnce([&] {
-            return allSettled() || shared->waitGen.load(std::memory_order_acquire) != triedGen;
-        });
-    }
-}
-
 // The test classes drawnTests (shader_test_push.h) can give a draw of `pl` in a pass of the creation's depth and
 // stencil formats, whatever its depth/stencil state
 static std::vector<uint8_t> testClasses(const gm20b::Pipeline &pl, uint32_t depth, uint32_t stencil)
@@ -146,20 +98,16 @@ static std::vector<uint8_t> testClasses(const gm20b::Pipeline &pl, uint32_t dept
     return {};
 }
 
-// Every test class a draw can take: a packed state's are the pack's (directpack.mm makeState, which leaves out a
-// shader-side stencil's). Asked together and waited for as the state's own record was, so no draw of them waits on a
-// compile at its queue's head.
+// Kick off pre-warming of depth/stencil variants asynchronously; draws wait only if a variant is still pending.
 void gm20bMadeVariants(SwitchMetalPipeline *p, MTLRenderPipelineDescriptor *d)
 {
     const std::vector<uint8_t> classes =
         testClasses(*p->_raw, uint32_t(d.depthAttachmentPixelFormat), uint32_t(d.stencilAttachmentPixelFormat));
-    std::vector<gm20b::Variant<gm20b::Pipeline> *> made;
     gm20b::RenderVariant forms;
     for (const uint8_t tests : classes) {
         forms.fragmentTests = tests;
-        made.push_back(renderVariant(p, forms));
+        (void)renderVariant(p, forms);
     }
-    awaitSettled(made);
 }
 
 // The textures a draw of `pl` writes in other formats than its record's programs store (written_textures.h)

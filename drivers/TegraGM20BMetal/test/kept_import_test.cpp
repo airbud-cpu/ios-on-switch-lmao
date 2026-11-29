@@ -18,7 +18,7 @@ namespace {
 
 constexpr uint32_t kRGBA8 = 70, kWidth = 256, kHeight = 64, kPitch = kWidth * 4;
 constexpr uint64_t kBytes = 1 << 20;
-constexpr uint32_t kKept = 32;  // Device::kKeptImports
+constexpr uint32_t kKept = 16;  // Device::kClientKeptImportBytes / kBytes
 
 class KeptImport : public harness::DeviceTest {
 protected:
@@ -110,6 +110,98 @@ TEST_F(KeptImport, ThirtyTwoAreKeptAndTrimGivesBackIdleOnesImmediately)
     EXPECT_EQ(second.keptImportBytes, kBytes);
     EXPECT_EQ(freed.size(), kKept + 2u);
     EXPECT_EQ(dev.trim().keptImports, 0u);
+}
+
+TEST_F(KeptImport, MildTrimPreservesHotKeptImportsWhileFullTrimDropsAll)
+{
+    for (uint32_t i = 0; i < 4; ++i)
+        ASSERT_NE(frame(surfaces[i]), 0u);
+    EXPECT_EQ(dev.keptImports().keptImports, 4u);
+    const gm20b::Device::Trimmed mild = dev.trim(false);
+    EXPECT_EQ(mild.keptImports, 0u);
+    EXPECT_EQ(dev.keptImports().keptImports, 4u);
+    const gm20b::Device::Trimmed full = dev.trim(true);
+    EXPECT_EQ(full.keptImports, 4u);
+    EXPECT_EQ(dev.keptImports().keptImports, 0u);
+}
+
+TEST(RenderServerKeptImport, Keeps256SmallSurfacesAndDropsOnTrim)
+{
+    kernel_model::model = {};
+    gm20b::Device dev;
+    std::string err;
+    ASSERT_TRUE(dev.open(harness::emptyPack().c_str(), 0, err, gm20b::Device::Role::RenderServer)) << err;
+    constexpr uint32_t kSmallW = 64, kSmallH = 64, kSmallPitch = kSmallW * 4;
+    constexpr uint64_t kSmallBytes = 64 << 10;
+    constexpr uint32_t kCap = 256;
+
+    struct Surf {
+        void *pages = nullptr;
+        CFTypeRef owner = nullptr;
+        uint32_t id = 0;
+    };
+
+    std::vector<Surf> surfs(kCap + 2);
+    for (uint32_t i = 0; i < surfs.size(); ++i) {
+        ASSERT_EQ(posix_memalign(&surfs[i].pages, size_t(getpagesize()), kSmallBytes), 0);
+        surfs[i].owner = CFDataCreate(nullptr, nullptr, 0);
+        surfs[i].id = 1000 + i;
+    }
+    for (const Surf &s : surfs) {
+        gm20b::Texture t;
+        ASSERT_TRUE(dev.createSurfaceTexture(s.id, s.pages, kSmallBytes, s.owner, 0, kSmallW, kSmallH, kSmallPitch,
+                                             kRGBA8, t, true));
+        dev.destroyTexture(t);
+    }
+    EXPECT_EQ(dev.keptImports().keptImports, kCap);
+    EXPECT_EQ(kernel_model::model.freed.size(), 2u);
+    const gm20b::Device::Trimmed trimmed = dev.trim();
+    EXPECT_EQ(trimmed.keptImports, kCap);
+    EXPECT_EQ(dev.keptImports().keptImports, 0u);
+    for (const Surf &s : surfs) {
+        CFRelease(s.owner);
+        free(s.pages);
+    }
+}
+
+TEST(OffLockIoctls, ControlBufferAndHeapTablesRunKernelCallsOffDeviceLock)
+{
+    kernel_model::model = {};
+    gm20b::Device dev;
+    std::string err;
+    ASSERT_TRUE(dev.open(harness::emptyPack().c_str(), 0, err, gm20b::Device::Role::Client)) << err;
+
+    static gm20b::Device *checked = nullptr;
+    static std::atomic<int> ioctlCount{0}, underLock{0};
+    checked = &dev;
+    ioctlCount.store(0, std::memory_order_relaxed);
+    underLock.store(0, std::memory_order_relaxed);
+    kernel_model::arriving.store(
+        [](uint32_t method, const void *) -> int {
+            if (method == TegraGM20BMethodBoAlloc || method == TegraGM20BMethodVmBind ||
+                method == TegraGM20BMethodResourceSetCreate || method == TegraGM20BMethodResourceSetRelease ||
+                method == TegraGM20BMethodBoFree) {
+                ioctlCount.fetch_add(1, std::memory_order_relaxed);
+                if (!checked->lockFree())
+                    underLock.fetch_add(1, std::memory_order_relaxed);
+            }
+            return KERN_SUCCESS;
+        },
+        std::memory_order_release);
+    kernel_model::HooksCleared clearHooks;
+
+    gm20b::Buffer ctrl;
+    ASSERT_TRUE(dev.createControlBuffer(4096, ctrl));
+    gm20b::Texture tex;
+    ASSERT_TRUE(dev.createTexture(64, 64, kRGBA8, tex, false, false));
+    gm20b::HeapTextureFacts facts = {};
+    ASSERT_TRUE(dev.nameTexture(tex, facts, 0));
+    dev.forgetTexture(tex);
+    dev.destroyTexture(tex);
+    dev.destroyBuffer(ctrl);
+
+    EXPECT_GT(ioctlCount.load(), 0);
+    EXPECT_EQ(underLock.load(), 0);
 }
 
 struct FreeWatch {

@@ -25,9 +25,11 @@ uint64_t handOffDelayTicks()
 // back or takes it before it finishes that command buffer (gm20bPipelineYield, gm20bPipelineFailed), and before it runs a move
 // of a texture's memory (gm20bRunOnSubmitWorker), so no encode ahead spans one: once its completion is sent, nothing of it
 // is the worker's, and the counts giveBack wrote on it are final.
+constexpr size_t kMaxPendingAhead = 3;
+
 struct Ahead {
     SwitchMetalCommandBuffer *cb = nil;
-    SwitchMetalCommandBuffer *pending = nil;
+    std::vector<SwitchMetalCommandBuffer *> pending;
     bool open = false;
     const char *why = nullptr;
 };
@@ -68,23 +70,39 @@ void aheadChanged(SwitchMetalCommandBuffer *cb)
 
 void promotePending(Ahead &a)
 {
-    while (!a.cb && a.pending) {
-        SwitchMetalCommandBuffer *next = a.pending;
-        a.pending = nil;
+    while (!a.cb && !a.pending.empty()) {
+        SwitchMetalCommandBuffer *next = a.pending.front();
+        a.pending.erase(a.pending.begin());
         if (!next->_pipelineDeclined.load(std::memory_order_relaxed) &&
             !next->_committed.load(std::memory_order_acquire))
             a.cb = next;
     }
 }
 
-void declinePending(Ahead &a)
+void declineAllPending(Ahead &a)
 {
-    if (!a.pending)
+    if (a.pending.empty())
         return;
-    SwitchMetalCommandBuffer *next = a.pending;
-    a.pending = nil;
-    next->_pipelineDeclined.store(true, std::memory_order_release);
-    aheadChanged(next);
+    std::vector<SwitchMetalCommandBuffer *> dropped;
+    dropped.swap(a.pending);
+    for (SwitchMetalCommandBuffer *next : dropped) {
+        next->_pipelineDeclined.store(true, std::memory_order_release);
+        aheadChanged(next);
+    }
+}
+
+bool erasePending(Ahead &a, SwitchMetalCommandBuffer *cb, bool markLate)
+{
+    const auto it = std::find(a.pending.begin(), a.pending.end(), cb);
+    if (it == a.pending.end())
+        return false;
+    a.pending.erase(it);
+    if (markLate)
+        SWITCH_METAL_STAT(
+            cb->_scheduleNotes.aheadLost.store(uint8_t(gm20b::AheadLost::Late), std::memory_order_relaxed));
+    cb->_pipelineDeclined.store(true, std::memory_order_release);
+    aheadChanged(cb);
+    return true;
 }
 
 bool aheadCanOpen(SwitchMetalCommandBuffer *cb)
@@ -229,8 +247,10 @@ void gm20bPipelineHanded(SwitchMetalCommandBuffer *cb)
     if (cb->_pipelineDeclined.load(std::memory_order_relaxed) || cb->_committed.load(std::memory_order_acquire))
         return;
     if (a.cb) {
-        if (a.cb->_committed.load(std::memory_order_acquire) && !a.pending) {
-            a.pending = cb;
+        if (a.cb == cb || std::find(a.pending.begin(), a.pending.end(), cb) != a.pending.end())
+            return;
+        if (a.pending.size() < kMaxPendingAhead) {
+            a.pending.push_back(cb);
             return;
         }
         SWITCH_METAL_STAT(
@@ -308,16 +328,12 @@ void gm20bPipelineYield(SwitchMetalCommandBuffer *cb, size_t from, bool nativeRa
 {
     Ahead &a = ahead();
     if (!cb) {
-        declinePending(a);
+        declineAllPending(a);
         if (a.cb)
             giveBack(VetoOtherWork);
         return;
     }
-    if (a.pending == cb) {
-        SWITCH_METAL_STAT(
-            cb->_scheduleNotes.aheadLost.store(uint8_t(gm20b::AheadLost::Late), std::memory_order_relaxed));
-        declinePending(a);
-    }
+    erasePending(a, cb, true);
     if (!a.cb || (a.cb == cb && nativeRange && from == 0))
         return;
     if (!a.open && a.cb != cb)
@@ -339,8 +355,7 @@ bool gm20bPipelineHasOpenAhead(SwitchMetalCommandBuffer *cb)
 void gm20bPipelineFailed(SwitchMetalCommandBuffer *cb)
 {
     Ahead &a = ahead();
-    if (a.pending == cb)
-        declinePending(a);
+    erasePending(a, cb, false);
     if (a.cb == cb)
         giveBack(cb->_pipelineVeto.load(std::memory_order_acquire) ?: uint32_t(VetoFailed));
 }
@@ -348,11 +363,7 @@ void gm20bPipelineFailed(SwitchMetalCommandBuffer *cb)
 bool gm20bPipelineTake(SwitchMetalCommandBuffer *cb, size_t from)
 {
     Ahead &a = ahead();
-    if (a.pending == cb) {
-        SWITCH_METAL_STAT(
-            cb->_scheduleNotes.aheadLost.store(uint8_t(gm20b::AheadLost::Late), std::memory_order_relaxed));
-        declinePending(a);
-    }
+    erasePending(a, cb, true);
     if (a.cb != cb || from)
         return false;
     if (!a.open) {
@@ -393,9 +404,16 @@ void gm20bPipelineAbandoned(SwitchMetalCommandBuffer *cb, uint32_t veto)
 void gm20bPipelineOrphans(bool yieldOpen)
 {
     Ahead &a = ahead();
-    if (a.pending && !a.pending->_committed.load(std::memory_order_acquire) &&
-        CFGetRetainCount((__bridge CFTypeRef)a.pending) == 1)
-        declinePending(a);
+    for (auto it = a.pending.begin(); it != a.pending.end();) {
+        SwitchMetalCommandBuffer *next = *it;
+        if (!next->_committed.load(std::memory_order_acquire) && CFGetRetainCount((__bridge CFTypeRef)next) == 1) {
+            it = a.pending.erase(it);
+            next->_pipelineDeclined.store(true, std::memory_order_release);
+            aheadChanged(next);
+        } else {
+            ++it;
+        }
+    }
     if (!a.cb || a.cb->_committed.load(std::memory_order_acquire))
         return;
     if (CFGetRetainCount((__bridge CFTypeRef)a.cb) == 1)
@@ -415,10 +433,11 @@ static bool sharesRenderTarget(SwitchMetalCommandBuffer *cb, size_t first, size_
 
 static void splitCommittedRange(SwitchMetalCommandBuffer *cb)
 {
-    constexpr size_t kClientMaxKickRanges = 3, kRenderServerMaxKickRanges = 8, kMinSplitEncoders = 10,
-                     kTargetChunkMin = 5;
-    const size_t maxKickRanges =
-        gRM->raw->role() == gm20b::Device::Role::RenderServer ? kRenderServerMaxKickRanges : kClientMaxKickRanges;
+    const bool compositor = gRM->raw->role() == gm20b::Device::Role::RenderServer;
+    const size_t maxKickRanges = compositor ? 6u : 3u;
+    const size_t minSplitEncoders = compositor ? 12u : 10u;
+    const size_t targetChunkMin = compositor ? 8u : 5u;
+    const size_t chunkDivisor = compositor ? 9u : 6u;
     if (cb->_segs.size() >= maxKickRanges || cb->_predicates.recorded() || !cb->_counterMarks.empty() ||
         !cb->_inlineSignals.empty())
         return;
@@ -438,12 +457,12 @@ static void splitCommittedRange(SwitchMetalCommandBuffer *cb)
         ++count;
         at = end;
     }
-    if (count < kMinSplitEncoders)
+    if (count < minSplitEncoders)
         return;
     const size_t room = maxKickRanges - cb->_segs.size();
-    const size_t parts = std::min(1 + room, std::max<size_t>(2, count / 6));
-    const size_t target = std::max(kTargetChunkMin, count / parts);
-    const size_t low = kTargetChunkMin / 2, high = count - 2;
+    const size_t parts = std::min(1 + room, std::max<size_t>(2, count / chunkDivisor));
+    const size_t target = std::max(targetChunkMin, count / parts);
+    const size_t low = targetChunkMin / 2, high = count - 2;
     size_t picked = 0, pickedDist = SIZE_MAX, anyCut = 0, anyDist = SIZE_MAX;
     size_t prev = 0, idx = 0;
     for (size_t at = range.from; at < range.to; ++idx) {
@@ -472,6 +491,17 @@ static void splitCommittedRange(SwitchMetalCommandBuffer *cb)
     SWITCH_METAL_STAT(gm20b::frameCpuCounts().rangeSplits.fetch_add(1, std::memory_order_relaxed));
 }
 
+static bool mayFusePasses(SwitchMetalCommandBuffer *cb, size_t first, size_t second)
+{
+    if (cb->_plan.operation(first).op != OpRender || cb->_plan.operation(second).op != OpRender)
+        return false;
+    const SwitchMetalPass &a = cb->_passes[cb->_plan.legacy(first).x];
+    const SwitchMetalPass &b = cb->_passes[cb->_plan.legacy(second).x];
+    if (a.color[0].texture != b.color[0].texture)
+        return false;
+    return a.color[0].texture != nil || (a.zeta[0].texture != nil && a.zeta[0].texture == b.zeta[0].texture);
+}
+
 static size_t aheadSplitPoint(SwitchMetalCommandBuffer *cb, const SwitchMetalSegment &range)
 {
     const Ahead &a = ahead();
@@ -481,8 +511,23 @@ static size_t aheadSplitPoint(SwitchMetalCommandBuffer *cb, const SwitchMetalSeg
     if (cb->_pipelineVeto.load(std::memory_order_acquire) || !gRM->raw->channelCurrent(encode.generation()))
         return 0;
     const size_t stop = stopOf(a);
-    const size_t at = stop != SIZE_MAX ? stop : encode.betweenEncoders() ? encode.position() : 0;
-    return at > range.from && at < range.to ? at : 0;
+    if (stop != SIZE_MAX)
+        return stop > range.from && stop < range.to ? stop : 0;
+    if (encode.betweenEncoders()) {
+        const size_t at = encode.position();
+        return at > range.from && at < range.to ? at : 0;
+    }
+    const SwitchMetalCommandPlan &plan = cb->_plan;
+    size_t cur = encode.position();
+    while (cur > range.from && cur < range.to && SwitchMetalCommandPlan::isEncoderBegin(plan.operation(cur).op)) {
+        const size_t end = plan.encoderEnd(cur);
+        if (end <= cur || end >= range.to)
+            return 0;
+        if (!gm20bContinuesPass(cb, end) && !mayFusePasses(cb, cur, end))
+            return end;
+        cur = end;
+    }
+    return 0;
 }
 
 void gm20bPipelineSplit(SwitchMetalCommandBuffer *cb)

@@ -292,28 +292,32 @@ void gm20bHeapForget(SwitchMetalHeap *heap, uint64_t va)
 // NonVolatile answers Empty when they went, its resources' contents then undefined, as Metal's are.
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state
 {
-    const int asked = _purgeable.load(std::memory_order_relaxed);
-    const auto answer = [&](bool purged) {
-        return purged ? MTLPurgeableStateEmpty : asked ? MTLPurgeableState(asked) : MTLPurgeableStateNonVolatile;
-    };
-    if (state == MTLPurgeableStateKeepCurrent)
-        return answer(_arena && gRM->raw->arenaPurged(_arena - 1));
-    const bool keep = state == MTLPurgeableStateNonVolatile;
-    _purgeable.store(keep ? MTLPurgeableStateNonVolatile : MTLPurgeableStateVolatile, std::memory_order_relaxed);
-    if (!_arena)
-        return answer(false);
-    // whether the pages had gone and the new volatility in one step: no purge falls between the answer and the promise
-    const MTLPurgeableState old = answer(gRM->raw->setArenaVolatile(_arena - 1, !keep));
-    if (keep) {
-        if (!resident(self) && gRM->raw->setArenaVolatileIfPurged(_arena - 1)) {
-            int expected = MTLPurgeableStateNonVolatile;
-            _purgeable.compare_exchange_strong(expected, MTLPurgeableStateVolatile, std::memory_order_acq_rel,
-                                               std::memory_order_relaxed);
-        }
-    } else if (state == MTLPurgeableStateEmpty) {
-        gRM->raw->purgeArena(_arena - 1, gRM->committed);
+    if (!_arena) {
+        const int asked = _purgeable.load(std::memory_order_relaxed);
+        const MTLPurgeableState old = asked ? MTLPurgeableState(asked) : MTLPurgeableStateNonVolatile;
+        if (state != MTLPurgeableStateKeepCurrent)
+            _purgeable.store(state == MTLPurgeableStateNonVolatile ? MTLPurgeableStateNonVolatile
+                                                                   : MTLPurgeableStateVolatile,
+                             std::memory_order_relaxed);
+        return old;
     }
-    return old;
+    bool restored = false;
+    gm20b::Device::PurgeState current = gm20b::Device::PurgeState::NonVolatile;
+    const auto prev =
+        gRM->raw->setArenaPurgeable(_arena - 1, gm20b::Device::PurgeState(state), gRM->committed, &restored, &current);
+    if (restored && _members && _members->hostVisible())
+        _members->markCpuDirty();
+    if (state == MTLPurgeableStateNonVolatile && current != gm20b::Device::PurgeState::NonVolatile)
+        os_log_error(gm20bLog(), "SwitchMetal: a purged heap's pages were not made again (%llu bytes)",
+                     (unsigned long long)_descriptor.size);
+    if (state != MTLPurgeableStateKeepCurrent)
+        _purgeable.store(int(current), std::memory_order_relaxed);
+    return MTLPurgeableState(prev);
+}
+
+- (BOOL)isPurgeable
+{
+    return [self setPurgeableState:MTLPurgeableStateKeepCurrent] != MTLPurgeableStateNonVolatile;
 }
 
 - (bool)gm20bTake:(uint64_t)bytes

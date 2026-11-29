@@ -78,14 +78,11 @@ static void takeWanting(void *owner)
 void gm20bMoveWanting()
 {
     gm20b::Device &d = *gRM->raw;
-    if (!d.privateMoveDue())
+    if (!d.privateMoveDue() || gm20bPipelineOpen())
         return;
     d.privateMoves(takeWanting);
     if (gMoving.empty())
         return;
-    // a move's job is a command buffer of its own: an encode ahead holding the device's goes back first
-    if (gm20bPipelineOpen())
-        gm20bPipelineYield(nil, SIZE_MAX, false);
     for (SwitchMetalTexture *t : gMoving)
         d.compressedFromPlain(t->_raw);
     gMoving.clear();

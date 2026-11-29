@@ -612,11 +612,11 @@ TEST(ClientChunkMemory, StandaloneVolatileBuffersAndTexturesParkOnTrimAndUnparkR
     EXPECT_EQ(h.chunks, 0u);
     EXPECT_EQ(pageProtection(bufCpu), VM_PROT_READ | VM_PROT_WRITE);
 
-    EXPECT_EQ(dev.setBufferPurgeable(buf, P::KeepCurrent), P::Empty);
-    EXPECT_EQ(dev.setTexturePurgeable(tex, P::KeepCurrent), P::Empty);
+    EXPECT_EQ(dev.setBufferPurgeable(buf, P::KeepCurrent), P::Volatile);
+    EXPECT_EQ(dev.setTexturePurgeable(tex, P::KeepCurrent), P::Volatile);
 
-    EXPECT_EQ(dev.setBufferPurgeable(buf, P::NonVolatile), P::Empty);
-    EXPECT_EQ(dev.setTexturePurgeable(tex, P::NonVolatile), P::Empty);
+    EXPECT_EQ(dev.setBufferPurgeable(buf, P::NonVolatile), P::Volatile);
+    EXPECT_EQ(dev.setTexturePurgeable(tex, P::NonVolatile), P::Volatile);
     EXPECT_EQ(buf.va, bufVa);
     EXPECT_EQ(buf.cpu, bufCpu);
     EXPECT_EQ(tex.va, texVa);

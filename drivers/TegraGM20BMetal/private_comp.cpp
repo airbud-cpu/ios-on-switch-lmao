@@ -51,7 +51,10 @@ void Device::noteCompressed(const TextureAsk &ask, const Bo &bo, uint64_t bytes,
     t.cpu = nullptr;
     t.storage = {t.va, bytes, false};
     t.comptags = true;
-    privateComp_[&t] = {bo, ask.compressKind};
+    {
+        std::lock_guard<gm20b::UnfairMutex> pl(privateCompLock_);
+        privateComp_[&t] = {bo, ask.compressKind};
+    }
     privateMade_.store(privateMade_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
 }
 
@@ -118,16 +121,15 @@ void Device::freeCompressedZeta(uint64_t va, DeferredFrees &deferred)
 
 bool Device::privateCompressed(const Texture &t)
 {
-    std::lock_guard<gm20b::Mutex> l(lock_);
-    auto it = privateComp_.find(&t);
-    return it != privateComp_.end() && t.comptags;
+    std::lock_guard<gm20b::UnfairMutex> l(privateCompLock_);
+    return privateComp_.find(&t) != privateComp_.end();
 }
 
 uint32_t Device::privateKind(const Texture &t)
 {
-    std::lock_guard<gm20b::Mutex> l(lock_);
+    std::lock_guard<gm20b::UnfairMutex> l(privateCompLock_);
     const auto it = privateComp_.find(&t);
-    return it != privateComp_.end() && t.comptags ? it->second.kind : 0;
+    return it != privateComp_.end() ? it->second.kind : 0;
 }
 
 void Device::noteView(const Texture &of, Texture &view)
@@ -153,11 +155,15 @@ void Device::releasePrivateCompressed(const Texture &t, DeferredFrees &deferred)
     for (MovedPlain &m : movedPlain_)
         if (m.texture == &t)
             m.tics.clear();
-    auto it = privateComp_.find(&t);
-    if (it == privateComp_.end())
-        return;
-    const PrivateComp comp = it->second;
-    privateComp_.erase(it);
+    PrivateComp comp = {};
+    {
+        std::lock_guard<gm20b::UnfairMutex> pl(privateCompLock_);
+        auto it = privateComp_.find(&t);
+        if (it == privateComp_.end())
+            return;
+        comp = it->second;
+        privateComp_.erase(it);
+    }
     compRelease(comp, deferred);
 }
 
@@ -357,24 +363,25 @@ bool Device::compressedFromPlain(Texture &t)
         return false;
     }
     MovedPlain moved{&t, t.span, headers, std::move(tics), seq, channelGeneration()};
-    if (t.zeta) {
-        const auto owned = ownedZeta_.find(t.va);
-        moved.zeta = owned->second.first;
-        moved.span = owned->second.second;
-        ownedZeta_.erase(owned);
-        compZeta_[bo.va] = {bo, kind};
-    } else {
-        privateComp_[&t] = {bo, kind};
-    }
-    movedPlain_.push_back(std::move(moved));
-    SWITCH_METAL_DIAGNOSTIC(stats.compressedMoves++);
-    SWITCH_METAL_DIAGNOSTIC(stats.compressedMoveBytes += bytes);
     const uint64_t from = t.va;
     t.va = bo.va;
     t.cpu = nullptr;
     t.span = {};
     t.storage = comp.storage;
     t.comptags = true;
+    if (t.zeta) {
+        const auto owned = ownedZeta_.find(from);
+        moved.zeta = owned->second.first;
+        moved.span = owned->second.second;
+        ownedZeta_.erase(owned);
+        compZeta_[bo.va] = {bo, kind};
+    } else {
+        std::lock_guard<gm20b::UnfairMutex> pl(privateCompLock_);
+        privateComp_[&t] = {bo, kind};
+    }
+    movedPlain_.push_back(std::move(moved));
+    SWITCH_METAL_DIAGNOSTIC(stats.compressedMoves++);
+    SWITCH_METAL_DIAGNOSTIC(stats.compressedMoveBytes += bytes);
     // made on another thread while the job was built, so no work names them yet: their headers change here
     for (Texture *v : views) {
         ticAt(reinterpret_cast<uint32_t *>(tic_.cpu + 32 * v->tic), v->va - from + t.va);

@@ -200,36 +200,6 @@ constexpr std::array<uint8_t, kFormatLutSize> kFormatLut = [] {
 
 const PackProgram kNoPixelProgram = {};
 const uint8_t kNoPixelHeader[0x50] = {};
-
-struct ScopedUnlock {
-    gm20b::Mutex &m;
-
-    explicit ScopedUnlock(gm20b::Mutex &mutex) __attribute__((no_thread_safety_analysis)) : m(mutex)
-    {
-        m.unlock();
-    }
-
-    ~ScopedUnlock() __attribute__((no_thread_safety_analysis))
-    {
-        m.lock();
-    }
-
-    ScopedUnlock(const ScopedUnlock &) = delete;
-    ScopedUnlock &operator=(const ScopedUnlock &) = delete;
-};
-
-template <typename Pred>
-void waitUnderLock(gm20b::Mutex &m, gm20b::CondVar &cv, uint32_t &waiters, Pred &&pred)
-    __attribute__((no_thread_safety_analysis))
-{
-    if (pred())
-        return;
-    ++waiters;
-    std::unique_lock<gm20b::Mutex> adopted(m, std::adopt_lock);
-    cv.wait(adopted, std::forward<Pred>(pred));
-    adopted.release();
-    --waiters;
-}
 }  // namespace
 
 PlacedProgram noPixelProgram()
@@ -272,31 +242,54 @@ uint8_t *Device::alloc(Ring &r, uint32_t bytes, uint32_t align, uint64_t &va)
         return overflow_.back().data();
     }
     if (at < r.head || at + bytes > r.clear) {
-        // [at, at + bytes) may still be read by an earlier submission: retire what the GPU finished (the fence page, no call)
-        // and block in the kernel (WaitFence: the fence interrupt) for what overlaps. Sized so a Core Animation frame never
-        // waits.
+        const uint64_t maxRingBytes = role_ == Role::RenderServer ? (16ull << 20) : (4ull << 20);
+        // [at, at + bytes) may still be read by an earlier submission: retire what the GPU finished (the fence page, no call).
+        // If an in-flight span still overlaps (or wrap hits >=50% live utilization), grow via outgrow() up to maxRingBytes
+        // before ever falling back to a synchronous WaitFence on the submit thread.
+        uint64_t inflightBytes = 0;
+        bool overlap = false;
         for (auto it = r.inflight.begin(); it != r.inflight.end();) {
             if (it->submitted && done(it->seqno)) {
                 it = r.inflight.erase(it);
                 continue;
             }
-            if (it->begin < at + bytes && at < it->end && it->submitted) {
-                if (nonBlockingEncode_) {
-                    wouldBlock_ = true;
-                    overflowing_ = true;
-                    overflow_.emplace_back(bytes);
-                    va = 0;
-                    return overflow_.back().data();
-                }
-                SWITCH_METAL_DIAGNOSTIC(stats.ringWaits++);
-                r.waited = true;
-                wait(it->seqno);
-                it = r.inflight.erase(it);
-                continue;
+            if (it->submitted) {
+                inflightBytes += it->end > it->begin ? (it->end - it->begin) : 0;
+                if (it->begin < at + bytes && at < it->end)
+                    overlap = true;
             }
             ++it;
         }
-        if (at < r.head && r.since < r.head) {  // wrapped inside one command buffer: keep the part before the wrap
+        const bool proactiveGrow =
+            !nonBlockingEncode_ && at < r.head && r.bo.bytes < maxRingBytes && inflightBytes * 2 >= r.bo.bytes;
+        bool grew = false;
+        if ((overlap || proactiveGrow) && !nonBlockingEncode_ && r.bo.bytes < maxRingBytes)
+            grew = outgrow(r, bytes, at);
+        if (!grew && overlap) {
+            for (auto it = r.inflight.begin(); it != r.inflight.end();) {
+                if (it->submitted && done(it->seqno)) {
+                    it = r.inflight.erase(it);
+                    continue;
+                }
+                if (it->begin < at + bytes && at < it->end && it->submitted) {
+                    if (nonBlockingEncode_) {
+                        wouldBlock_ = true;
+                        overflowing_ = true;
+                        overflow_.emplace_back(bytes);
+                        va = 0;
+                        return overflow_.back().data();
+                    }
+                    SWITCH_METAL_DIAGNOSTIC(stats.ringWaits++);
+                    r.waited = true;
+                    wait(it->seqno);
+                    it = r.inflight.erase(it);
+                    continue;
+                }
+                ++it;
+            }
+        }
+        if (!grew && at < r.head &&
+            r.since < r.head) {  // wrapped inside one command buffer: keep the part before the wrap
             r.inflight.push_back({r.since, r.bo.bytes, 0});
             r.since = 0;
         }

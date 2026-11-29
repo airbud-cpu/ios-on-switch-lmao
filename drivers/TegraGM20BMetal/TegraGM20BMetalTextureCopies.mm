@@ -276,7 +276,11 @@ void noteTextureCpuWrite(SwitchMetalTexture *t)
         return;
     if (_surfaceWrites)
         noteSurfaceWrite(_surfaceWrites);
-    freshBeforeTransfer(self);
+    if (gm20bHasFreshPending()) {
+        SwitchMetalTexture *freshOwner = _levelsOwner ?: self;
+        if (freshFills(freshOwner, freshOwner->_descriptor))
+            freshBeforeTransfer(self);
+    }
     if (xrPlaneWords(self, r, level, slice, (uint8_t *)bytes, row, true)) {
         noteTextureCpuWrite(self);
         return;
@@ -384,7 +388,11 @@ void noteTextureCpuWrite(SwitchMetalTexture *t)
     }
     if (packedPlaneMovesNothing(self) || gm20bDecodedGetBytes(self, r, level, slice, bytes, row, image))
         return;
-    freshBeforeTransfer(self);
+    if (gm20bHasFreshPending()) {
+        SwitchMetalTexture *freshOwner = _levelsOwner ?: self;
+        if (freshFills(freshOwner, freshOwner->_descriptor))
+            freshBeforeTransfer(self);
+    }
     if (xrPlaneWords(self, r, level, slice, (uint8_t *)bytes, row, false))
         return;
     if (ycbcrLumaRows(self, r, level, slice, (uint8_t *)bytes, row, false))

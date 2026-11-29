@@ -548,7 +548,7 @@ public:
         uint64_t keptImportBytes = 0;
     };
 
-    Trimmed trim();
+    Trimmed trim(bool dropKept = true);
     // The kept surface imports trim would give back now (debug builds' rates line)
     Trimmed keptImports();
 
@@ -778,6 +778,8 @@ public:
     // them sees the other: the commit restores what it reaches, or the purge does not happen.
     bool setArenaVolatile(uint32_t arena, bool isVolatile);  // whether its pages had gone (arena_purge.h)
     bool setArenaVolatileIfPurged(uint32_t arena);
+    PurgeState setArenaPurgeable(uint32_t arena, PurgeState state, const std::atomic<uint32_t> &committed,
+                                 bool *restoredOut = nullptr, PurgeState *currentOut = nullptr);
     bool hasBoundVolatileArena();
     void purgeArena(uint32_t arena, const std::atomic<uint32_t> &committed);
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
@@ -1781,6 +1783,7 @@ private:
     Tier0PipelineSlots tier0Pipelines_;
     // the pack's, by record index, each made at its first lookup (a process uses a few of the pack's thousands); owned
     // individually so placeRecord builds off a private Pipeline while lock_ may drop, and pointers stay valid
+    mutable gm20b::UnfairMutex pipelineLock_;
     std::unordered_map<uint32_t, std::unique_ptr<Pipeline>> pipelines_;
     // each own state's (ownPipeline) once a lookup placed it: any recording thread may place it first, the others read
     // it without lock_ after
@@ -1799,7 +1802,8 @@ private:
     std::vector<Bo> slmOutgrown_;
     // Off-lock placement state under lock_: deduplicates concurrent grain imports and serializes heap/SLM growth.
     std::set<std::pair<const uint8_t *, uint64_t>> importingGrains_;
-    bool heapGrowing_ = false, slmGrowing_ = false;
+    std::set<uint32_t> pitchVaCreating_;
+    bool heapGrowing_ = false, slmGrowing_ = false, heapMemoryGrowing_ = false;
     uint32_t heapWaiters_ = 0;
     gm20b::CondVar heapReady_;
     // the per-warp size the channel was last given (commit; 0 on a new channel): the submitting thread's
@@ -1979,8 +1983,10 @@ private:
     // pooled surface every frame after it drops the last, and an import made again is bound, untiled, cleaned and laid
     // out again (boot 21: 3.4-4 ms of each app-close frame). Oldest first, at most kKeptImports and kKeptImportBytes;
     // trim (idle, memory pressure) gives them all back. Each holds its surface (Import::owner) until then.
-    static constexpr size_t kKeptImports = 32;
+    static constexpr size_t kKeptImports = 256;
     static constexpr uint64_t kKeptImportBytes = 64ull << 20;
+    static constexpr size_t kClientKeptImports = 128;
+    static constexpr uint64_t kClientKeptImportBytes = 16ull << 20;
     std::vector<Import *> keptImports_;
     uint64_t keptImportBytes_ = 0;
     std::vector<std::unique_ptr<NativeSurface>> nativeSurfaces_;
@@ -2086,7 +2092,8 @@ private:
     // separate VOL=1 WC chunks for streaming shared buffers so shared textures in wcChunks_ stay L2-cached
     std::vector<Chunk> volatileWcChunks_;
 
-    // lock_ (scrub.h)
+    // scrubLock_ (leaf lock, ordered after lock_)
+    gm20b::UnfairMutex scrubLock_;
     std::vector<Scrub> scrubWanted_, scrubbing_;
     // begin()'s, a successful commit()'s (with its closing job, whose end flushes the zeros) and abandon()'s, on the
     // submitting thread: the spans a command buffer fills at its front
@@ -2095,7 +2102,7 @@ private:
     void scrubsReturned(CommandBuffer &cb);
     std::atomic<bool> scrubDue_{false};
     // lock_ held. Null `deferred`: an emptied chunk is kept (the allocation that asked will use it)
-    void retireScrubs(DeferredFrees *deferred);
+    bool retireScrubs(DeferredFrees *deferred);
     void scrubbedFree(const Scrub &s, DeferredFrees *deferred);
     bool wcPoolAlloc(std::unique_lock<gm20b::Mutex> &l, std::vector<Chunk> &pool, uint64_t bytes, bool gpuVolatile,
                      Span &s, bool *dirty = nullptr);
@@ -2135,6 +2142,7 @@ private:
         bool busy = false;  // an off-lock purge, trim or restore is in flight on this slot (lock_)
         bool kernelBo = false;
         bool boParked = false;
+        bool emptied = false;
 
         // its BO bound again under another PTE kind (createArena's comment)
         struct View {
@@ -2166,11 +2174,18 @@ private:
         return it == arenaCrossSeen_.end() ? 0 : it->second;
     }
 
+    enum class ArenaRestoreOutcome : uint8_t {
+        Failed,
+        AlreadyLive,
+        UnparkedResident,
+        ReclaimedOrFresh,
+    };
+
     gm20b::CondVar arenaReady_;
     std::atomic<uint32_t> purgedArenas_{0};
     void waitArena(std::unique_lock<gm20b::Mutex> &l, uint32_t index);
-    bool restoreArenaLocked(std::unique_lock<gm20b::Mutex> &l, uint32_t index);
-    bool restoreKernelArenaOffLock(bool wasParked, Bo &oldBo, uint8_t *cpu, uint64_t va, uint64_t bufferVa,
+    bool restoreArenaLocked(std::unique_lock<gm20b::Mutex> &l, uint32_t index, ArenaRestoreOutcome *outcome = nullptr);
+    bool restoreKernelArenaOffLock(bool wasParked, bool wc, Bo &oldBo, uint8_t *cpu, uint64_t va, uint64_t bufferVa,
                                    uint64_t bytes, uint32_t kind, const std::vector<Arena::View> &views, Bo &outBo,
                                    bool &unparkResident, bool &unparkReclaimed, bool &unparkMismatch);
     bool bindArenaOffLock(Arena &a);
@@ -2179,9 +2194,9 @@ private:
     // lock_ held through `l` (released across kernel imports/binds): the holes a placement of [offset, offset + bytes)
     // reaches bound again; false: no memory for them
     bool backPlacement(std::unique_lock<gm20b::Mutex> &l, uint32_t index, uint64_t offset, uint64_t bytes);
-    bool purgeKernelArenaLocked(std::unique_lock<gm20b::Mutex> &l, uint32_t index);
+    bool purgeKernelArenaLocked(std::unique_lock<gm20b::Mutex> &l, uint32_t index, bool explicitEmpty = false);
     bool purgeLocked(std::unique_lock<gm20b::Mutex> &l, uint32_t index, const std::atomic<uint32_t> &committed,
-                     bool *parkBusy = nullptr);
+                     bool *parkBusy = nullptr, bool explicitEmpty = false);
     void freeArena(Arena &a, DeferredFrees &deferred);                                    // lock_ held
     void arenaFree(std::unique_lock<gm20b::Mutex> &l, Span &s, DeferredFrees &deferred);  // lock_ held
     const ArenaStorage *arenaStorage(const Arena &arena, uint32_t index, uint64_t offset, uint64_t bytes, uint64_t va,
@@ -2522,7 +2537,8 @@ private:
     // (compressedFromPlain), lock_ held
     void noteView(const Texture &of, Texture &view);
     void forgetView(const Texture &view);  // lock_ held
-    // private textures on compressed memory and their memory (private_comp.h), lock_
+    // private textures on compressed memory and their memory (private_comp.h), privateCompLock_ (leaf lock after lock_)
+    mutable gm20b::UnfairMutex privateCompLock_;
     std::unordered_map<const Texture *, PrivateComp> privateComp_;
     // Compressed memory of `kind` holding `bytes`, taken from what comp_ made; false (and asked for) where none is
     // ready or a debug probe holds private textures plain, lock_ held

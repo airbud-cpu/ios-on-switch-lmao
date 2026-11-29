@@ -42,7 +42,14 @@ uint64_t Device::chunkSize(const std::vector<Chunk> &chunks, uint64_t cap, uint6
         for (const Chunk &ch : chunks)
             if (ch.park == ChunkPark::Live && ch.memory && !ch.dedicated)
                 held += ch.bytes;
-        size = std::clamp(held, cap / kClientFirstShare, cap);
+        uint64_t first = cap / kClientFirstShare;
+        if (!held && footprintProbe) {
+            uint64_t footprint = 0, available = 0;
+            if (footprintProbe(footprint, available) && footprint + available >= (64ull << 20) &&
+                clientGrowAhead(footprint, available, cap))
+                first = cap;
+        }
+        size = std::clamp(held, first, cap);
     }
     size = std::max(size, need);
     return (size + align - 1) & ~(align - 1);
@@ -359,15 +366,17 @@ void Device::freeChunk(Chunk &ch, DeferredFrees &deferred)
     ch = Chunk();
 }
 
-Device::Trimmed Device::trim()
+Device::Trimmed Device::trim(bool dropKept)
 {
     std::vector<ParkCandidate> toPark;
     Trimmed trimmed = {};
+    bool trimTransfers = false;
     {
         DeferredFrees deferred(*this);
         std::lock_guard<gm20b::Mutex> l(lock_);
         retireScrubs(&deferred);
-        trimmed = dropKeptImports(deferred);
+        if (dropKept)
+            trimmed = dropKeptImports(deferred);
         std::vector<Bo> nativeBos;
         reapNativeSurfaces(nativeBos);
         for (const Bo &bo : nativeBos)
@@ -402,8 +411,18 @@ Device::Trimmed Device::trim()
             freeUnusedWc(wcChunks_);
             freeUnusedWc(volatileWcChunks_);
         }
+        if (!closing_) {
+            ++offLockChunkOps_;
+            trimTransfers = true;
+        }
     }
     finishParkChunks(toPark);
+    if (trimTransfers) {
+        transfers_.trim(k_);
+        std::lock_guard<gm20b::Mutex> l(lock_);
+        if (--offLockChunkOps_ == 0)
+            chunkReady_.notify_all();
+    }
     return trimmed;
 }
 
@@ -517,9 +536,11 @@ void Device::release(Import *i, DeferredFrees &deferred)
 
 void Device::keepImport(Import *i, DeferredFrees &deferred)
 {
+    const size_t maxCount = role_ == Role::RenderServer ? kKeptImports : kClientKeptImports;
+    const uint64_t maxBytes = role_ == Role::RenderServer ? kKeptImportBytes : kClientKeptImportBytes;
     keptImports_.push_back(i);
     keptImportBytes_ += i->bo.bytes;
-    while (keptImports_.size() > kKeptImports || keptImportBytes_ > kKeptImportBytes) {
+    while (keptImports_.size() > maxCount || keptImportBytes_ > maxBytes) {
         Import *oldest = keptImports_.front();
         keptImports_.erase(keptImports_.begin());
         keptImportBytes_ -= oldest->bo.bytes;
@@ -762,22 +783,51 @@ uint64_t Device::blPitchVa(const Span &s)
 {
     if (!s.valid() || s.chunk >= blChunks_.size())
         return 0;
-    Chunk &ch = blChunks_[s.chunk];
-    if (!ch.pitchVa) {
-        const uint64_t va = k_.reserveVa(ch.bytes);
-        if (!va)
-            return 0;
-        if (!k_.bindAlias(ch.bo, va, kPteKindPitch)) {
-            k_.releaseVa(va, ch.bytes);
-            return 0;
+    if (blChunks_[s.chunk].pitchVa)
+        return blChunks_[s.chunk].pitchVa + s.offset;
+    waitUnderLock(lock_, heapReady_, heapWaiters_, [&] {
+        return !pitchVaCreating_.count(s.chunk);
+    });
+    if (s.chunk >= blChunks_.size() || closing_)
+        return 0;
+    if (blChunks_[s.chunk].pitchVa)
+        return blChunks_[s.chunk].pitchVa + s.offset;
+    const Bo bo = blChunks_[s.chunk].bo;
+    const uint64_t bytes = blChunks_[s.chunk].bytes;
+    if (!bo.handle || !bytes)
+        return 0;
+    pitchVaCreating_.insert(s.chunk);
+    ++offLockChunkOps_;
+    uint64_t va = 0;
+    bool ok = false;
+    {
+        ScopedUnlock ul(lock_);
+        va = k_.reserveVa(bytes);
+        if (va) {
+            if (k_.bindAlias(bo, va, kPteKindPitch)) {
+                Bo view = bo;
+                view.va = view.vaBase = va;
+                set_.add(k_, view, TegraGM20BSurfaceWrite);
+                ok = true;
+            } else {
+                k_.releaseVa(va, bytes);
+                va = 0;
+            }
         }
-        ch.pitchVa = va;
-        Bo view = ch.bo;
-        view.va = view.vaBase = va;
-        // the chunk is a set member: the kernel takes no use of its backing, so a job names this binding by the set too
-        set_.add(k_, view, TegraGM20BSurfaceWrite);
     }
-    return ch.pitchVa + s.offset;
+    const bool keep = ok && !closing_ && s.chunk < blChunks_.size() && blChunks_[s.chunk].bo.handle == bo.handle;
+    if (keep)
+        blChunks_[s.chunk].pitchVa = va;
+    else if (ok) {
+        ScopedUnlock ul(lock_);
+        k_.releaseVa(va, bytes);
+    }
+    pitchVaCreating_.erase(s.chunk);
+    if (heapWaiters_)
+        heapReady_.notify_all();
+    if (--offLockChunkOps_ == 0)
+        chunkReady_.notify_all();
+    return keep ? blChunks_[s.chunk].pitchVa + s.offset : 0;
 }
 
 bool Device::createBuffer(uint64_t length, Buffer &b, bool wc, bool hostVisible, bool gpuVolatile, bool zero)
@@ -849,11 +899,31 @@ bool Device::createControlBuffer(uint64_t length, Buffer &buffer)
     buffer = {};
     if (!length)
         length = 16;
-    std::lock_guard<gm20b::Mutex> lock(lock_);
-    Chunk chunk;
-    if (!k_.allocControl(length, chunk.bo, ControlUse::Bytes))
+    std::unique_lock<gm20b::Mutex> lock(lock_);
+    if (closing_)
         return false;
-    set_.add(k_, chunk.bo, TegraGM20BSurfaceRead);
+    Chunk chunk;
+    ++offLockChunkOps_;
+    lock.unlock();
+    const bool made = k_.allocControl(length, chunk.bo, ControlUse::Bytes);
+    if (made)
+        set_.add(k_, chunk.bo, TegraGM20BSurfaceRead);
+    lock.lock();
+    if (!made) {
+        if (--offLockChunkOps_ == 0)
+            chunkReady_.notify_all();
+        return false;
+    }
+    if (closing_) {
+        lock.unlock();
+        k_.free(chunk.bo);
+        lock.lock();
+        if (--offLockChunkOps_ == 0)
+            chunkReady_.notify_all();
+        return false;
+    }
+    if (--offLockChunkOps_ == 0)
+        chunkReady_.notify_all();
     chunk.memory = chunk.bo.cpu;
     chunk.bytes = chunk.used = chunk.bo.bytes;
     chunk.dedicated = true;
@@ -912,12 +982,8 @@ bool Device::wcPoolAlloc(std::unique_lock<gm20b::Mutex> &l, std::vector<Chunk> &
                     return true;
                 }
             }
-            if (gpuVolatile && !scrubbing_.empty()) {
-                const size_t before = scrubbing_.size();
-                retireScrubs(nullptr);
-                if (scrubbing_.size() != before)
-                    continue;
-            }
+            if (gpuVolatile && retireScrubs(nullptr))
+                continue;
             uint32_t unparked = ~0u;
             bool resident = false;
             if (tryUnparkChunk(l, gpuVolatile ? ChunkVec::VolatileWc : ChunkVec::Wc, 0, bytes, false, 0, memberAccess,
@@ -980,8 +1046,11 @@ void Device::wcPoolFree(std::vector<Chunk> &pool, Span &s, DeferredFrees &deferr
     // A Shared span is zeroed before it is free again (scrubs.cpp), unless its free empties the chunk and the chunk goes
     // back to the kernel below, whose next BoAlloc of the pages comes zeroed
     if (&pool == &volatileWcChunks_ && !ch.dedicated && (ch.used > s.bytes || !otherEmptyChunk(pool, ch))) {
-        scrubWanted_.push_back({s.chunk, s.offset, s.bytes, s.va});
-        scrubDue_.store(true, std::memory_order_relaxed);
+        {
+            std::lock_guard<gm20b::UnfairMutex> sl(scrubLock_);
+            scrubWanted_.push_back({s.chunk, s.offset, s.bytes, s.va});
+            scrubDue_.store(true, std::memory_order_relaxed);
+        }
         s = {};
         return;
     }

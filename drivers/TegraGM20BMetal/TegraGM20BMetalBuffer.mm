@@ -106,16 +106,39 @@
 {
     if (_heap)
         return [(id<MTLHeap>)_heap setPurgeableState:MTLPurgeableStateKeepCurrent];
+    if (_raw.import && _raw.import->id && _raw.import->owner &&
+        CFGetTypeID(_raw.import->owner) == IOSurfaceGetTypeID()) {
+        const uint32_t ioState = state == MTLPurgeableStateVolatile      ? kIOSurfacePurgeableVolatile
+                                 : state == MTLPurgeableStateEmpty       ? kIOSurfacePurgeableEmpty
+                                 : state == MTLPurgeableStateKeepCurrent ? kIOSurfacePurgeableKeepCurrent
+                                                                         : kIOSurfacePurgeableNonVolatile;
+        uint32_t oldIo = kIOSurfacePurgeableNonVolatile;
+        if (IOSurfaceSetPurgeable(static_cast<IOSurfaceRef>(const_cast<void *>(_raw.import->owner)), ioState, &oldIo) ==
+            KERN_SUCCESS) {
+            if (state != MTLPurgeableStateKeepCurrent)
+                _purgeable = state;
+            return oldIo == kIOSurfacePurgeableVolatile ? MTLPurgeableStateVolatile
+                   : oldIo == kIOSurfacePurgeableEmpty  ? MTLPurgeableStateEmpty
+                                                        : MTLPurgeableStateNonVolatile;
+        }
+    }
     if (gRM && !_raw.arena && !_raw.import && _raw.span.valid()) {
         const auto prev = gRM->raw->setBufferPurgeable(_raw, gm20b::Device::PurgeState(state), false);
         if (state != MTLPurgeableStateKeepCurrent)
-            _purgeable = state;
+            _purgeable = _raw.purged          ? MTLPurgeableStateEmpty
+                         : _raw.volatileState ? MTLPurgeableStateVolatile
+                                              : MTLPurgeableStateNonVolatile;
         return MTLPurgeableState(prev);
     }
     const MTLPurgeableState old = _purgeable ? _purgeable : MTLPurgeableStateNonVolatile;
     if (state != MTLPurgeableStateKeepCurrent)
         _purgeable = state == MTLPurgeableStateEmpty ? MTLPurgeableStateVolatile : state;
     return old;
+}
+
+- (BOOL)isPurgeable
+{
+    return [self setPurgeableState:MTLPurgeableStateKeepCurrent] != MTLPurgeableStateNonVolatile;
 }
 
 - (id<MTLHeap>)heap

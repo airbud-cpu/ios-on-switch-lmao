@@ -7,6 +7,9 @@
 #include "completion_source.h"
 #import "TegraGM20BMetalPipeline.h"
 
+extern void gm20bNoteResourceWriters(SwitchMetalCommandBuffer *cb, size_t from, size_t to, uint32_t seqno,
+                                     uint64_t generation);
+
 // `cb` failed for `reason`, finished: what a submission that cannot go on returns
 static bool failSubmission(SwitchMetalCommandBuffer *cb, NSString *reason)
 {
@@ -306,12 +309,9 @@ bool submitRange(SwitchMetalCommandBuffer *cb, bool followed)
         cb->_rangeHeld = gm20b::frameHeld(end);
         SwitchMetalEncoded encoded = SwitchMetalEncoded::stopped;
         @autoreleasepool {
-            const bool deferMoves = !range.from && gm20bPipelineHasOpenAhead(cb);
-            if (!deferMoves)
-                gm20bMoveWanting();
+            gm20bMoveWanting();
             encoded = encodeRaw(cb, range.from, range.to, &why);
-            if (deferMoves)
-                gm20bMoveWanting();
+            gm20bMoveWanting();
         }
 #if SWITCH_FRAME_TIMELINE
         cb->_frame.mark(switch_frame::EncodeEnd);
@@ -354,6 +354,7 @@ bool submitRange(SwitchMetalCommandBuffer *cb, bool followed)
 #endif
         {
             SWITCH_METAL_ENCODE_SPAN(Retire);
+            gm20bNoteResourceWriters(cb, range.from, range.to, cb->_seqno, cb->_channelGeneration);
             // Core Animation's waitUntilScheduled returns before the retirement's bookkeeping: a waitUntilCompleted that
             // follows finds its range in flight or wakes the completion thread for it (retireRawRange)
             if (last) {

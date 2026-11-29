@@ -6,7 +6,9 @@
 #include <gtest/gtest.h>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <future>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -454,6 +456,164 @@ void renderServerLargeCommandBufferSplitsBeyondThreeRanges()
 }
 
 }  // namespace
+
+@protocol SwitchResourceWaitSPI
+- (void)waitUntilComplete;
+@end
+
+namespace {
+
+using namespace drawn;
+
+void resourceWaitUntilCompleteTracksPerResourceFence()
+{
+    const Opened o = openPacked(true);
+    ASSERT_TRUE(o.device != nil && o.state != nil) << o.why;
+
+    id<MTLCommandQueue> queue = [o.device newCommandQueue];
+    id<MTLTexture> doneTex = makeTexture(o.device, 64, 64, false, MTLTextureUsageRenderTarget);
+    id<MTLTexture> busyTex = makeTexture(o.device, 64, 64, false, MTLTextureUsageRenderTarget);
+    id<MTLTexture> untouchedTex = makeTexture(o.device, 64, 64, false, MTLTextureUsageRenderTarget);
+    ASSERT_TRUE(doneTex != nil && busyTex != nil && untouchedTex != nil);
+
+    // Complete a write to doneTex first.
+    id<MTLCommandBuffer> cb1 = [queue commandBuffer];
+    drawPass(cb1, doneTex, o.state, MTLLoadActionClear);
+    [cb1 commit];
+    [cb1 waitUntilCompleted];
+    ASSERT_EQ(cb1.status, MTLCommandBufferStatusCompleted);
+
+    // Hold the next job (writing busyTex) incomplete on the GPU fence page.
+    kernel_model::Model &m = kernel_model::model;
+    const kernel_model::HooksCleared cleared;
+    uint32_t heldChannel = 0, heldSeqno = 0;
+    std::atomic<bool> submittedBusy{false};
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        m.inFlight = true;
+        m.jobAdded = [&m, &heldChannel, &heldSeqno, &submittedBusy] {
+            const auto &j = m.jobs.back();
+            heldChannel = j.channel;
+            heldSeqno = j.seqno;
+            submittedBusy.store(true, std::memory_order_release);
+        };
+    }
+
+    id<MTLCommandBuffer> cb2 = [queue commandBuffer];
+    drawPass(cb2, busyTex, o.state, MTLLoadActionClear);
+    [cb2 commit];
+    for (int i = 0; i < 400 && !submittedBusy.load(std::memory_order_acquire); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    ASSERT_TRUE(submittedBusy.load(std::memory_order_acquire));
+    ASSERT_EQ(gRM->raw->submitted(), heldSeqno);
+
+    // Waiting on untouchedTex or already-completed doneTex must return immediately without stalling on cb2's fence.
+    const auto waitFinishedFast = [](id<MTLTexture> tex) {
+        std::promise<void> done;
+        auto fut = done.get_future();
+        std::thread([tex, p = std::move(done)]() mutable {
+            [(id<SwitchResourceWaitSPI>)tex waitUntilComplete];
+            p.set_value();
+        }).detach();
+        return fut.wait_for(std::chrono::milliseconds(500)) == std::future_status::ready;
+    };
+    EXPECT_TRUE(waitFinishedFast(untouchedTex));
+    EXPECT_TRUE(waitFinishedFast(doneTex));
+
+    // Complete cb2 so waitUntilComplete on busyTex and cb2 finish cleanly.
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        m.inFlight = false;
+        __atomic_store_n(&m.fence(heldChannel - 1).completed, heldSeqno, __ATOMIC_RELEASE);
+    }
+    [(id<SwitchResourceWaitSPI>)busyTex waitUntilComplete];
+    [cb2 waitUntilCompleted];
+    EXPECT_EQ(cb2.status, MTLCommandBufferStatusCompleted);
+}
+
+void ringGrowsInsteadOfWaitingOnHeldInFlightGpu()
+{
+    const Opened o = openPacked(false);
+    ASSERT_TRUE(o.device != nil && o.state != nil) << o.why;
+
+    id<MTLCommandQueue> queue = [o.device newCommandQueue];
+    id<MTLTexture> tex = makeTexture(o.device, 64, 64, false, MTLTextureUsageRenderTarget);
+    ASSERT_NE(tex, nil);
+    // Warm up the channel and fresh texture fill before holding GPU completions.
+    ASSERT_GE(jobsOfDrawn(queue, tex, o.state, nil), 1u);
+
+    kernel_model::Model &m = kernel_model::model;
+    const kernel_model::HooksCleared cleared;
+    std::mutex gateLock;
+    std::condition_variable gateCv;
+    bool released = false;
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        m.inFlight = true;
+        m.blockUntil = [&m, &gateLock, &gateCv, &released](uint32_t ch, uint32_t seq) {
+            std::unique_lock<std::mutex> gl(gateLock);
+            return gateCv.wait_for(gl, std::chrono::seconds(15), [&] {
+                return released && int32_t(__atomic_load_n(&m.fence(ch - 1).completed, __ATOMIC_ACQUIRE) - seq) >= 0;
+            });
+        };
+    }
+
+    const uint64_t waitsBefore = gRM->raw->stats.ringWaits.load();
+    const uint64_t grownBefore = gRM->raw->stats.ringsOutgrown.load();
+
+    // Submit 32 multi-pass CBs (>400 KiB push words > 256 KiB initial client push ring) while GPU completions are held;
+    // Device::alloc(Ring&) must grow via outgrow() without blocking on WaitFence.
+    constexpr int kBuffers = 32;
+    NSMutableArray<id<MTLCommandBuffer>> *cbs = [NSMutableArray array];
+    for (int i = 0; i < kBuffers; ++i) {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        for (int p = 0; p < 4; ++p)
+            drawPass(cb, tex, o.state, MTLLoadActionClear, 0, 0, nil, nil, 128);
+        [cb commit];
+        [cbs addObject:cb];
+    }
+
+    for (int i = 0; i < 600; ++i) {
+        bool allSubmitted = true;
+        for (id<MTLCommandBuffer> cb in cbs) {
+            if (!((SwitchMetalCommandBuffer *)cb)->_submittedAll.load(std::memory_order_acquire)) {
+                allSubmitted = false;
+                break;
+            }
+        }
+        if (allSubmitted)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EXPECT_EQ(gRM->raw->stats.ringWaits.load(), waitsBefore);
+    EXPECT_GT(gRM->raw->stats.ringsOutgrown.load(), grownBefore);
+
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        std::lock_guard<std::mutex> gl(gateLock);
+        m.inFlight = false;
+        for (const auto &j : m.jobs)
+            __atomic_store_n(&m.fence(j.channel - 1).completed, j.seqno, __ATOMIC_RELEASE);
+        released = true;
+    }
+    gateCv.notify_all();
+    for (id<MTLCommandBuffer> cb in cbs) {
+        [cb waitUntilCompleted];
+        EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted) << text(cb.error);
+    }
+}
+
+}  // namespace
+
+TEST(GM20BFacadeRuntimePacing, ResourceWaitUntilCompleteTracksPerResourceFence)
+{
+    switch_ios::test::ExpectPassesInFreshProcess(resourceWaitUntilCompleteTracksPerResourceFence);
+}
+
+TEST(GM20BFacadeRuntimePacing, RingGrowsInsteadOfWaitingOnHeldInFlightGpu)
+{
+    switch_ios::test::ExpectPassesInFreshProcess(ringGrowsInsteadOfWaitingOnHeldInFlightGpu);
+}
 
 TEST(GM20BFacadeRuntimePacing, PassReadFastHitsMipLevelAndRotatedTargets)
 {
