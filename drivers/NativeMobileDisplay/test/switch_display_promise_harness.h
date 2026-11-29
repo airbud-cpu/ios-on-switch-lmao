@@ -283,7 +283,7 @@ struct Display : OSObject {
     TegraScanoutRing ring;
     DirectSlot slots[kSlots]{};
     SwitchNativeScanout reads[kSlots]{};
-    std::array<uint64_t, TegraScanoutRing::kMaxEntries> entrySeq{}, entryPendingSeq{};
+    std::array<uint64_t, TegraScanoutRing::kMaxEntries> entrySeq{}, entryPendingSeq{}, entryShownAt{};
     std::array<bool, TegraScanoutRing::kMaxEntries> entryPlaneSet{};
     std::array<Plane, TegraScanoutRing::kMaxEntries> entryPlane{};
     std::array<Mark, TegraScanoutRing::kMaxEntries> marks{};
@@ -765,6 +765,13 @@ struct Display : OSObject {
 #define KDBG(...)
 #include "../SwitchDirectVisibleDisplay.h"
 #include "../SwitchUnshownSource.h"
+
+    void publishDirectSlotPins()
+    {}
+
+    void observeLatchedSeq(uint64_t, uint64_t)
+    {}
+
 #include "../SwitchScanoutStart.h"
 #include "../SwitchCompletionFlipDisplay.h"
 #include "../SwitchCompletionFlipFilter.h"

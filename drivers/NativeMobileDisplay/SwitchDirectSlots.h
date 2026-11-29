@@ -3,7 +3,12 @@
 // kNoBuffer when every slot is in use or the pages cannot be had. A surface a slot already holds is snapshotted through
 // the backing the slot holds scanned, not looked up in the IOSurface cache again (its lock, every swap).
 int directSlotFor(OSObject *surface, IOMemoryDescriptor *memory, uint64_t stride, uint64_t allocation, bool tiled,
-                  int *snapshotError = nullptr)
+                  int *snapshotError = nullptr
+#if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
+                  ,
+                  switch_gpu_scanout_look *lookOut = nullptr
+#endif
+)
 {
     if (snapshotError)
         *snapshotError = 0;
@@ -21,7 +26,7 @@ int directSlotFor(OSObject *surface, IOMemoryDescriptor *memory, uint64_t stride
         return kNoBuffer;
     }
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
-    switch_gpu_cpu_lease_look(snapshot.lease, &directLook);
+    switch_gpu_cpu_lease_look(snapshot.lease, lookOut ? lookOut : &directLook);
 #endif
     const uint64_t offset = snapshot.pitchOffset;
     const uint32_t pages = static_cast<uint32_t>((allocation + 4095) / 4096);
@@ -53,7 +58,7 @@ int directSlotFor(OSObject *surface, IOMemoryDescriptor *memory, uint64_t stride
             const addr64_t firstPa = slot.firstPa ? slot.firstPa : preparedFirstPa(memory);
             slot.firstPa = firstPa;
             if (surfaceCompressedPa(firstPa)) {
-                if (!ring.busy(entry) && gpuDirect != entry && gpuPresentedEntry != entry)
+                if (!directSlotPinned(k))
                     dropSlot(k);
                 else if (tookSnapshot && slot.read)
                     switch_native_scanout_release(slot.read);
@@ -63,7 +68,7 @@ int directSlotFor(OSObject *surface, IOMemoryDescriptor *memory, uint64_t stride
             slot.tiled = heldTiled;
             return entry;
         }
-        if (!ring.busy(kSlot0 + static_cast<int>(k)) && (victim < 0 || slots[k].used < slots[victim].used))
+        if (!directSlotPinned(k) && (victim < 0 || slots[k].used < slots[victim].used))
             victim = static_cast<int>(k);
     }
     if (victim < 0) {
@@ -81,26 +86,32 @@ int directSlotFor(OSObject *surface, IOMemoryDescriptor *memory, uint64_t stride
     EvictedDirectSlot evicted = detachSlot(static_cast<unsigned>(victim));
     const uint64_t iova = kProbeSlot + static_cast<uint64_t>(victim) * kSlotSpan;
     if (memory->prepare(kIODirectionOut) != kIOReturnSuccess) {
-        if (hadPages)
+        if (hadPages) {
+            lockDomain();
             cleanDomain();
+            unlockDomain();
+        }
         releaseEvictedDirectSlot(evicted);
         switch_native_scanout_release(&snapshot);
         return kNoBuffer;
     }
+    lockDomain();
     const bool ok = probeDomain.map(iova, snapshot.allocation.pages + offset / 4096, pages, false);
     if (!ok) {
         probeDomain.unmap(iova, pages);
         cleanDomain();
+        unlockDomain();
         releaseEvictedDirectSlot(evicted);
         memory->complete(kIODirectionOut);
         switch_native_scanout_release(&snapshot);
         return kNoBuffer;
     }
+    unlockDomain();
     const addr64_t firstPa = preparedFirstPa(memory);
     memory->retain();
     surface->retain();
     auto *storage = slot.read;
-    slot = {memory,
+    slot = {nullptr,
             surface,
             nullptr,
             stride,
@@ -112,13 +123,16 @@ int directSlotFor(OSObject *surface, IOMemoryDescriptor *memory, uint64_t stride
             snapshot.allocation.allocation_generation,
             offset,
             firstPa};
+    __atomic_store_n(&slot.memory, memory, __ATOMIC_RELEASE);
     *slot.read = snapshot;
     holdScanoutBacking(static_cast<unsigned>(victim));
     slot.tiled = holdLayout(slot, tiled);
+    lockDomain();
     if (hadPages)
         cleanDomain();
     else
         cleanDomainFresh();
+    unlockDomain();
     releaseEvictedDirectSlot(evicted);
     if (surfaceCompressedPa(firstPa)) {
         dropSlot(static_cast<unsigned>(victim));
@@ -219,9 +233,13 @@ EvictedDirectSlot detachSlot(unsigned k)
 {
     releaseScanoutBacking(k);
     DirectSlot &slot = slots[k];
-    if (slot.pages)
+    if (slot.pages) {
+        lockDomain();
         probeDomain.unmap(kProbeSlot + static_cast<uint64_t>(k) * kSlotSpan, slot.pages);
+        unlockDomain();
+    }
     EvictedDirectSlot evicted = {slot.memory, slot.surface, slot.layout, {}};
+    __atomic_store_n(&slot.memory, nullptr, __ATOMIC_RELEASE);
     auto *storage = slot.read;
     if (storage) {
         evicted.read = *storage;
@@ -236,8 +254,11 @@ void dropSlotInternal(unsigned k, bool publish)
 {
     const bool hadPages = slots[k].pages != 0;
     EvictedDirectSlot evicted = detachSlot(k);
-    if (publish && hadPages)
+    if (publish && hadPages) {
+        lockDomain();
         cleanDomainGranules();
+        unlockDomain();
+    }
     releaseEvictedDirectSlot(evicted);
 }
 
@@ -247,11 +268,15 @@ void dropSlot(unsigned k)
     dropSlotInternal(k, true);
 }
 
-void releaseIdleDirectReads()
+void releaseIdleDirectReadsWorker()
 {
     for (unsigned k = 0; k < kSlots; ++k) {
-        const int entry = kSlot0 + static_cast<int>(k);
-        if (slots[k].read && !ring.busy(entry) && gpuDirect != entry && gpuPresentedEntry != entry)
+        if (slots[k].read && !directSlotPinned(k))
             switch_native_scanout_release(slots[k].read);
     }
+}
+
+void releaseIdleDirectReads()
+{
+    scheduleIdleDirectReadRelease();
 }

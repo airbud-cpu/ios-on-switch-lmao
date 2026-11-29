@@ -165,6 +165,34 @@ TEST(TimedPresent, PeriodEstimatorCancelsIrqJitterAndTracksTrueHardwareRate)
     EXPECT_EQ(est.spanCount, 0u);
 }
 
+TEST(TimedPresent, PeriodEstimatorBootstrapsWithinShortBurstAndRefinesAt64Frames)
+{
+    constexpr uint64_t kNominal = 16667;
+    constexpr uint64_t kTruePeriod = 16684;
+    switch_timed_present::PeriodEstimator est;
+    uint64_t last = 0;
+    uint64_t base = 500000;
+    for (unsigned i = 0; i <= switch_timed_present::kInitialPeriodSpanFrames; ++i) {
+        const uint64_t now = base + i * kTruePeriod + (i % 3) * 15;
+        est.observe(now, last, kNominal);
+        last = now;
+    }
+    ASSERT_NE(est.measured, 0u) << "must publish calibrated period within a 0.5 s burst";
+    const uint64_t initialErr = est.measured > kTruePeriod ? est.measured - kTruePeriod : kTruePeriod - est.measured;
+    EXPECT_LE(initialErr, 4u);
+    EXPECT_FALSE(est.refined);
+
+    for (unsigned i = switch_timed_present::kInitialPeriodSpanFrames + 1; i <= switch_timed_present::kPeriodSpanFrames;
+         ++i) {
+        const uint64_t now = base + i * kTruePeriod + (i % 3) * 15;
+        est.observe(now, last, kNominal);
+        last = now;
+    }
+    EXPECT_TRUE(est.refined);
+    const uint64_t refinedErr = est.measured > kTruePeriod ? est.measured - kTruePeriod : kTruePeriod - est.measured;
+    EXPECT_LE(refinedErr, 2u);
+}
+
 // 21H461 keeps the ordinary-frame clause (kPhasedOrdinary): a phased swap within 1.5 periods of its acceptance goes at
 // once, and its unphased span stays 1.5 periods. 24B119's stamp alone decides.
 TEST(TimedPresent, The21H461ClauseIsKeptWhereItIsAsked)

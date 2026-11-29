@@ -16,6 +16,7 @@
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <kern/thread_call.h>
+#include <mach/thread_policy.h>
 #include <sys/kdebug.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMpowerState.h>
@@ -51,6 +52,7 @@
 #include "SwitchDisplayMemoryEnvelope.h"
 #include "SwitchDisplayMemoryTiming.h"
 #include "SwitchDisplayRetirement.h"
+#include "SwitchAsyncPresent.h"
 #include "SwitchScanReturn.h"
 #include "SwitchScanoutBuffer.h"
 #include "SwitchUnderflowAccounting.h"
@@ -121,6 +123,9 @@ extern "C" IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);
 extern "C" void switch_render_server_watch(task_t);
 // NOLINTNEXTLINE(readability-redundant-declaration): not every kernel configuration's headers declare it
 extern "C" void proc_selfname(char *, int);
+// NOLINTNEXTLINE(readability-redundant-declaration): not every kernel configuration's headers declare it
+extern "C" kern_return_t thread_policy_set(thread_t thread, thread_policy_flavor_t flavor, thread_policy_t policy_info,
+                                           mach_msg_type_number_t count);
 extern "C" size_t switch_render_senders_line(char *, size_t, uint64_t, unsigned);
 // XNU (kernel/switch/diag/frames.c): the current run of touches, the clients' commit cadence and touch delivery, and
 // each present for the touch-to-scan latency line
@@ -715,7 +720,39 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     OSDeclareDefaultStructors(NativeLegacyDisplay) IOMemoryMap *bootMapping = nullptr;
     bool primary = false;
     bool logicalPM = false;
-    bool transferred = false;
+    IOLock *domainLock = nullptr;
+
+    void lockDomain()
+    {
+        if (domainLock)
+            IOLockLock(domainLock);
+    }
+
+    void unlockDomain()
+    {
+        if (domainLock)
+            IOLockUnlock(domainLock);
+    }
+
+    struct InFlightTransfer {
+        NativeLegacyDisplay *owner = nullptr;
+        bool legacy = false;
+
+        operator bool() const
+        {
+            return legacy || (owner && owner->asyncPresentInFlight());
+        }
+
+        InFlightTransfer &operator=(bool active)
+        {
+            legacy = active;
+            if (!active && owner)
+                owner->clearAsyncInFlight();
+            return *this;
+        }
+    };
+
+    InFlightTransfer transferred = {this, false};
     // The colour unit's state (tables, matrices, the pending change) is kept out of the object: inside, it took the instance
     // past the 16 KiB a kalloc_type class may have (KALLOC_SAFE_ALLOC_SIZE). Made in start, freed in free.
     TegraDisplayColor *color = nullptr;
@@ -1183,6 +1220,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     const OriginalLegacySwapRequest *flipRequest = nullptr;  // the swap the next flip shows (noteTaken)
     uint64_t entrySeq[TegraScanoutRing::kMaxEntries] = {};   // the take sequence of the swap each entry shows
     uint64_t entryPendingSeq[TegraScanoutRing::kMaxEntries] = {};
+    static inline uint64_t entryShownAt[TegraScanoutRing::kMaxEntries] = {};
     switch_display::Retirement scanoutRetirement;
     uint32_t stDirect = 0;
     // --- Hardware planes (r18-planes; NativePlanes.h has the rules and their sources) ------------------------------------
@@ -1510,6 +1548,45 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         return period;
     }
 
+#if SWITCH_FRAME_TIMELINE
+    struct InteractionSnapshot {
+        SwitchInteraction interaction;
+        uint64_t lastDownUs;
+        SwitchFrameTickets::Totals totals;
+    };
+
+    static inline thread_call_t interactionCall = nullptr;
+    static inline InteractionSnapshot *interactionSnap = nullptr;
+    static inline bool interactionBusy = false;
+
+    static void interactionWork(thread_call_param_t, thread_call_param_t)
+    {
+        logInteractionWindow(*interactionSnap);
+        __atomic_store_n(&interactionBusy, false, __ATOMIC_RELEASE);
+    }
+
+    static void logInteractionWindow(InteractionSnapshot &snap)
+    {
+        char line[900];
+        size_t at = snap.interaction.close(snap.lastDownUs, line, sizeof(line));
+        if (at + 2 < sizeof(line)) {
+            line[at++] = ';';
+            line[at++] = ' ';
+            line[at] = 0;
+            if (!switch_frames_line(true, line + at, sizeof(line) - at))
+                line[at - 2] = 0;
+        }
+        os_log(OS_LOG_DEFAULT, "SwitchFrames interaction: %s", line);
+        if (switch_frames_latency_line(line, sizeof(line)))
+            os_log(OS_LOG_DEFAULT, "SwitchFrames latency: %s", line);
+        const auto &totals = snap.totals;
+        os_log(OS_LOG_DEFAULT,
+               "SwitchFrames tickets since boot: accepted %llu shown %llu unshown %llu origin-unknown %llu "
+               "deadline-unknown %llu deadline-missed %llu overflow %llu",
+               totals.accepted, totals.shown, totals.unshown, totals.unknownOrigin, totals.unknownDeadline,
+               totals.missedDeadline, totals.overflow);
+    }
+
     // Debug kernels: a present inside a touch interaction window (SwitchInteraction.h), after closing an ended one; began and
     // lastDown, the touch run's (switch_frames_touch_activity).
     void noteInteraction(uint64_t stamp, uint64_t intervalUs, uint32_t periods, unsigned cause, uint64_t began,
@@ -1541,27 +1618,24 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
 
     void closeInteraction(uint64_t lastDownUs)
     {
-        char line[900];
-        size_t at = hists->interaction.close(lastDownUs, line, sizeof(line));
-        if (at + 2 < sizeof(line)) {
-            line[at++] = ';';
-            line[at++] = ' ';
-            line[at] = 0;
-            if (!switch_frames_line(true, line + at, sizeof(line) - at))
-                line[at - 2] = 0;
+        const bool dispatch =
+            interactionSnap && interactionCall && !__atomic_exchange_n(&interactionBusy, true, __ATOMIC_ACQUIRE);
+        if (dispatch) {
+            interactionSnap->interaction = hists->interaction;
+            interactionSnap->lastDownUs = lastDownUs;
+            interactionSnap->totals = frameInfo->tickets.totals;
         }
-        os_log(OS_LOG_DEFAULT, "SwitchFrames interaction: %s", line);
-        if (switch_frames_latency_line(line, sizeof(line)))
-            os_log(OS_LOG_DEFAULT, "SwitchFrames latency: %s", line);
-#if SWITCH_FRAME_TIMELINE
-        const auto &totals = frameInfo->tickets.totals;
-        os_log(OS_LOG_DEFAULT,
-               "SwitchFrames tickets since boot: accepted %llu shown %llu unshown %llu origin-unknown %llu "
-               "deadline-unknown %llu deadline-missed %llu overflow %llu",
-               totals.accepted, totals.shown, totals.unshown, totals.unknownOrigin, totals.unknownDeadline,
-               totals.missedDeadline, totals.overflow);
-#endif
+        hists->interaction = {};
+        if (dispatch)
+            thread_call_enter(interactionCall);
     }
+#else
+    static void noteInteraction(uint64_t, uint64_t, uint32_t, unsigned, uint64_t, uint64_t)
+    {}
+
+    static void checkInteraction()
+    {}
+#endif
 
     // The vsync a present's swap was drawn for (mach time), or 0 if its timeline has none.
     static uint64_t vsyncOf(const FrameMark &mark)
@@ -1699,7 +1773,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             return fe::kVsync;
         if (kickDeferred)
             return fe::kKick;
-        if (presentDeferred)
+        if (presentDeferred || asyncPresentBusy())
             return fe::kPresent;
         if (ring.pending != kNoBuffer || ring.superseded != kNoBuffer || ring.drawing != kNoBuffer ||
             ring.held != kNoBuffer)
@@ -2970,8 +3044,10 @@ private:
             readVblankTimes(stamp, contTime);
         }
         const auto latch = ring.latch(surfaceIndex(start), (control & (kGeneralActReq | uiRequest())) != 0u);
-        if (latch == TegraScanoutRing::kTaken || latch == TegraScanoutRing::kTakenReplaced)
+        if (latch == TegraScanoutRing::kTaken || latch == TegraScanoutRing::kTakenReplaced) {
+            publishDirectSlotPins();
             releaseIdleDirectReads();
+        }
         switch (latch) {
         case TegraScanoutRing::kWaiting:
             if (!atFrameEnd || frameEnds - flipRequested < kLatchFrames)
@@ -2990,16 +3066,22 @@ private:
             recoverFlip(start, control, asked, replaced, scanned);
             return;
         case TegraScanoutRing::kTaken:
+            entryShownAt[asked] = stamp;
             landscapeRunLatched(false, false);
             if (SWITCH_FRAME_TIMELINE)
                 KDBG(SWITCH_KDBG_CODE(SWITCH_KDBG_LATCH), surfaceAddress(asked), frameEnds - flipRequested);
             if (replaced != kNoBuffer)
                 ++stReplaced;  // that frame was never shown
             notePresent(stamp, frameEnds - flipRequested, asked);
+            if (entryPendingSeq[asked] && entryPendingSeq[asked] < entrySeq[asked])
+                observeLatchedSeq(entryPendingSeq[asked], stamp);
             retireThrough(entrySeq[asked], stamp);
             break;
         case TegraScanoutRing::kTakenReplaced:
+            entryShownAt[replaced] = stamp;
             notePresent(stamp, 1, replaced);  // shown for a frame after all; the newer one is still out
+            if (entryPendingSeq[replaced] && entryPendingSeq[replaced] < entrySeq[replaced])
+                observeLatchedSeq(entryPendingSeq[replaced], stamp);
             retireThrough(entrySeq[replaced], stamp);
             break;
         }
@@ -3015,6 +3097,7 @@ private:
     void recoverFlip(uint32_t start, uint32_t control, int asked, int replaced, int scanned)
     {
         const int again = ring.recover(surfaceIndex(start));
+        publishDirectSlotPins();
         IOLog("SwitchDisplay: window A scans %#x after flips to %#x (replaced %#x, front %#x; STATE_CONTROL %#x), "
               "not as modelled: that flip double-buffered (the r7q path)\n",
               start, surfaceAddress(asked), replaced == kNoBuffer ? 0u : surfaceAddress(replaced),
@@ -3064,8 +3147,10 @@ private:
             if (d->probe.stage == DisplaySmmuProbe::kDone && d->startDirect())
                 return;               // passed: the domain stays
             if (d->planesAttached) {  // window B's planes use the domain: only the probe's slot goes
+                d->lockDomain();
                 d->probeDomain.unmap(kProbeSlot, static_cast<uint32_t>(kNativeBlockBytes / 4096));
                 d->cleanDomain();
+                d->unlockDomain();
                 return;
             }
             tegra_smmu_detach(TEGRA_SMMU_ASID_DISPLAY, TEGRA_SMMU_DC_ASID);
@@ -3107,8 +3192,10 @@ private:
     // then the "dc" swgroup pointed at it. False (probeLine says why) leaves the swgroup as it was.
     bool probeAttach()
     {
+        lockDomain();
         // With planes on, the domain is the plane probe's already (window A's surfaces 1:1 in it): it is extended, not made.
         if (!planesAttached && !probeDomain.init(probeTables.va, probeTables.pa, kProbeTables)) {
+            unlockDomain();
             snprintf(probeLine, sizeof(probeLine), "the table buffer cannot hold a directory");
             return false;
         }
@@ -3123,6 +3210,7 @@ private:
             ok = probeDomain.map(kProbeSlot + off, pages, n, false);
         }
         if (!ok) {
+            unlockDomain();
             snprintf(probeLine, sizeof(probeLine), "more than %u SMMU tables needed", kProbeTables);
             return false;
         }
@@ -3130,6 +3218,7 @@ private:
         uintptr_t high = 0;
         probeDomain.takeDirty(&low, &high);
         switch_dcache_clean(probeTables.va, static_cast<uint64_t>(kProbeTables) * 4096);
+        unlockDomain();
         probeSwgroupWas = tegra_smmu_read(TEGRA_SMMU_DC_ASID);
         return tegra_smmu_attach(TEGRA_SMMU_ASID_DISPLAY, probeDomain.ptb(), TEGRA_SMMU_DC_ASID,
                                  TEGRA_SMMU_TRANSLATION_ENABLE_0, kDisplay0aTranslation, probeLine,
@@ -3260,8 +3349,10 @@ private:
             color->setBlank(false);
         }
         colourBlankSwap.ended();
-        if (const int held = ring.flipHeld(); held != kNoBuffer)
+        if (const int held = ring.flipHeld(); held != kNoBuffer) {
+            publishDirectSlotPins();
             writeFlip(held);
+        }
         if (kickDeferred) {
             kickDeferred = false;
             kickSwapQueue();
@@ -3292,6 +3383,7 @@ private:
         const uint64_t blank = colourBlankSwap.ended();
         seq = blank > seq ? blank : seq;
         ring.settle();
+        publishDirectSlotPins();
         releaseIdleDirectReads();
         if (planeLatch.requested()) {
             planeLatch.settle();
@@ -3459,6 +3551,7 @@ private:
         doubleBuffer = false;
         kickDeferred = false;
         ring.reset(0);
+        publishDirectSlotPins();
         for (unsigned i = 1; i < kScanBuffers; ++i) {
             OSSafeReleaseNULL(scanMappings[i]);
             switch_dma_free(&scanBuffers[i]);
@@ -3484,6 +3577,7 @@ public:
         if (!dc)
             return false;
         if (!on && !hwSuspended) {
+            cancelAsyncPreparing();
             columnScanAbort("the display went off");
             windowProbeAbort("the display went off");
             host1xFlipAbort("the display went off");
@@ -3608,6 +3702,7 @@ public:
     bool beginQuiesceForSuspend(uint64_t &asked, uint64_t &deadline, uint64_t &retireSeq)
     {
         suspendCompletionFlip();
+        drainPresentWorker();
         columnScanAbort("the display suspended (SC7)");
         windowProbeAbort("the display suspended (SC7)");
         host1xFlipAbort("the display suspended (SC7)");
@@ -3643,6 +3738,7 @@ public:
         // The requested surface is complete (flip() follows the copy); it is the one window A gets back.
         ring.settle();
         flushSourceMappingCache();
+        publishDirectSlotPins();
         gPanicRestore.armed = false;
         suspendIntMask();
         vblankSource->disable();
@@ -3657,6 +3753,7 @@ public:
     {
         forgetPrimary();
         unchainPanicHook();
+        stopPresentWorker();
         stopCopyLoop();
         stopGpuCopy();
         stopPlaneComposite();
@@ -3683,6 +3780,15 @@ public:
         if (statsSnap) {
             IOFreeType(statsSnap, StatsSnapshot);
             statsSnap = nullptr;
+        }
+        if (interactionCall) {
+            thread_call_cancel_wait(interactionCall);
+            thread_call_free(interactionCall);
+            interactionCall = nullptr;
+        }
+        if (interactionSnap) {
+            IOFreeType(interactionSnap, InteractionSnapshot);
+            interactionSnap = nullptr;
         }
 #endif
         if (logicalPM) {
@@ -3727,6 +3833,10 @@ public:
             IOSimpleLockFree(intMaskLock);
             intMaskLock = nullptr;
         }
+        if (domainLock) {
+            IOLockFree(domainLock);
+            domainLock = nullptr;
+        }
         removeSwapSubmitFilter();
         IOMobileFramebufferLegacy::free();
     }
@@ -3735,6 +3845,7 @@ public:
     {
         forgetPrimary();
         unchainPanicHook();
+        stopPresentWorker();
         stopCopyLoop();
         stopGpuCopy();
         stopPlaneComposite();
@@ -3753,6 +3864,8 @@ public:
 #if SWITCH_FRAME_TIMELINE
         if (statsCall)
             thread_call_cancel_wait(statsCall);
+        if (interactionCall)
+            thread_call_cancel_wait(interactionCall);
 #endif
         resetSwapZeroLayer();
         transferred = false;
@@ -3812,7 +3925,8 @@ public:
         }
         setEdrScalingEnabled(true);
         intMaskLock = IOSimpleLockAlloc();
-        if (intMaskLock == nullptr) {
+        domainLock = IOLockAlloc();
+        if (intMaskLock == nullptr || domainLock == nullptr) {
             return false;
         }
         if (!startDisplayMemoryWorker()) {
@@ -3833,7 +3947,12 @@ public:
         if (!statsCall)
             statsCall = thread_call_allocate_with_options(&NativeLegacyDisplay::statsWork, this,
                                                           THREAD_CALL_PRIORITY_LOW, THREAD_CALL_OPTIONS_ONCE);
-        if (!statsSnap || !statsCall)
+        if (!interactionSnap)
+            interactionSnap = IOMallocType(InteractionSnapshot);
+        if (!interactionCall)
+            interactionCall = thread_call_allocate_with_options(&NativeLegacyDisplay::interactionWork, this,
+                                                                THREAD_CALL_PRIORITY_LOW, THREAD_CALL_OPTIONS_ONCE);
+        if (!statsSnap || !statsCall || !interactionSnap || !interactionCall)
             return false;
 #endif
         if (!startMediaHostFlip() || !startDisplay(provider))
@@ -3851,6 +3970,7 @@ public:
         startCopyLoop();
         startGpuCopy();
         startVicCopy();
+        startPresentWorker();
         if (IOWorkLoop *loop = getWorkLoop()) {
             loop->runAction(
                 [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
@@ -3974,7 +4094,8 @@ public:
             rekick = false;
             kickOnce();
             gpuBypass = false;
-        } while (rekick && !transferred);
+        } while (rekick && !transferred &&
+                 !(asyncPresent && asyncPresent->pipeline.hasPreparing() && !asyncPresent->hasPreparedResult));
         landscapeRunCharge(kickFrom);
         kicking = false;
     }
@@ -3982,11 +4103,19 @@ public:
     // NOLINTNEXTLINE(misc-no-recursion): kickSwapQueue's kicking flag stops re-entry; a nested kick only loops
     void kickOnce()
     {
-        if (transferred || !logicalPM || !bootMapping || !primary)
+        if (!logicalPM || !bootMapping || !primary)
             return;
-#if SWITCH_IPSW_KIND_24B119
-        relbufShownAt = 0;
-#endif
+        drainPresentResults();
+        if (transferred) {
+            tryPipelineNextSwap();
+            return;
+        }
+        if (asyncPresent && asyncPresent->hasPreparedResult) {
+            if (dispatchPreparedResult())
+                return;
+        }
+        if (asyncPresent && asyncPresent->pipeline.hasPreparing())
+            return;
         // Retiring at the latch, the head may be a swap already on screen or asked for: the next one not yet taken goes.
         const OriginalLegacySwapRequest *request =
             consoleReleasedFrame(latchRetire ? firstUntaken() : pendingSwapRequest());
@@ -4158,7 +4287,6 @@ public:
         uint32_t width = 0;
         uint32_t height = 0;
         getDisplayDimensions(&width, &height);
-        const uint64_t length = static_cast<uint64_t>(width) * height * 4;
         const uint64_t sourceStride = native_legacy_surface_stride(surface);
         const uint64_t allocation = native_legacy_surface_allocation(surface);
         if (!memory || !memory->metaCast("IOMemoryDescriptor") ||
@@ -4186,6 +4314,10 @@ public:
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
         noteSurface(surface, memory);
 #endif
+        if (asyncPresentReady() && !gpuBypass && (direct || gpuCopy) &&
+            queueAsyncPrepare(request, surface, memory, sourceStride, allocation, width, height, direct, gpuCopy,
+                              gpuBypass, kickAt, true))
+            return;
         const addr64_t firstPa = directFirstPa(memory);
         const int blockLog2 = surfaceBlockLog2Pa(firstPa);
         const bool tiled = blockLog2 >= 0;
@@ -4203,17 +4335,27 @@ public:
         if (gpuCopy && !gpuBypass &&
             offerGpuCopy(request, memory, sourceStride, allocation, width, height, blockLog2, kickAt))
             return;
+        kickCpuOrVicFallback(request, surface, memory, sourceStride, allocation, width, height, blockLog2, tiled,
+                             compressed, asScanned, gpuBypass, kickAt);
+    }
+
+    // NOLINTNEXTLINE(misc-no-recursion): kickSwapQueue's kicking flag stops re-entry; a nested kick only loops
+    bool kickCpuOrVicFallback(const OriginalLegacySwapRequest *request, OSObject *surface, IOMemoryDescriptor *memory,
+                              uint64_t sourceStride, uint64_t allocation, uint32_t width, uint32_t height,
+                              int blockLog2, bool tiled, bool compressed, bool asScanned, bool bypass, uint64_t kickAt)
+    {
+        const uint64_t length = static_cast<uint64_t>(width) * height * 4;
         if (offerVicCopy(request, surface, sourceStride, allocation, width, height, blockLog2, kickAt))
-            return;
+            return true;
         if (!asScanned) {
             native_legacy_transfer_observed(kIOReturnUnsupported, request, 0);
-            return;
+            return true;
         }
         if (compressed) {
             native_legacy_transfer_observed(kIOReturnUnsupported, request, 0);
-            return;
+            return true;
         }
-        if (!gpuBypass && !(planeNextSet && planeFenced(planeNext)) &&
+        if (!bypass && !(planeNextSet && planeFenced(planeNext)) &&
             native_legacy_gpu_offer(this, memory, sourceStride, width, height)) {
             // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
             native_legacy_swap_stage(1);
@@ -4229,10 +4371,10 @@ public:
                 gpuRetired = true;
                 native_legacy_early_retires = native_legacy_early_retires + 1;
             }
-            return;
+            return true;
         }
         if (cpuCopyRefused(request, kickAt))
-            return;
+            return true;
         const uint64_t mapAt = stats ? mach_absolute_time() : 0;
         bool ownedSource = true;
         IOMemoryMap *source = sourceMapping(memory, ownedSource);
@@ -4244,7 +4386,7 @@ public:
         if (!source || !source->getVirtualAddress() || source->getLength() < allocation) {
             releaseSource();
             native_legacy_transfer_observed(kIOReturnNoMemory, request, 0);
-            return;
+            return true;
         }
         if (stats)
             stMap.add(mach_absolute_time() - mapAt);
@@ -4261,11 +4403,11 @@ public:
             if (!layoutOk) {
                 releaseSource();
                 native_legacy_transfer_observed(kIOReturnBadArgument, request, 0);
-                return;
+                return true;
             }
             startCopy(request, source, ownedSource, sourceStride, allocation, width, height, tiled, hwRotate, video,
                       kickAt);
-            return;
+            return true;
         }
         uint64_t gpu = 0, cache = 0;
         if (const int error = holdCopySource(surface) ? readyCopySource(sourceAddress, allocation, gpu, cache) : -12) {
@@ -4275,14 +4417,21 @@ public:
                 planeNextSet = false;
                 native_legacy_transfer_observed(kIOReturnAborted, request, 0);
                 retireSwapUnshown(request, kNoBuffer);
-                return;
+                return true;
             }
             native_legacy_transfer_observed(kIOReturnNotReady, request, 0);
-            return;
+            return true;
         }
         if (stats) {
             stGpu.add(gpu);
             stCache.add(cache);
+        }
+        PE_Video video = {};
+        if (!hwRotate && (PE_current_console(&video) || video.v_baseAddr != bootMapping->getPhysicalAddress() ||
+                          !native_legacy_video_mode(video))) {
+            releaseSource();
+            native_legacy_transfer_observed(kIOReturnNotReady, request, 0);
+            return true;
         }
         if (hwRotate
                 ? !native_legacy_block_layout(reinterpret_cast<volatile void *>(drawSurface()->getVirtualAddress()),
@@ -4293,12 +4442,12 @@ public:
                                                 sourceStride, width, height)) {
             releaseSource();
             native_legacy_transfer_observed(kIOReturnBadArgument, request, 0);
-            return;
+            return true;
         }
         if (!native_legacy_prepare_scanout()) {
             releaseSource();
             native_legacy_transfer_observed(kIOReturnNotReady, request, 0);
-            return;
+            return true;
         }
         noteTaken(request, kickAt);  // before the flip, which carries it to the present
         const uint64_t copyStart = counterNow();
@@ -4312,7 +4461,7 @@ public:
             if (how == kSwizzleFailed) {
                 releaseSource();
                 native_legacy_transfer_observed(kIOReturnBadArgument, request, 0);
-                return;
+                return true;
             }
             if (stats)
                 noteSwizzled(how);
@@ -4325,7 +4474,7 @@ public:
                                             sourceStride, width, height)) {
                 releaseSource();
                 native_legacy_transfer_observed(kIOReturnBadArgument, request, 0);
-                return;
+                return true;
             }
             stored = length;
         }
@@ -4344,6 +4493,7 @@ public:
         transferred = true;
         native_legacy_transfer_observed(kIOReturnSuccess, request, length);
         finishTransfer(request);
+        return true;
     }
 
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
@@ -4604,8 +4754,10 @@ public:
         job.target = rotatedMode ? drawSurface() : bootMapping;
         if (!rotatedMode)
             copyVideo = video;
-        if (rotatedMode && doubleBuffer)
+        if (rotatedMode && doubleBuffer) {
             ring.claim(ring.target());  // the copy thread writes it until copyFinished
+            publishDirectSlotPins();
+        }
         job.ownedSource = ownedSource;
         job.stride = stride;
         job.allocation = allocation;
@@ -4728,8 +4880,10 @@ public:
         if (job.status != kIOReturnSuccess) {
             // As a failed copy under the gate: the swap stays queued for the next kick. One retired at the start is gone, so the
             // next may go at once (a refused one is not tried again here, which could loop). Its surface holds nothing to show.
-            if (job.rotated && doubleBuffer)
+            if (job.rotated && doubleBuffer) {
                 ring.release();
+                publishDirectSlotPins();
+            }
             native_legacy_transfer_observed(job.status, job.request, 0);
             transferred = false;
             if (!job.retired)
@@ -4909,6 +5063,7 @@ public:
         gpuSource = memory;
         gpuOfferedAt = mach_absolute_time();
         ring.claim(target);  // the GPU writes it until finishGpuCopy
+        publishDirectSlotPins();
         gpuScanout = true;
         armGpuDeadline();
         native_legacy_swap_stage(1);
@@ -4983,6 +5138,8 @@ public:
     // and the swap retires unshown (SwitchUnshownSource.h).
     void finishGpuCopy(int status)
     {
+        if (asyncPresent)
+            asyncPresent->pipeline.markInFlightCompleted();
         const OriginalLegacySwapRequest *request = gpuRequest;
         cancelGpuDeadline();
         gpuScanout = false;
@@ -4996,6 +5153,7 @@ public:
         const int directEntry = gpuDirect;
         gpuDirect = kNoBuffer;
         if (acceptedUnshown(status, request, directEntry != kNoBuffer ? "direct" : "GPU copy")) {
+            publishDirectSlotPins();
             retireSwapUnshown(request, directEntry);
             return;
         }
@@ -5006,6 +5164,7 @@ public:
 #endif
         gpuPresented = request;
         gpuPresentedEntry = directEntry;
+        publishDirectSlotPins();
         if (hwSuspended) {
             gpuPresentDeferred = true;
             return;
@@ -5021,6 +5180,7 @@ public:
         resetSwapZeroLayer();
         if (directEntry == kNoBuffer)
             ring.release();
+        publishDirectSlotPins();
         releaseIdleDirectReads();
         if (latchRetire && request) {
             retireUnshown(seqOf(request));
@@ -5029,6 +5189,7 @@ public:
         }
         gpuRetired = false;
         transferred = false;
+        publishDirectSlotPins();
         kickSwapQueue();
     }
 
@@ -5047,16 +5208,19 @@ public:
         native_legacy_transfer_observed(kIOReturnSuccess, request, gpuLength);
         if (latchRetire) {  // it retires when it is seen on screen (checkFlip)
             transferred = false;
+            publishDirectSlotPins();
             kickSwapQueue();
             return;
         }
-        // Retired at the offer, or gone from the queue meanwhile (the family discarded it): nothing left to retire.
+        // Retired at the start, or gone from the queue meanwhile (the family discarded it): nothing left to retire.
         if (gpuRetired || !request || pendingSwapRequest() != request) {
             gpuRetired = false;
             transferred = false;
+            publishDirectSlotPins();
             kickSwapQueue();
             return;
         }
+        publishDirectSlotPins();
         finishTransfer(request, true);
     }
 
@@ -5337,6 +5501,7 @@ public:
         gpuRequest = request;
         gpuLength = static_cast<uint64_t>(width) * height * 4;
         gpuDirect = entry;
+        publishDirectSlotPins();
         transferred = true;
         readbackOffer();
         noteTaken(request, kickAt);
@@ -5353,12 +5518,15 @@ public:
     {
         if (!gpuCopy || !gpuDoneSource || !SWITCH_PORTRAIT_NATIVE)
             return false;
+        lockDomain();
         probeDomain.unmap(kProbeSlot, static_cast<uint32_t>(kNativeBlockBytes / 4096));  // the probe's own slot mapping
         if (!probeDomain.reserve(kProbeSlot, kSlots * kSlotSpan)) {
+            unlockDomain();
             snprintf(probeLine, sizeof(probeLine), "no SMMU tables for %u slots", kSlots);
             return false;
         }
         cleanDomain();
+        unlockDomain();
         flushSourceMappingCache();
         directAttached = directOn = latchRetire = true;
         return true;
@@ -5379,6 +5547,7 @@ public:
     // The display stops: the swgroup back to bypass, every slot given back.
     void stopDirect()
     {
+        drainPresentWorker();
         stopPlanes();
         if (directAttached || planesAttached)
             tegra_smmu_detach(TEGRA_SMMU_ASID_DISPLAY, TEGRA_SMMU_DC_ASID);
@@ -5435,6 +5604,14 @@ public:
 #include "SwitchLandscapeRunDisplay.h"
 #include "SwitchPaletteDisplay.h"
 #include "SwitchPlaneAdmissionDrop.h"
+#include "SwitchAsyncPresentDisplay.h"
+
+    bool kickFallbackAfterPrepare(const AsyncPresentResult &res)
+    {
+        return kickCpuOrVicFallback(res.request, res.surface, res.memory, res.stride, res.allocation, res.width,
+                                    res.height, res.blockLog2, res.blockLog2 >= 0, res.compressed, res.asScanned,
+                                    res.gpuBypass, res.kickAt);
+    }
 
     IOReturn collectCompletionReports(uint32_t, void *, uint32_t *count, uint32_t) override
     {
@@ -5790,9 +5967,9 @@ public:
         using IOUserClient::setAsyncReference64;
     };
 
-    // Owned by the primary display's work loop: rare client attach/register/enable/detach serialize through
-    // relbufLoop->runAction(...) so notifyRelbufInfo runs lock-free under the display gate inside retireSwap().
-    static inline IOWorkLoop *relbufLoop = nullptr;
+    // Writers serialize on relbufWriterLock off IOMFB's work loop and publish a double-buffered snapshot;
+    // notifyRelbufInfo runs lock-free under the display gate inside retireSwap().
+    static inline IOLock *relbufWriterLock = nullptr;
     static inline switch_relbuf_info::Table<IOUserClient *, mach_port_t, task_t> relbufClients = {};
     static inline uint64_t relbufShownAt = 0;
 
@@ -5806,34 +5983,36 @@ public:
     typedef IOReturn (*ClientClose)(IOUserClient *);
     typedef void (*ClientFree)(IOUserClient *);
 
-    static IOWorkLoop *relbufWorkLoop()
+    static IOLock *relbufEnsureWriterLock()
     {
-        return __atomic_load_n(&relbufLoop, __ATOMIC_ACQUIRE);
+        IOLock *lock = __atomic_load_n(&relbufWriterLock, __ATOMIC_ACQUIRE);
+        if (lock)
+            return lock;
+        IOLock *fresh = IOLockAlloc();
+        if (!fresh)
+            return nullptr;
+        IOLock *expected = nullptr;
+        if (__atomic_compare_exchange_n(&relbufWriterLock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return fresh;
+        IOLockFree(fresh);
+        return expected;
     }
 
     static IOReturn relbufRegisterPort(IOUserClient *client, mach_port_t port)
     {
-        IOWorkLoop *loop = relbufWorkLoop();
-        if (!loop)
+        IOLock *lock = relbufEnsureWriterLock();
+        if (!lock)
             return kIOReturnNotReady;
-
-        struct Args {
-            mach_port_t port;
-            mach_port_t replaced;
-            bool ok;
-        } call = {port, MACH_PORT_NULL, false};
-
-        loop->runAction(
-            [](OSObject *target, void *a0, void *, void *, void *) -> IOReturn {
-                auto *p = static_cast<Args *>(a0);
-                p->ok = relbufClients.registerPort(static_cast<IOUserClient *>(target), p->port, p->replaced);
-                return kIOReturnSuccess;
-            },
-            client, &call);
-        if (!call.ok)
+        mach_port_t replaced = MACH_PORT_NULL;
+        IOLockLock(lock);
+        const bool ok = relbufClients.registerPort(client, port, replaced);
+        if (replaced != MACH_PORT_NULL)
+            relbufClients.drainPreviousSnapshot();
+        IOLockUnlock(lock);
+        if (!ok)
             return kIOReturnNoResources;
-        if (call.replaced != MACH_PORT_NULL)
-            RelbufClientAccess::releaseNotificationPort(call.replaced);
+        if (replaced != MACH_PORT_NULL)
+            RelbufClientAccess::releaseNotificationPort(replaced);
         return kIOReturnSuccess;
     }
 
@@ -5856,17 +6035,15 @@ public:
 
     static void relbufDetach(IOUserClient *client)
     {
-        IOWorkLoop *loop = relbufWorkLoop();
-        if (!loop)
+        IOLock *lock = __atomic_load_n(&relbufWriterLock, __ATOMIC_ACQUIRE);
+        if (!lock)
             return;
         mach_port_t owned = MACH_PORT_NULL;
-        loop->runAction(
-            [](OSObject *target, void *a0, void *, void *, void *) -> IOReturn {
-                auto *port = static_cast<mach_port_t *>(a0);
-                relbufClients.detach(static_cast<IOUserClient *>(target), *port);
-                return kIOReturnSuccess;
-            },
-            client, &owned);
+        IOLockLock(lock);
+        (void)relbufClients.detach(client, owned);
+        if (owned != MACH_PORT_NULL)
+            relbufClients.drainPreviousSnapshot();
+        IOLockUnlock(lock);
         if (owned != MACH_PORT_NULL)
             RelbufClientAccess::releaseNotificationPort(owned);
     }
@@ -5908,24 +6085,13 @@ public:
             return kIOReturnSuccess;
 #if SWITCH_IPSW_KIND_24B119
         if (args && switch_relbuf_info::isNotificationCall(selector, args->scalarInput, args->scalarInputCount)) {
-            IOWorkLoop *loop = relbufWorkLoop();
-            if (!loop)
+            IOLock *lock = relbufEnsureWriterLock();
+            if (!lock)
                 return kIOReturnNotReady;
-
-            struct Args {
-                uint64_t callback;
-                uint64_t refCon;
-                bool ok;
-            } call = {args->scalarInput[0], args->scalarInput[1], false};
-
-            loop->runAction(
-                [](OSObject *obj, void *a0, void *, void *, void *) -> IOReturn {
-                    auto *p = static_cast<Args *>(a0);
-                    p->ok = relbufClients.setEnabled(static_cast<IOUserClient *>(obj), p->callback, p->refCon);
-                    return kIOReturnSuccess;
-                },
-                client, &call);
-            return call.ok ? kIOReturnSuccess : kIOReturnNoResources;
+            IOLockLock(lock);
+            const bool ok = relbufClients.setEnabled(client, args->scalarInput[0], args->scalarInput[1]);
+            IOLockUnlock(lock);
+            return ok ? kIOReturnSuccess : kIOReturnNoResources;
         }
 #endif
         const uintptr_t original = (*reinterpret_cast<uintptr_t *const *>(client))[kClientSlots];
@@ -6027,13 +6193,10 @@ public:
         uintptr_t *copy = sharedPatchedClientVtable(table);
         if (!copy)
             return;
-        if (IOWorkLoop *loop = relbufWorkLoop()) {
-            loop->runAction(
-                [](OSObject *target, void *a0, void *, void *, void *) -> IOReturn {
-                    (void)relbufClients.attach(static_cast<IOUserClient *>(target), static_cast<task_t>(a0));
-                    return kIOReturnSuccess;
-                },
-                client, task);
+        if (IOLock *lock = relbufEnsureWriterLock()) {
+            IOLockLock(lock);
+            (void)relbufClients.attach(client, task);
+            IOLockUnlock(lock);
         }
         *reinterpret_cast<uintptr_t **>(client) = copy;
     }
@@ -6078,18 +6241,8 @@ public:
                 if (valid)
                     publishRefreshProperties();
 #if SWITCH_IPSW_KIND_24B119
-                if (valid) {
-                    IOWorkLoop *loop = relbufWorkLoop();
-                    if (!loop) {
-                        loop = getWorkLoop();
-                        if (loop) {
-                            loop->retain();
-                            __atomic_store_n(&relbufLoop, loop, __ATOMIC_RELEASE);
-                        }
-                    }
-                    if (loop)
-                        setProperty("SupportRelbufInfoCb", 1ULL, 32);
-                }
+                if (valid && relbufEnsureWriterLock())
+                    setProperty("SupportRelbufInfoCb", 1ULL, 32);
 #endif
             }
         }

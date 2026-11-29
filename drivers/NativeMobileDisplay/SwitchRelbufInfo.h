@@ -12,7 +12,7 @@ namespace switch_relbuf_info {
 constexpr uint32_t kNotificationType = 7;
 constexpr uint32_t kEnableNotificationsSelector = 72;
 constexpr uint32_t kPayloadWords = 5;
-constexpr unsigned kMaxClients = 8;
+constexpr unsigned kMaxClients = 32;
 
 inline void packPayload(uint32_t swapId, uint64_t time1, uint64_t time2, uint64_t out[kPayloadWords])
 {
@@ -39,7 +39,48 @@ template <typename ClientPtr, typename Port, typename TaskPtr> struct Table {
         bool enabled = false;
     };
 
+    struct ReadyEntry {
+        Port port = Port{};
+        uint64_t callback = 0;
+        uint64_t refCon = 0;
+        TaskPtr task = nullptr;
+    };
+
+    struct ReadySnapshot {
+        ReadyEntry entries[kMaxClients] = {};
+        unsigned count = 0;
+    };
+
     Entry entries[kMaxClients] = {};
+    ReadySnapshot snapshots[2] = {};
+    uint32_t activeSnapshot = 0;
+    uint32_t readyCount = 0;
+    uint32_t snapshotReaders[2] = {};
+
+    static void pauseWait()
+    {
+#if defined(__aarch64__)
+        __asm__ volatile("yield" ::: "memory");
+#else
+        __asm__ volatile("" ::: "memory");
+#endif
+    }
+
+    void publishSnapshot()
+    {
+        const uint32_t next = 1u - __atomic_load_n(&activeSnapshot, __ATOMIC_RELAXED);
+        while (__atomic_load_n(&snapshotReaders[next], __ATOMIC_SEQ_CST) != 0u)
+            pauseWait();
+        ReadySnapshot &dst = snapshots[next];
+        unsigned n = 0;
+        for (const Entry &e : entries) {
+            if (e.client && e.enabled && e.port != Port{} && e.callback)
+                dst.entries[n++] = {e.port, e.callback, e.refCon, e.task};
+        }
+        dst.count = n;
+        __atomic_store_n(&activeSnapshot, next, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&readyCount, n, __ATOMIC_RELEASE);
+    }
 
     Entry *find(ClientPtr client)
     {
@@ -58,6 +99,7 @@ template <typename ClientPtr, typename Port, typename TaskPtr> struct Table {
             return false;
         if (Entry *existing = find(client)) {
             existing->task = task;
+            publishSnapshot();
             return true;
         }
         for (Entry &e : entries) {
@@ -65,6 +107,7 @@ template <typename ClientPtr, typename Port, typename TaskPtr> struct Table {
                 e = {};
                 e.client = client;
                 e.task = task;
+                publishSnapshot();
                 return true;
             }
         }
@@ -81,6 +124,7 @@ template <typename ClientPtr, typename Port, typename TaskPtr> struct Table {
         e->port = port;
         if (port == Port{})
             e->enabled = false;
+        publishSnapshot();
         return true;
     }
 
@@ -98,6 +142,7 @@ template <typename ClientPtr, typename Port, typename TaskPtr> struct Table {
             e->refCon = 0;
             e->enabled = false;
         }
+        publishSnapshot();
         return true;
     }
 
@@ -109,28 +154,50 @@ template <typename ClientPtr, typename Port, typename TaskPtr> struct Table {
             return false;
         ownedPort = e->port;
         *e = {};
+        publishSnapshot();
         return true;
     }
 
     bool anyReady() const
     {
-        for (const Entry &e : entries) {
-            if (e.client && e.enabled && e.port != Port{} && e.callback)
-                return true;
-        }
-        return false;
+        return __atomic_load_n(&readyCount, __ATOMIC_ACQUIRE) != 0u;
     }
 
-    template <typename Fn> unsigned forEachReady(Fn &&fn) const
+    // Lock-free reader path: pins the active snapshot epoch so concurrent writers never overwrite it or release a
+    // detached/replaced Mach notification port while delivery is in flight.
+    template <typename Fn> unsigned forEachReady(Fn &&fn)
     {
-        unsigned count = 0;
-        for (const Entry &e : entries) {
-            if (e.client && e.enabled && e.port != Port{} && e.callback) {
-                fn(e.port, e.callback, e.refCon, e.task);
-                ++count;
-            }
+        uint32_t idx = 0;
+        for (;;) {
+            idx = __atomic_load_n(&activeSnapshot, __ATOMIC_ACQUIRE);
+            __atomic_fetch_add(&snapshotReaders[idx], 1u, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&activeSnapshot, __ATOMIC_SEQ_CST) == idx)
+                break;
+            __atomic_fetch_sub(&snapshotReaders[idx], 1u, __ATOMIC_RELEASE);
         }
+        const ReadySnapshot &snap = snapshots[idx];
+        const unsigned count = snap.count;
+        for (unsigned i = 0; i < count; ++i) {
+            const ReadyEntry &e = snap.entries[i];
+            fn(e.port, e.callback, e.refCon, e.task);
+        }
+        __atomic_fetch_sub(&snapshotReaders[idx], 1u, __ATOMIC_RELEASE);
         return count;
+    }
+
+    bool hasActiveReaders() const
+    {
+        return __atomic_load_n(&snapshotReaders[0], __ATOMIC_SEQ_CST) != 0u ||
+               __atomic_load_n(&snapshotReaders[1], __ATOMIC_SEQ_CST) != 0u;
+    }
+
+    // Caller holds the writer lock after mutating/publishing: drains readers on the previous snapshot before
+    // unlocking and releasing a replaced or detached Mach notification port.
+    void drainPreviousSnapshot() const
+    {
+        const uint32_t prev = 1u - __atomic_load_n(&activeSnapshot, __ATOMIC_RELAXED);
+        while (__atomic_load_n(&snapshotReaders[prev], __ATOMIC_SEQ_CST) != 0u)
+            pauseWait();
     }
 };
 

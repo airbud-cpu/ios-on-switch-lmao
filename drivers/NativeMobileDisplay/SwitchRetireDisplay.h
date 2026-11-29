@@ -55,15 +55,24 @@ void kickAtIdleFrameEnd()
 // than 3 failed can_update calls in a row (display+0x75b8, 0x184321c40-0x184321c5c and 0x184321cec-0x184321cf4):
 // they name swaps 4 or more frames late.
 // NOLINTNEXTLINE(misc-no-recursion): kickSwapQueue's kicking flag stops re-entry; a nested kick only loops
+void observeLatchedSeq(uint64_t seq, uint64_t shownAt)
+{
+    if (latchRetire && seq)
+        scanoutRetirement.observe(seq, shownAt);
+}
+
 void retireThrough(uint64_t seq, uint64_t shownAt)
 {
     if (latchRetire) {
         scanoutRetirement.observe(seq, shownAt);
-        const auto ready = scanoutRetirement.take(oldestPendingFrame());
-        if (!ready.sequence)
+        switch_display::RetiredFrame ready[switch_display::Retirement::kMaxPending];
+        const unsigned count = scanoutRetirement.takeAll(oldestPendingFrame(), ready);
+        if (!count)
             return;
-        seq = ready.sequence;
-        shownAt = ready.shownAt;
+        for (unsigned i = 0; i + 1 < count; ++i)
+            frameShown(ready[i].sequence, ready[i].shownAt);
+        seq = ready[count - 1].sequence;
+        shownAt = ready[count - 1].shownAt;
     }
     frameShown(seq, shownAt);
     if (!latchRetire || !seq)

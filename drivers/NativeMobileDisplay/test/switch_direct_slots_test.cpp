@@ -164,6 +164,23 @@ struct Display {
         ++cleanDomainGranulesCalls;
     }
 
+    bool directSlotPinned(unsigned k) const
+    {
+        const int entry = kSlot0 + static_cast<int>(k);
+        return ring.busy(entry) || gpuDirect == entry || gpuPresentedEntry == entry;
+    }
+
+    void lockDomain()
+    {}
+
+    void unlockDomain()
+    {}
+
+    void scheduleIdleDirectReadRelease()
+    {
+        releaseIdleDirectReadsWorker();
+    }
+
     // SwitchDirectVisibleDisplay.h's: the slot's backing held scanned from its mapping to its drop.
     switch_gpu_backing *scanoutHeld[kSlots] = {};
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)

@@ -43,14 +43,17 @@ inline bool due(Decision d)
 
 constexpr uint64_t kMaxPhaseAgePeriods = 120;
 constexpr uint64_t kUncalibratedMaxPhaseAgePeriods = 16;
+constexpr unsigned kInitialPeriodSpanFrames = 16;
 constexpr unsigned kPeriodSpanFrames = 64;
 
 // Telescoping multi-frame span estimator: intermediate IRQ latencies cancel out so a 64-frame span estimates the true
-// DC A period within ~2 us (single-frame EMA biases by 10-50 us on a late IRQ and drifts across long idle).
+// DC A period within ~2 us (single-frame EMA biases by 10-50 us on a late IRQ and drifts across long idle). An initial
+// 16-frame bootstrap lets short scroll bursts calibrate before a 1.5 s pause without sacrificing 64-frame refinement.
 struct PeriodEstimator {
     uint64_t spanStart = 0;
     uint32_t spanCount = 0;
     uint64_t measured = 0;
+    bool refined = false;
 
     bool observe(uint64_t now, uint64_t last, uint64_t nominal)
     {
@@ -70,10 +73,16 @@ struct PeriodEstimator {
             spanCount = 1;
             return false;
         }
-        if (++spanCount < kPeriodSpanFrames)
+        ++spanCount;
+        if (!measured && spanCount == kInitialPeriodSpanFrames) {
+            measured = (now - spanStart + spanCount / 2) / spanCount;
+            return true;
+        }
+        if (spanCount < kPeriodSpanFrames)
             return false;
         const uint64_t spanAvg = (now - spanStart + spanCount / 2) / spanCount;
-        measured = measured ? (measured * 3 + spanAvg + 2) / 4 : spanAvg;
+        measured = refined ? (measured * 3 + spanAvg + 2) / 4 : spanAvg;
+        refined = true;
         spanStart = now;
         spanCount = 0;
         return true;

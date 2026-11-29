@@ -355,6 +355,7 @@ void completionFlipIntoRing(const SwitchCompletionFlip::View &flip)
         panic("SwitchDisplay: window A was flipped to %#x by its producer's completion, but the ring holds it "
               "(front %d pending %d replace %d)",
               flip.start, ring.front, ring.pending, ring.replace);
+    publishDirectSlotPins();
     entrySeq[i] = entryPendingSeq[i] = seqOf(flipRequest);
     entryPlaneSet[i] = false;
     markFlip(i);
@@ -375,15 +376,21 @@ void adoptedFlipPresented(const SwitchCompletionFlip::View &flip)
     if (SWITCH_FRAME_TIMELINE)
         noteCompletionFlip(flip);
     if (ring.front == flip.entry)
-        retireLatchedThrough(entrySeq[flip.entry]);
+        retireLatchedThrough(entrySeq[flip.entry], entryShownAt[flip.entry]);
 }
 
 // A completion's pass after the latch that showed its frame: the swaps through it retire as that latch's
 // retireThrough would have, had their completion not been out.
-void retireLatchedThrough(uint64_t seq)
+void retireLatchedThrough(uint64_t seq, uint64_t shownAt = 0)
 {
     if (!latchRetire || !seq)
         return;
+#if SWITCH_IPSW_KIND_24B119
+    if (shownAt)
+        relbufShownAt = shownAt;
+#else
+    (void)shownAt;
+#endif
     for (const OriginalLegacySwapRequest *head = pendingSwapRequest(); head; head = pendingSwapRequest()) {
         const uint64_t at = seqOf(head);
         if (!at || at > seq || !retireSwap(head, true))

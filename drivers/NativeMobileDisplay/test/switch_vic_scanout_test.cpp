@@ -654,14 +654,18 @@ TEST_F(VicScanout, TheKickTriesVicAfterTheGpuCopyAndBeforeTheCpu)
 {
     const std::string source = switch_ios::test::SourceText("../NativeLegacyDisplay.cpp");
     const std::string kick = switch_ios::test::Between(source, "    void kickOnce()", "\n    }\n");
+    const std::string fallback = switch_ios::test::Between(source, "    bool kickCpuOrVicFallback(", "\n    }\n");
     const auto gpu = kick.find("offerGpuCopy(request, memory");
-    const auto vic = kick.find("if (offerVicCopy(request, surface, sourceStride, allocation, width, height, blockLog2, "
-                               "kickAt))");
-    const auto refused = kick.find("if (cpuCopyRefused(request, kickAt))");
-    const auto cpu = kick.find("sourceMapping(memory, ownedSource)");
+    const auto fall = kick.find("kickCpuOrVicFallback(");
+    const auto vic = fallback.find("if (offerVicCopy(request, surface, sourceStride, allocation, width, height, "
+                                   "blockLog2, kickAt))");
+    const auto refused = fallback.find("if (cpuCopyRefused(request, kickAt))");
+    const auto cpu = fallback.find("sourceMapping(memory, ownedSource)");
+    ASSERT_NE(gpu, std::string::npos);
+    ASSERT_NE(fall, std::string::npos);
     ASSERT_NE(vic, std::string::npos);
     ASSERT_NE(refused, std::string::npos);
-    EXPECT_LT(gpu, vic);
+    EXPECT_LT(gpu, fall);
     EXPECT_LT(vic, refused);
     EXPECT_LT(refused, cpu);
     EXPECT_THAT(source,

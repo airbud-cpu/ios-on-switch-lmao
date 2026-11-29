@@ -347,6 +347,12 @@ struct Display {
         EXPECT_EQ(planeSpace.bytesTotal() - planeSpace.bytesFree(), taken);
     }
 
+    void lockDomain()
+    {}
+
+    void unlockDomain()
+    {}
+
 #include "../SwitchPlaneSlots.h"
 #include "../SwitchNativePlaneDisplay.h"
 };

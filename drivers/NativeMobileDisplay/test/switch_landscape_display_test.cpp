@@ -91,6 +91,11 @@ struct Display {
     bool transferred = false, copyQueued = false, planeFencePending = false, probeRequest = false;
     bool tapeAttached = false, tapeSettle = false, hwSuspended = false, scanoutStopped = false, kickDeferred = false;
 
+    static bool asyncPresentBusy()
+    {
+        return false;
+    }
+
     Display()
     {
         landscapeState = {};

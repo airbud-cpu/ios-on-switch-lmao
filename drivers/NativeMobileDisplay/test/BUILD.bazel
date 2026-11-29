@@ -151,6 +151,29 @@ host_test(
 )
 
 host_test(
+    name = "switch_async_present_test",
+    srcs = [
+        "switch_async_present_test.cpp",
+        "//drivers/NativeMobileDisplay:SwitchAsyncPresent.h",
+        "//drivers/NativeMobileDisplay:SwitchRelbufInfo.h",
+    ],
+    data = ["//drivers/NativeMobileDisplay:SwitchLandscapeRunDisplay.h"],
+)
+
+host_test(
+    name = "switch_async_present_tsan_test",
+    srcs = [
+        "switch_async_present_test.cpp",
+        "//drivers/NativeMobileDisplay:SwitchAsyncPresent.h",
+        "//drivers/NativeMobileDisplay:SwitchRelbufInfo.h",
+    ],
+    copts = ["-fsanitize=thread"],
+    data = ["//drivers/NativeMobileDisplay:SwitchLandscapeRunDisplay.h"],
+    linkopts = ["-fsanitize=thread"],
+    sanitize = False,
+)
+
+host_test(
     name = "switch_frame_info_test",
     srcs = [
         "switch_frame_info_test.cpp",
@@ -321,12 +344,14 @@ host_test(
         "//drivers/NativeMobileDisplay:SwitchDcHost1xClassProbe.h",
         "//drivers/NativeMobileDisplay:SwitchHeldHeadDisplay.h",
         "//drivers/NativeMobileDisplay:SwitchPlaneSlots.h",
+        "//drivers/NativeMobileDisplay:SwitchAsyncPresentDisplay.h",
         "//drivers/NativeMobileDisplay:SwitchScanoutStart.h",
         "//drivers/NativeMobileDisplay:SwitchDisplayResume.h",
         "//drivers/NativeMobileDisplay:SwitchDirectSlots.h",
         "//drivers/NativeMobileDisplay:SwitchRetireDisplay.h",
         "//drivers/NativeMobileDisplay:SwitchScanoutSetup.h",
         "//drivers/NativeMobileDisplay:SwitchLandscapeSelection.h",
+        "//drivers/TegraGM20B:TegraGM20BUserClientPresent.cpp",
         "//kits/SwitchABI:kinds/21H461/IOMobileFramebufferLegacy.json",
         "//kits/SwitchABI:kinds/24B119/IOMobileFramebufferLegacy.json",
     ],

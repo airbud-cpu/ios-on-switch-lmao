@@ -23,7 +23,8 @@ const std::string &display()
         SourceText("../NativeLegacyDisplay.cpp") + SourceText("../SwitchScanoutStart.h") +
         SourceText("../SwitchDirectSlots.h") + SourceText("../SwitchRetireDisplay.h") +
         SourceText("../SwitchDisplayResume.h") + SourceText("../SwitchFrameEndDisplay.h") +
-        SourceText("../SwitchGpuDoneDisplay.h") + SourceText("../SwitchFlipDeadlineDisplay.h");
+        SourceText("../SwitchGpuDoneDisplay.h") + SourceText("../SwitchFlipDeadlineDisplay.h") +
+        SourceText("../SwitchAsyncPresentDisplay.h");
     return source;
 }
 
@@ -151,11 +152,41 @@ TEST(DirectScanoutSource, TiledSurfacesScanBlockLinear)
     EXPECT_TRUE(kick.before("const bool asScanned = !tiled || blockLog2 == static_cast<int>(kScanBlockLog2);",
                             "if (direct && asScanned &&"));
     EXPECT_TRUE(kick.before("offerGpuCopy(request, memory, sourceStride, allocation, width, height, blockLog2, kickAt)",
-                            "native_legacy_transfer_observed(kIOReturnUnsupported, request, 0);"));
-    EXPECT_TRUE(kick.before("if (!asScanned) {", "native_legacy_gpu_offer(this, memory, sourceStride, width, height)"));
+                            "kickCpuOrVicFallback("));
+    const CodeText fallback = method("bool kickCpuOrVicFallback(");
+    EXPECT_TRUE(
+        fallback.before("offerVicCopy(request, surface, sourceStride, allocation, width, height, blockLog2, kickAt)",
+                        "native_legacy_transfer_observed(kIOReturnUnsupported, request, 0);"));
+    EXPECT_TRUE(
+        fallback.before("if (!asScanned) {", "native_legacy_gpu_offer(this, memory, sourceStride, width, height)"));
     EXPECT_TRUE(method("static Swizzled swizzle(").has("memcpy(out, source, kNativeBlockBytes);"));
     EXPECT_TRUE(
-        kick.has("swizzle(drawSurface(), sourceAddress, source->getLength(), sourceStride, width, height, tiled)"));
+        fallback.has("swizzle(drawSurface(), sourceAddress, source->getLength(), sourceStride, width, height, tiled)"));
+}
+
+TEST(AsyncPresentSource, OffloadsSmmuAndGpuOfferFromWorkLoopAndOffloadsInteractionLog)
+{
+    const CodeText kick = method("void kickOnce()");
+    EXPECT_TRUE(kick.before("drainPresentResults();", "if (transferred) {"));
+    EXPECT_TRUE(kick.before("tryPipelineNextSwap();", "dispatchPreparedResult()"));
+    EXPECT_TRUE(kick.before("queueAsyncPrepare(", "const addr64_t firstPa = directFirstPa(memory);"));
+    const CodeText worker = method("void presentWorkerRun()");
+    EXPECT_TRUE(worker.has("tegra_gm20b_scanout_copy(&work.copy)"));
+    EXPECT_TRUE(worker.has("directSlotFor("));
+    const CodeText startWorker = method("void startPresentWorker()");
+    EXPECT_TRUE(startWorker.has("SwitchDisplayPresent"));
+    EXPECT_TRUE(startWorker.has("importance = 4"));
+    const CodeText closeInt = method("void closeInteraction(uint64_t lastDownUs)");
+    EXPECT_FALSE(closeInt.has("os_log("));
+    EXPECT_TRUE(closeInt.has("thread_call_enter(interactionCall);"));
+    const std::string presentSrc = SourceText("../../TegraGM20B/TegraGM20BUserClientPresent.cpp");
+    const CodeText present(presentSrc);
+    EXPECT_TRUE(present.has("kPresentSurfaces = 32"));
+    EXPECT_TRUE(present.has("kPresentSurface = 0x60000000"));
+    EXPECT_TRUE(present.has("presentFenceBacking("));
+    EXPECT_TRUE(present.has("retireSurfacesWork"));
+    const CodeText copyFn = Block(presentSrc, "extern \"C\" int tegra_gm20b_scanout_copy(");
+    EXPECT_TRUE(copyFn.before("if (fenceOnly && !needSurfaceVa)", "presentSurface("));
 }
 
 // Every flip, latch check and copy target goes through TegraScanoutRing (TegraDisplayFlip/test:scanout_ring_test): the

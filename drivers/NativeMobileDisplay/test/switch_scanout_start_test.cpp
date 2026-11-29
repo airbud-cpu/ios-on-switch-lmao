@@ -105,7 +105,7 @@ struct Display {
     } probe;
 
     TegraScanoutRing ring;
-    std::array<uint64_t, TegraScanoutRing::kMaxEntries> entrySeq{}, entryPendingSeq{}, marks{};
+    std::array<uint64_t, TegraScanoutRing::kMaxEntries> entrySeq{}, entryPendingSeq{}, entryShownAt{}, marks{};
     std::array<bool, TegraScanoutRing::kMaxEntries> entryPlaneSet{};
     std::array<Plane, TegraScanoutRing::kMaxEntries> entryPlane{};
     Plane planeNext{}, planeTarget{}, stagedPlane{};
@@ -274,6 +274,12 @@ struct Display {
     }
 
     void releaseIdleDirectReads()
+    {}
+
+    void publishDirectSlotPins()
+    {}
+
+    void observeLatchedSeq(uint64_t, uint64_t)
     {}
 
     void noteLatchedUnderflow(uint32_t latched)

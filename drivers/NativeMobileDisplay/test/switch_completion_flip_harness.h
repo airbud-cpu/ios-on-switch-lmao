@@ -489,7 +489,7 @@ struct Display : OSObject {
     DcModel model;
     Words dc{&model};
     TegraScanoutRing ring;
-    std::array<uint64_t, TegraScanoutRing::kMaxEntries> entrySeq{}, entryPendingSeq{};
+    std::array<uint64_t, TegraScanoutRing::kMaxEntries> entrySeq{}, entryPendingSeq{}, entryShownAt{};
     std::array<bool, TegraScanoutRing::kMaxEntries> entryPlaneSet{};
     std::array<Plane, TegraScanoutRing::kMaxEntries> entryPlane{};
     std::array<Mark, TegraScanoutRing::kMaxEntries> marks{};
@@ -1074,6 +1074,13 @@ struct Display : OSObject {
 #define __atomic_fetch_and(p, v, o)                   countedFetchAnd(p, v, o)
 #define __atomic_exchange_n(p, v, o)                  countedExchange(p, v, o)
 #define __atomic_compare_exchange_n(p, e, v, w, s, f) countedCompareExchange(p, e, v, w, s, f)
+
+    void publishDirectSlotPins()
+    {}
+
+    void observeLatchedSeq(uint64_t, uint64_t)
+    {}
+
 #include "../SwitchScanoutStart.h"
 #include "../SwitchCompletionFlipDisplay.h"
 #include "../SwitchCompletionFlipFilter.h"

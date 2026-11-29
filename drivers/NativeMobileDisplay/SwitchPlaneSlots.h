@@ -209,7 +209,9 @@ int planeSlotFor(IOMemoryDescriptor *memory, uint64_t low, uint64_t high, bool c
             segRem -= 4096;
             at += 4096;
         }
+        lockDomain();
         ok = ok && probeDomain.map(slot.iova + (from - low), batch, n, false);
+        unlockDomain();
         if (ok && clean && n)
             switch_dcache_hw_pages(SWITCH_DCACHE_CLEAN, batch, n);
     }
@@ -233,7 +235,9 @@ int planeSlotFor(IOMemoryDescriptor *memory, uint64_t low, uint64_t high, bool c
     slot.used = ++planeSlotUses;
     slot.idleFrames = 0;
     slot.tiled = tiled;
+    lockDomain();
     cleanDomainFresh();
+    unlockDomain();
     int held = 0;
     if (first) {
         if (auto *backing = switch_gpu_backing_find_pa(first & ~0xfffULL)) {
@@ -260,8 +264,10 @@ void planeDropSlot(unsigned k)
     if (slot.mappedAllocation)
         planeForgets.publish(k, 0);
     if (slot.iova) {
+        lockDomain();
         probeDomain.unmap(slot.iova, static_cast<uint32_t>((slot.high - slot.low) / 4096));
         cleanDomainGranules();
+        unlockDomain();
         planeSpace.release(slot.iova, slot.high - slot.low);
         if (slot.layout)
             tegra_gm20b_surface_unhold(slot.layout);

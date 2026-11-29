@@ -177,9 +177,33 @@ TEST(DisplayRetirement, EarlierUiDependencySurvivesNewerVideoOnlyLatch)
     display.ring.pending = -1;
     display.retireThrough(2, 120);
     EXPECT_EQ(display.retired, (std::vector<uint64_t>{2, 3}));
-    ASSERT_EQ(display.shown.size(), 1u);
-    EXPECT_EQ(display.shown[0].sequence, 3u);
+    ASSERT_EQ(display.shown.size(), 2u);
+    EXPECT_EQ(display.shown[0].sequence, 2u);
     EXPECT_EQ(display.shown[0].shownAt, 120u);
+    EXPECT_EQ(display.shown[1].sequence, 3u);
+    EXPECT_EQ(display.shown[1].shownAt, 120u);
+}
+
+TEST(DisplayRetirement, CoalescedLatchesDeliverFrameShownForEverySwapInOrder)
+{
+    Display display;
+    display.queue = {{1}, {2}, {3}};
+    display.ring.pending = 0;
+    display.entrySeq[0] = display.entryPendingSeq[0] = 1;
+    display.retireThrough(2, 100);
+    display.retireThrough(3, 110);
+    EXPECT_TRUE(display.shown.empty());
+    EXPECT_TRUE(display.retired.empty());
+    display.ring.pending = -1;
+    display.retireThrough(1, 120);
+    EXPECT_EQ(display.retired, (std::vector<uint64_t>{1, 2, 3}));
+    ASSERT_EQ(display.shown.size(), 3u);
+    EXPECT_EQ(display.shown[0].sequence, 1u);
+    EXPECT_EQ(display.shown[0].shownAt, 120u);
+    EXPECT_EQ(display.shown[1].sequence, 2u);
+    EXPECT_EQ(display.shown[1].shownAt, 120u);
+    EXPECT_EQ(display.shown[2].sequence, 3u);
+    EXPECT_EQ(display.shown[2].shownAt, 120u);
 }
 
 TEST(DisplayRetirement, NoChangeSwapExtendingCompletionDoesNotMoveOldestOverlayDependency)

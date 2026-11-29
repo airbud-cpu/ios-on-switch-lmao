@@ -232,6 +232,9 @@ void planeFrameEnd()
             landscapeLatched();
             const PlaneSet now = planeSetOf(planeLatch.active);
             planeDeliver(now);
+            const uint64_t feNow = __atomic_load_n(&feStamp, __ATOMIC_ACQUIRE);
+            if (latchRetire && now.pendingSeq && now.pendingSeq < now.seq)
+                scanoutRetirement.observe(now.pendingSeq, feNow);
             retireThrough(now.seq, __atomic_load_n(&feStamp, __ATOMIC_ACQUIRE));
             if (planeHeldSet && planeLatch.mayWrite()) {
                 planeHeldSet = false;
@@ -463,7 +466,9 @@ void planeProbeStart()
 // copy; then the swgroup with window B's client (display0b) translated.
 bool planeDomainAttach()
 {
+    lockDomain();
     if (!directAttached && !planesAttached && !probeDomain.init(probeTables.va, probeTables.pa, kProbeTables)) {
+        unlockDomain();
         snprintf(planeProbeLine, sizeof(planeProbeLine), "the table buffer cannot hold a directory");
         return false;
     }
@@ -480,6 +485,7 @@ bool planeDomainAttach()
         ok = probeDomain.map(kPlaneSlot0 + off, pages, n, false);
     }
     if (!ok) {
+        unlockDomain();
         snprintf(planeProbeLine, sizeof(planeProbeLine), "more than %u SMMU tables needed", kProbeTables);
         return false;
     }
@@ -487,6 +493,7 @@ bool planeDomainAttach()
     uintptr_t high = 0;
     if (probeDomain.takeDirty(&low, &high))
         switch_dcache_clean(reinterpret_cast<const void *>(low), high - low);
+    unlockDomain();
     if (tegra_smmu_attach(TEGRA_SMMU_ASID_DISPLAY, probeDomain.ptb(), TEGRA_SMMU_DC_ASID,
                           TEGRA_SMMU_TRANSLATION_ENABLE_0,
                           kDisplay0bTranslation | kDisplay0cTranslation | (directAttached ? kDisplay0aTranslation : 0),
@@ -507,10 +514,12 @@ void planeProbeScan(bool iova)
 // probe's mapping goes; the swgroup back to bypass unless direct scanout uses it.
 void planeProbeDetach()
 {
+    lockDomain();
     probeDomain.unmap(kPlaneSlot0, static_cast<uint32_t>(kNativeBlockBytes / 4096));
     if (planeProbe.stage == DisplaySmmuProbe::kDone) {
         if (probeDomain.reserve(kPlaneSlot0, kPlaneSpace)) {
             cleanDomain();
+            unlockDomain();
             // A swap retires when its frame is seen: the video's previous frame may still be scanned.
             latchRetire = true;
             __atomic_store_n(&planesOn, true, __ATOMIC_RELEASE);
@@ -520,6 +529,7 @@ void planeProbeDetach()
                  static_cast<unsigned long long>(kPlaneSpace >> 20));
     }
     cleanDomain();
+    unlockDomain();
     if (!directAttached)
         tegra_smmu_detach(TEGRA_SMMU_ASID_DISPLAY, TEGRA_SMMU_DC_ASID);
     planesAttached = false;

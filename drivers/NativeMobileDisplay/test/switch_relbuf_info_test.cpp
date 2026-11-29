@@ -129,6 +129,7 @@ TEST(SwitchRelbufInfo, ClientLifecyclePortReplacementEnableDisableAndDetach)
 
 TEST(SwitchRelbufInfo, TableHandlesFullCapacityCleanly)
 {
+    EXPECT_EQ(switch_relbuf_info::kMaxClients, 32u);
     switch_relbuf_info::Table<void *, uintptr_t, void *> table;
     for (unsigned i = 0; i < switch_relbuf_info::kMaxClients; ++i)
         EXPECT_TRUE(table.attach(reinterpret_cast<void *>(uintptr_t(0x100 + i)), nullptr));
@@ -139,10 +140,11 @@ TEST(SwitchRelbufInfo, TableHandlesFullCapacityCleanly)
     EXPECT_TRUE(table.attach(reinterpret_cast<void *>(uintptr_t(0x999)), nullptr));
 }
 
-TEST(SwitchRelbufInfoSource, WiredUnder24B119AndNotifiesAfterCompleteCurrentSwap)
+TEST(SwitchRelbufInfoSource, WiredUnder24B119AndNotifiesLockFreeOffWorkLoop)
 {
     const std::string display = SourceText("../NativeLegacyDisplay.cpp");
     EXPECT_TRUE(CodeText(display).has("setProperty(\"SupportRelbufInfoCb\", 1ULL, 32);"));
+    EXPECT_FALSE(CodeText(display).has("relbufLoop"));
     EXPECT_FALSE(CodeText(display).has("relbufLock"));
     const CodeText retire = Block(display, "bool retireSwap(const OriginalLegacySwapRequest *request, bool force)");
     EXPECT_TRUE(retire.before("IOMobileFramebufferLegacy::completeCurrentSwap();", "notifyRelbufInfo(retiredId,"));
@@ -152,16 +154,23 @@ TEST(SwitchRelbufInfoSource, WiredUnder24B119AndNotifiesAfterCompleteCurrentSwap
     EXPECT_TRUE(notify.has("kIOUserNotifyOptionCanDrop"));
     EXPECT_FALSE(notify.has("IOLockLock"));
     const CodeText reg = Block(display, "static IOReturn relbufRegisterPort(IOUserClient *client, mach_port_t port)");
-    EXPECT_TRUE(reg.before("loop->runAction(", "releaseNotificationPort("));
+    EXPECT_FALSE(reg.has("runAction("));
+    EXPECT_TRUE(reg.before("relbufClients.drainPreviousSnapshot();", "IOLockUnlock(lock);"));
+    EXPECT_TRUE(reg.before("IOLockUnlock(lock);", "releaseNotificationPort("));
     const CodeText detach = Block(display, "static void relbufDetach(IOUserClient *client)");
-    EXPECT_TRUE(detach.before("loop->runAction(", "releaseNotificationPort("));
+    EXPECT_FALSE(detach.has("runAction("));
+    EXPECT_TRUE(detach.before("relbufClients.drainPreviousSnapshot();", "IOLockUnlock(lock);"));
+    EXPECT_TRUE(detach.before("IOLockUnlock(lock);", "releaseNotificationPort("));
     const CodeText hook = Block(display, "static void hookPrimaryClient(IOUserClient *client, task_t task)");
-    EXPECT_TRUE(hook.has("loop->runAction("));
+    EXPECT_FALSE(hook.has("runAction("));
+    EXPECT_TRUE(hook.has("IOLockLock(lock);"));
     EXPECT_TRUE(hook.has("sharedPatchedClientVtable(table)"));
     const CodeText shared = Block(display, "static uintptr_t *sharedPatchedClientVtable(const uintptr_t *table)");
     EXPECT_TRUE(shared.has("slot.table[kRegisterPort64Slot] = reinterpret_cast<uintptr_t>(&relbufRegisterPort64);"));
     EXPECT_TRUE(shared.has("slot.table[kClientCloseSlot] = reinterpret_cast<uintptr_t>(&relbufClientClose);"));
     EXPECT_TRUE(shared.has("slot.table[kFreeSlot] = reinterpret_cast<uintptr_t>(&relbufClientFree);"));
+    const CodeText kick = Block(display, "void kickOnce()");
+    EXPECT_FALSE(kick.has("relbufShownAt = 0;"));
 }
 
 }  // namespace
