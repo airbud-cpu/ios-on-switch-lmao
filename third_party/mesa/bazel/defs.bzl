@@ -135,7 +135,7 @@ def _win_extra(flags):
     return out
 
 def _linux_extra(flags):
-    """Filters a target's extra compile args for Linux musl (drops Darwin-only platform defines)."""
+    """Filters a target's extra compile args for Linux (drops Darwin-only platform defines)."""
     return [_shell(f) for f in flags if f != "-DNVK_HAS_DARWIN"]
 
 def mesa_args(lang, include_dirs, hidden = True, pre = True, proj = True, extra = []):

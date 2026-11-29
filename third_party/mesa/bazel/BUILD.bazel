@@ -155,8 +155,8 @@ mesa_make_variables(
     variables = select({
         ":ios": {"BINDGEN_CLANG_ARGS": "--target=arm64-apple-ios17.0 -isysroot " + IPHONEOS_SDK},
         ":macos_x86_64": {"BINDGEN_CLANG_ARGS": "--target=x86_64-apple-macosx13.0 -isysroot " + MACOSX_SDK},
-        ":linux_x86_64": {"BINDGEN_CLANG_ARGS": "--target=x86_64-unknown-linux-musl -fsigned-char"},
-        ":linux_aarch64": {"BINDGEN_CLANG_ARGS": "--target=aarch64-unknown-linux-musl -fsigned-char"},
+        ":linux_x86_64": {"BINDGEN_CLANG_ARGS": "--target=x86_64-unknown-linux-gnu -fsigned-char"},
+        ":linux_aarch64": {"BINDGEN_CLANG_ARGS": "--target=aarch64-unknown-linux-gnu -fsigned-char"},
         ":windows_x86_64": {"BINDGEN_CLANG_ARGS": "--target=x86_64-pc-windows-msvc -fms-extensions -fms-compatibility -fms-compatibility-version=19.44"},
         ":windows_aarch64": {"BINDGEN_CLANG_ARGS": "--target=aarch64-pc-windows-msvc -fms-extensions -fms-compatibility -fms-compatibility-version=19.44"},
         "//conditions:default": {"BINDGEN_CLANG_ARGS": "--target=arm64-apple-macosx14.0 -isysroot " + MACOSX_SDK},

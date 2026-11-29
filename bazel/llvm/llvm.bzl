@@ -22,10 +22,12 @@ TOOLS = [
     "clang-tidy",
     "clang-23",
     "clang",
+    "clang++",
     "clang-cl",
     "lld-link",
     "llvm-ar",
     "llvm-lib",
+    "llvm-rc",
 ]
 
 # clang's own headers (stddef.h, stdarg.h, arm_acle.h, ...), which clang-tidy parses every unit with: the resource

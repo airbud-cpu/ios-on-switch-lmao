@@ -1,12 +1,10 @@
-"""C and C++17 toolchains for the Linux (musl) and Windows (MSVC) desktop targets on @llvm's clang: what our cc_library
-targets and crates' build scripts (cc-rs, through rules_rust) compile with. Rust links these targets itself with
-rust-lld (bazel/desktop/BUILD.bazel), so the link actions here only carry what rules_rust reads from them: the Windows
-libraries' directories, as LIB, and on Linux the static C++ runtime (libc++.a, libc++abi.a) via static_runtime_lib.
+"""C and C++17 toolchains for the Linux (glibc 2.31) and Windows (MSVC) desktop targets on @llvm's clang: what our
+cc_library targets, crates' build scripts (cc-rs, through rules_rust) and Linux Rust links use.
 
-  linux    clang --target=<arch>-unknown-linux-musl --sysroot=@desktop_musl//<arch>, -fPIC (Rust links static-pie);
-           C++ adds -std=c++17 -nostdinc++ -isystem <sysroot>/usr/include/c++/v1
+  linux    clang --target=<arch>-unknown-linux-gnu --sysroot=@desktop_linux_gnu//<arch>, -fPIC;
+           C++ adds -std=c++17 and GCC 10 libstdc++ headers; links via clang + ld.lld with static libstdc++.a.
   windows  clang-cl --target=<arch>-pc-windows-msvc /MT /Brepro, the CRT's and SDK's headers by /imsvc;
-           C++ adds /std:c++17 /EHsc
+           C++ adds /std:c++17 /EHsc; Rust links directly with rust-lld as lld-link.
 
 No dependency file (no_dotd_file): Bazel checks a .d file's headers against the targets' declared ones, and the
 sysroots are neither those nor absolute paths it could exempt.
@@ -60,24 +58,45 @@ def _object_list(flag_format):
     )
 
 def _linux(ctx, triple, resource_dir):
+    root = ctx.file.sysroot.dirname
+    cpu = triple.split("-")[0]
+    multiarch = "x86_64-linux-gnu" if cpu == "x86_64" else "aarch64-linux-gnu"
+    gcc_dir = root + "/usr/lib/gcc/" + multiarch + "/10"
+
     compile_flags = [
         "--target=" + triple,
-        "--sysroot=" + ctx.file.sysroot.dirname,
+        "--sysroot=" + root,
         "-resource-dir=" + resource_dir,
         "-no-canonical-prefixes",
         "-fPIC",
     ]
-
-    # -isystem precedes --sysroot's usr/include so libc++ wrappers (#include_next) resolve into musl.
     cxx_flags = [
         "-std=c++17",
         "-nostdinc++",
         "-isystem",
-        ctx.file.sysroot.dirname + "/usr/include/c++/v1",
+        root + "/usr/include/c++/10",
+        "-isystem",
+        root + "/usr/include/" + multiarch + "/c++/10",
+        "-isystem",
+        root + "/usr/include/c++/10/backward",
+    ]
+    link_flags = [
+        "--target=" + triple,
+        "--sysroot=" + root,
+        "--ld-path=" + ctx.executable.ld_lld.path,
+        "-B" + gcc_dir,
+        "-B" + root + "/usr/lib/" + multiarch,
+        "-L" + gcc_dir,
+        "-L" + root + "/usr/lib/" + multiarch,
+        "-L" + root + "/lib/" + multiarch,
+        "-Wl,--as-needed",
+        "-Wl,--build-id=sha1",
+        "-Wl,-z,relro,-z,now",
     ]
     features = [
         feature(name = "linux_compile", enabled = True, flag_sets = [_flags(_COMPILE, compile_flags)]),
         feature(name = "linux_cxx_compile", enabled = True, flag_sets = [_flags(_CXX, cxx_flags)]),
+        feature(name = "linux_link", enabled = True, flag_sets = [_flags(_LINK, link_flags)]),
         feature(name = "static_link_cpp_runtimes", enabled = True),
         feature(name = "preprocessor_defines", enabled = True, flag_sets = [flag_set(actions = _COMPILE, flag_groups = [flag_group(
             flags = ["-D%{preprocessor_defines}"],
@@ -96,12 +115,62 @@ def _linux(ctx, triple, resource_dir):
         )])]),
         feature(name = "compiler_input_flags", enabled = True, flag_sets = [_variable_flags(_COMPILE, ["-c", "%{source_file}"], "source_file")]),
         feature(name = "compiler_output_flags", enabled = True, flag_sets = [_variable_flags(_COMPILE, ["-o", "%{output_file}"], "output_file")]),
+        feature(name = "output_execpath_flags", enabled = True, flag_sets = [_variable_flags(_LINK, ["-o", "%{output_execpath}"], "output_execpath")]),
+        feature(name = "library_search_directories", enabled = True, flag_sets = [flag_set(actions = _LINK, flag_groups = [flag_group(
+            flags = ["-L%{library_search_directories}"],
+            iterate_over = "library_search_directories",
+            expand_if_available = "library_search_directories",
+        )])]),
+        feature(name = "runtime_library_search_directories", enabled = True, flag_sets = [flag_set(actions = _LINK, flag_groups = [flag_group(
+            flags = ["-Wl,-rpath,%{runtime_library_search_directories}"],
+            iterate_over = "runtime_library_search_directories",
+            expand_if_available = "runtime_library_search_directories",
+        )])]),
+        feature(name = "libraries_to_link", enabled = True, flag_sets = [flag_set(actions = _LINK, flag_groups = [flag_group(
+            iterate_over = "libraries_to_link",
+            expand_if_available = "libraries_to_link",
+            flag_groups = [
+                flag_group(
+                    flags = ["%{libraries_to_link.name}"],
+                    expand_if_equal = variable_with_value(name = "libraries_to_link.type", value = "object_file"),
+                ),
+                flag_group(
+                    flags = ["%{libraries_to_link.object_files}"],
+                    iterate_over = "libraries_to_link.object_files",
+                    expand_if_equal = variable_with_value(name = "libraries_to_link.type", value = "object_file_group"),
+                ),
+                flag_group(
+                    flags = ["-Wl,--whole-archive", "%{libraries_to_link.name}", "-Wl,--no-whole-archive"],
+                    expand_if_equal = variable_with_value(name = "libraries_to_link.type", value = "static_library"),
+                    expand_if_true = "libraries_to_link.is_whole_archive",
+                ),
+                flag_group(
+                    flags = ["%{libraries_to_link.name}"],
+                    expand_if_equal = variable_with_value(name = "libraries_to_link.type", value = "static_library"),
+                    expand_if_false = "libraries_to_link.is_whole_archive",
+                ),
+                flag_group(
+                    flags = ["-l%{libraries_to_link.name}"],
+                    expand_if_equal = variable_with_value(name = "libraries_to_link.type", value = "dynamic_library"),
+                ),
+            ],
+        )])]),
+        feature(name = "user_link_flags", enabled = True, flag_sets = [flag_set(actions = _LINK, flag_groups = [flag_group(
+            flags = ["%{user_link_flags}"],
+            iterate_over = "user_link_flags",
+            expand_if_available = "user_link_flags",
+        )])]),
         feature(name = "archiver_flags", enabled = True, flag_sets = [flag_set(actions = _ARCHIVE, flag_groups = [
             flag_group(flags = ["rcsD", "%{output_execpath}"], expand_if_available = "output_execpath"),
             _object_list("{}"),
         ])]),
     ]
-    tools = struct(compile = ctx.executable.clang, link = ctx.executable.clang, archive = ctx.executable.ar)
+    tools = struct(
+        compile_c = ctx.executable.clang,
+        compile_cxx = ctx.executable.clangxx,
+        link = ctx.executable.clang,
+        archive = ctx.executable.ar,
+    )
     return features, tools, []
 
 def _windows(ctx, triple, resource_dir):
@@ -139,7 +208,12 @@ def _windows(ctx, triple, resource_dir):
             _object_list("{}"),
         ])]),
     ]
-    tools = struct(compile = ctx.executable.clang_cl, link = ctx.executable.lld_link, archive = ctx.executable.lib)
+    tools = struct(
+        compile_c = ctx.executable.clang_cl,
+        compile_cxx = ctx.executable.clang_cl,
+        link = ctx.executable.lld_link,
+        archive = ctx.executable.lib,
+    )
     patterns = [
         artifact_name_pattern(category_name = "object_file", prefix = "", extension = ".obj"),
         artifact_name_pattern(category_name = "static_library", prefix = "", extension = ".lib"),
@@ -165,8 +239,11 @@ def _impl(ctx):
         feature(name = "desktop_env", enabled = True, env_sets = [env]),
     ] + features
     action_configs = [
-        action_config(action_name = name, enabled = True, tools = [tool(tool = tools.compile)])
-        for name in _COMPILE
+        action_config(action_name = name, enabled = True, tools = [tool(tool = tools.compile_c)])
+        for name in _C + _ASM
+    ] + [
+        action_config(action_name = name, enabled = True, tools = [tool(tool = tools.compile_cxx)])
+        for name in _CXX
     ] + [
         action_config(action_name = name, enabled = True, tools = [tool(tool = tools.link)])
         for name in _LINK
@@ -191,12 +268,14 @@ def _impl(ctx):
 
 desktop_cc_toolchain_config = rule(
     implementation = _impl,
-    doc = "A CcToolchainConfigInfo for one Linux musl or Windows MSVC triple on @llvm's clang.",
+    doc = "A CcToolchainConfigInfo for one Linux glibc or Windows MSVC triple on @llvm's clang.",
     attrs = {
         "triple": attr.string(mandatory = True),
         "sysroot": attr.label(mandatory = True, allow_single_file = True, doc = "the SYSROOT marker at the root of the target's headers"),
         "clang": attr.label(default = "@llvm//:bin/clang", executable = True, cfg = "exec", allow_single_file = True),
+        "clangxx": attr.label(default = "@llvm//:bin/clang++", executable = True, cfg = "exec", allow_single_file = True),
         "clang_cl": attr.label(default = "@llvm//:bin/clang-cl", executable = True, cfg = "exec", allow_single_file = True),
+        "ld_lld": attr.label(default = "@llvm//:bin/ld.lld", executable = True, cfg = "exec", allow_single_file = True),
         "lld_link": attr.label(default = "@llvm//:bin/lld-link", executable = True, cfg = "exec", allow_single_file = True),
         "ar": attr.label(default = "@llvm//:bin/llvm-ar", executable = True, cfg = "exec", allow_single_file = True),
         "lib": attr.label(default = "@llvm//:bin/llvm-lib", executable = True, cfg = "exec", allow_single_file = True),

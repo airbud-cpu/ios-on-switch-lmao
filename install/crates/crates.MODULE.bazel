@@ -9,6 +9,59 @@ crate.annotation(
     crate = "*",
     repositories = ["installer_crates"],
 )
+crate.annotation(
+    build_script_data_glob = ["freetype2/**"],
+    crate = "freetype-sys",
+    repositories = ["installer_crates"],
+)
+crate.annotation(
+    build_script_data_glob = ["assets/**"],
+    compile_data_glob = ["assets/**"],
+    crate = "gpui-kit-assets",
+    repositories = ["installer_crates"],
+)
+crate.annotation(
+    compile_data_glob = ["locales/**"],
+    crate = "gpui-component",
+    repositories = ["installer_crates"],
+)
+crate.annotation(
+    build_script_data_glob = ["resources/**"],
+    build_script_env = {
+        "RC": "$(execpath @@//bazel/desktop:llvm_rc)",
+    },
+    build_script_tools = ["@@//bazel/desktop:llvm_rc"],
+    crate = "gpui-pre",
+    repositories = ["installer_crates"],
+)
+crate.annotation(
+    build_script_data_glob = [
+        "src/**",
+        "vendor/**",
+    ],
+    compile_data_glob = ["src/shaders.metal"],
+    crate = "gpui-pre-apple",
+    repositories = ["installer_crates"],
+)
+
+# Bazel builds proc-macros in opt-exec (no debug_assertions), while fastbuild target crates have debug_assertions on.
+crate.annotation(
+    crate = "gpui-pre-macros",
+    repositories = ["installer_crates"],
+    rustc_flags = ['--cfg=feature="inspector"'],
+)
+crate.annotation(
+    compile_data_glob = ["src/*.wgsl"],
+    crate = "gpui-pre-wgpu",
+    repositories = ["installer_crates"],
+)
+crate.annotation(
+    compile_data_glob = ["src/*.hlsl"],
+    crate = "gpui-pre-windows",
+    patch_args = ["-p1"],
+    patches = ["//install/crates:gpui-pre-windows-runtime-shaders.patch"],
+    repositories = ["installer_crates"],
+)
 crate.render_config(
     platforms_template = "@@//bazel/desktop/triple:{triple}",
     repositories = ["installer_crates"],
@@ -21,10 +74,10 @@ crate.from_cargo(
     supported_platform_triples = [
         "aarch64-apple-darwin",
         "aarch64-pc-windows-msvc",
-        "aarch64-unknown-linux-musl",
+        "aarch64-unknown-linux-gnu",
         "x86_64-apple-darwin",
         "x86_64-pc-windows-msvc",
-        "x86_64-unknown-linux-musl",
+        "x86_64-unknown-linux-gnu",
     ],
 )
 use_repo(crate, "installer_crates")

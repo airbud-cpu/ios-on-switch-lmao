@@ -14,6 +14,13 @@ DESKTOP_PLATFORMS = [
 # The oldest macOS the installer runs on; the repository's own Apple targets keep their own.
 MACOS_MINIMUM_OS = "13.0"
 
+# Single Windows binary for GUI + CLI/TUI: launches without a console window on double-click, while main() attaches to
+# a parent console when invoked from cmd/PowerShell or preserves redirected stdio pipes.
+WINDOWS_GUI_LINKOPTS = [
+    "/SUBSYSTEM:WINDOWS",
+    "/ENTRY:mainCRTStartup",
+]
+
 # apple_support links every binary with libc++ and Foundation; the linker drops whichever of them the binary never uses.
 _MACOS_LINKOPTS = ["-Wl,-dead_strip_dylibs"]
 

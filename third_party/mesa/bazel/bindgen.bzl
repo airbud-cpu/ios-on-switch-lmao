@@ -30,12 +30,12 @@ _WINDOWS_TOOLS = select({
 
 _SYSROOT_SRCS = select({
     "//third_party/mesa/bazel:linux_x86_64": [
-        "@desktop_musl//:x86_64",
-        "@desktop_musl//:x86_64/SYSROOT",
+        "@desktop_linux_gnu//:x86_64",
+        "@desktop_linux_gnu//:x86_64/SYSROOT",
     ],
     "//third_party/mesa/bazel:linux_aarch64": [
-        "@desktop_musl//:aarch64",
-        "@desktop_musl//:aarch64/SYSROOT",
+        "@desktop_linux_gnu//:aarch64",
+        "@desktop_linux_gnu//:aarch64/SYSROOT",
     ],
     "//third_party/mesa/bazel:windows": [
         "@desktop_msvc//:headers",
@@ -86,7 +86,7 @@ def mesa_bindgen(name, header, outs, out_rs, ios_cmd, macos_cmd, bindgen_args, c
         bindgen_args = bindgen_args,
         clang_extra = clang_extra,
         defines = _LINUX_DEFINES,
-        sysroot_setup = 'SYSROOT="$$PWD/$$(dirname $(execpath @desktop_musl//:x86_64/SYSROOT))"; ',
+        sysroot_setup = 'SYSROOT="$$PWD/$$(dirname $(execpath @desktop_linux_gnu//:x86_64/SYSROOT))"; ',
         extra_clang_args = "$(BINDGEN_CLANG_ARGS) --sysroot=$$SYSROOT -resource-dir=$$RESOURCE_DIR",
     )
     linux_arm_cmd = _desktop_cmd(
@@ -95,7 +95,7 @@ def mesa_bindgen(name, header, outs, out_rs, ios_cmd, macos_cmd, bindgen_args, c
         bindgen_args = bindgen_args,
         clang_extra = clang_extra,
         defines = _LINUX_DEFINES,
-        sysroot_setup = 'SYSROOT="$$PWD/$$(dirname $(execpath @desktop_musl//:aarch64/SYSROOT))"; ',
+        sysroot_setup = 'SYSROOT="$$PWD/$$(dirname $(execpath @desktop_linux_gnu//:aarch64/SYSROOT))"; ',
         extra_clang_args = "$(BINDGEN_CLANG_ARGS) --sysroot=$$SYSROOT -resource-dir=$$RESOURCE_DIR",
     )
     windows_cmd = _desktop_cmd(

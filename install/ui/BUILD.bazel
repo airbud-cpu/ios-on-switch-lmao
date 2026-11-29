@@ -6,8 +6,6 @@ package(default_visibility = ["//visibility:public"])
 
 lint_files()
 
-_MACOS_ONLY = ["@platforms//os:osx"]
-
 bool_flag(
     name = "mock",
     build_setting_default = False,
@@ -45,16 +43,15 @@ rust_library(
         "src/views/size.rs",
     ],
     aliases = {
-        "@ui_crates//:gpui-pre": "gpui",
+        "@installer_crates//:gpui-pre": "gpui",
     },
     compile_data = ["//:.github/logo.svg"],
     crate_features = _MOCK_FEATURES,
     crate_root = "src/lib.rs",
-    target_compatible_with = _MACOS_ONLY,
     deps = [
         "//install/disk:switch_disk",
-        "@ui_crates//:gpui-kit",
-        "@ui_crates//:gpui-pre",
+        "@installer_crates//:gpui-kit",
+        "@installer_crates//:gpui-pre",
     ],
 )
 
@@ -64,7 +61,6 @@ rust_test(
     srcs = ["tests/mock_test.rs"],
     crate_features = _MOCK_FEATURES,
     crate_root = "tests/mock_test.rs",
-    target_compatible_with = _MACOS_ONLY,
     deps = [
         ":switch_ui",
     ],
@@ -74,7 +70,6 @@ rust_binary(
     name = "switch_ui_demo",
     srcs = ["demo/main.rs"],
     crate_root = "demo/main.rs",
-    target_compatible_with = _MACOS_ONLY,
     deps = [
         ":switch_ui",
     ],

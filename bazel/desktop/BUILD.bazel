@@ -2,8 +2,8 @@
 #
 #   Rust     rustc 1.98.0 from the build's own aarch64-apple-darwin tools repository, with each target's rust-std from
 #            @desktop_rust_std. aarch64-apple-darwin has no toolchain here: the build's existing one serves it.
-#   Linux    links with rust-lld, against the self-contained musl libc, libunwind and crt objects rust-std ships, plus
-#            @desktop_musl's prebuilt static libc++ / libc++abi; C and C++17 from @llvm's clang.
+#   Linux    links via @llvm's clang + ld.lld against @desktop_linux_gnu (Debian 11 glibc 2.31 sysroot + static
+#            libstdc++.a / libsupc++.a); C and C++17 from @llvm's clang.
 #   Windows  links with rust-lld as lld-link, against the static CRT, MSVC STL and Windows SDK from @desktop_msvc;
 #            C and C++17 from @llvm's clang-cl.
 #   macOS    Xcode, through apple_support's toolchain, as for the host.
@@ -19,6 +19,11 @@ package(default_visibility = ["//visibility:public"])
 
 lint_files()
 
+alias(
+    name = "llvm_rc",
+    actual = "@llvm//:bin/llvm-rc",
+)
+
 _TOOLS = "@rust_macos_aarch64__aarch64-apple-darwin__stable_tools//:"
 
 _EXEC = [
@@ -29,8 +34,8 @@ _EXEC = [
 # (triple, @platforms os, @platforms cpu)
 _RUST_TARGETS = [
     ("x86_64-apple-darwin", "osx", "x86_64"),
-    ("x86_64-unknown-linux-musl", "linux", "x86_64"),
-    ("aarch64-unknown-linux-musl", "linux", "aarch64"),
+    ("x86_64-unknown-linux-gnu", "linux", "x86_64"),
+    ("aarch64-unknown-linux-gnu", "linux", "aarch64"),
     ("x86_64-pc-windows-msvc", "windows", "x86_64"),
     ("aarch64-pc-windows-msvc", "windows", "aarch64"),
 ]
@@ -81,9 +86,9 @@ _MSVC_STRIP_LEVEL = {
     dylib_ext = _EXT[os]["dylib"],
     exec_triple = "aarch64-apple-darwin",
     extra_rustc_flags = _MSVC_RUSTC_FLAGS if os == "windows" else [],
-    linker = _TOOLS + "rust-lld",
-    linker_preference = None if os == "osx" else "rust",
-    linker_type = "direct",
+    linker = _TOOLS + "rust-lld" if os == "windows" else None,
+    linker_preference = "rust" if os == "windows" else None,
+    linker_type = "direct" if os == "windows" else None,
     llvm_cov = _TOOLS + "llvm_cov_bin",
     llvm_lib = _TOOLS + "llvm_lib",
     llvm_profdata = _TOOLS + "llvm_profdata_bin",
@@ -118,16 +123,16 @@ _MSVC_STRIP_LEVEL = {
 # (triple, @platforms os, @platforms cpu, the target's headers and libraries)
 _CC_TARGETS = [
     (
-        "x86_64-unknown-linux-musl",
+        "x86_64-unknown-linux-gnu",
         "linux",
         "x86_64",
-        ["@desktop_musl//:x86_64"],
+        ["@desktop_linux_gnu//:x86_64"],
     ),
     (
-        "aarch64-unknown-linux-musl",
+        "aarch64-unknown-linux-gnu",
         "linux",
         "aarch64",
-        ["@desktop_musl//:aarch64"],
+        ["@desktop_linux_gnu//:aarch64"],
     ),
     (
         "x86_64-pc-windows-msvc",
@@ -151,7 +156,7 @@ _CC_TARGETS = [
 
 [desktop_cc_toolchain_config(
     name = "cc_config_" + triple,
-    sysroot = ("@desktop_msvc//:SYSROOT" if os == "windows" else "@desktop_musl//:{}/SYSROOT".format(cpu)),
+    sysroot = ("@desktop_msvc//:SYSROOT" if os == "windows" else "@desktop_linux_gnu//:{}/SYSROOT".format(cpu)),
     triple = triple,
 ) for triple, os, cpu, _ in _CC_TARGETS]
 
@@ -161,12 +166,18 @@ _CC_TARGETS = [
         "@llvm//:clang_resource_headers",
     ] + ([
         "@desktop_msvc//:SYSROOT",
+        "@llvm//:bin/clang-23",
         "@llvm//:bin/clang-cl",
+        "@llvm//:bin/lld",
         "@llvm//:bin/lld-link",
         "@llvm//:bin/llvm-lib",
     ] if os == "windows" else [
-        "@desktop_musl//:{}/SYSROOT".format(cpu),
+        "@desktop_linux_gnu//:{}/SYSROOT".format(cpu),
+        "@llvm//:bin/clang-23",
         "@llvm//:bin/clang",
+        "@llvm//:bin/clang++",
+        "@llvm//:bin/lld",
+        "@llvm//:bin/ld.lld",
         "@llvm//:bin/llvm-ar",
     ]),
 ) for triple, os, cpu, sysroot in _CC_TARGETS]
@@ -186,7 +197,7 @@ filegroup(
     dynamic_runtime_lib = ":empty" if os == "linux" else None,
     linker_files = ":cc_files_" + triple,
     objcopy_files = ":cc_files_" + triple,
-    static_runtime_lib = "@desktop_musl//:{}_cxx_libs".format(cpu) if os == "linux" else None,
+    static_runtime_lib = "@desktop_linux_gnu//:{}_cxx_libs".format(cpu) if os == "linux" else None,
     strip_files = ":cc_files_" + triple,
     supports_param_files = False,
     toolchain_config = ":cc_config_" + triple,
@@ -209,17 +220,18 @@ filegroup(
 # crt-static for cc-rs and aws-lc-sys. aws-lc-sys maps its own source paths only at opt-level 3 and never for clang-cl,
 # so without CFLAGS_<triple> its __FILE__ strings and debug info name the worker's execroot. cc-rs adds CFLAGS_<triple>
 # to the toolchain's CFLAGS, and the runner replaces ${pwd} with the execroot. On macOS cc-rs also gets the binaries'
-# deployment target, which apple_support's CFLAGS carry too. OPT_LEVEL=3: outside -c opt rules_rust passes 0, and cc-rs
-# would build aws-lc's C at -O0. On macOS fastbuild it changes nothing, because apple_support's CFLAGS end in -O0, which
-# cc-rs applies after OPT_LEVEL's flag. An -O3 in CFLAGS_<triple> would win there, but it also reaches aws-lc's
-# jitterentropy, which must be built at -O0 and refuses to compile otherwise.
+# deployment target, which apple_support's CFLAGS carry too. On Linux, RUST_FONTCONFIG_DLOPEN avoids link-time
+# libfontconfig.so coupling and pkg-config probes (fontconfig is dlopen'd only if the GUI starts). OPT_LEVEL=3: outside
+# -c opt rules_rust passes 0, and cc-rs would build aws-lc's C at -O0. On macOS fastbuild it changes nothing, because
+# apple_support's CFLAGS end in -O0, which cc-rs applies after OPT_LEVEL's flag. An -O3 in CFLAGS_<triple> would win
+# there, but it also reaches aws-lc's jitterentropy, which must be built at -O0 and refuses to compile otherwise.
 _BUILD_SCRIPT_ENV = {
     "aarch64-apple-darwin": ["MACOSX_DEPLOYMENT_TARGET=" + MACOS_MINIMUM_OS],
     "aarch64-pc-windows-msvc": ["CARGO_CFG_TARGET_FEATURE=crt-static,neon"],
-    "aarch64-unknown-linux-musl": [],
+    "aarch64-unknown-linux-gnu": ["RUST_FONTCONFIG_DLOPEN=1"],
     "x86_64-apple-darwin": ["MACOSX_DEPLOYMENT_TARGET=" + MACOS_MINIMUM_OS],
     "x86_64-pc-windows-msvc": ["CARGO_CFG_TARGET_FEATURE=cmpxchg16b,crt-static,fxsr,sse,sse2,sse3"],
-    "x86_64-unknown-linux-musl": [],
+    "x86_64-unknown-linux-gnu": ["RUST_FONTCONFIG_DLOPEN=1"],
 }
 
 write_file(
