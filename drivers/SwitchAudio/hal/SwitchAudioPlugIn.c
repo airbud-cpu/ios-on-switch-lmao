@@ -389,17 +389,26 @@ static kern_return_t call(uint32_t selector)
     return gConnect ? IOConnectCallScalarMethod(gConnect, selector, NULL, 0, NULL, NULL) : KERN_FAILURE;
 }
 
-static UInt32 latencyFrames(void)
+static UInt32 latencyFrames(Float64 rate)
 {
     const SwitchAudioControl *c = __atomic_load_n(&gControl, __ATOMIC_ACQUIRE);
-    return c ? c->lead_frames : SWITCH_AUDIO_LEAD_FRAMES;
+    const uint32_t base = c ? c->lead_frames : SWITCH_AUDIO_LEAD_FRAMES;
+    return switch_audio_scale_frames(base, rate > 0.0 ? (uint32_t)rate : SWITCH_AUDIO_RATE);
 }
 
-// Capture becomes valid a period at a time (in_frames), so input is read at least that much plus the lead behind now.
-static UInt32 inputSafetyFrames(void)
+static UInt32 outputSafetyFrames(Float64 rate)
 {
+    const uint32_t hz = rate > 0.0 ? (uint32_t)rate : SWITCH_AUDIO_RATE;
+    return latencyFrames(rate) + switch_audio_scale_frames(SWITCH_AUDIO_PERIOD_FRAMES, hz);
+}
+
+// Capture becomes valid a period at a time (in_frames) on kCodec; kSpeaker's tap is a silent memset.
+static UInt32 inputSafetyFrames(AudioObjectID device, Float64 rate)
+{
+    if (device != kCodec)
+        return latencyFrames(rate);
     const SwitchAudioControl *c = __atomic_load_n(&gControl, __ATOMIC_ACQUIRE);
-    return latencyFrames() + (c ? c->period_frames : SWITCH_AUDIO_PERIOD_FRAMES);
+    return latencyFrames(rate) + (c ? c->period_frames : SWITCH_AUDIO_PERIOD_FRAMES);
 }
 
 static AudioStreamBasicDescription format(UInt32 channels, Float64 rate)
@@ -516,7 +525,7 @@ static Float64 rateOf(AudioObjectID device)
     return device == kMic ? kRate : atomic_load_explicit(&gRate, memory_order_acquire);
 }
 
-// The rates a device runs at: the service's (its control page) for the speaker and codec, which share its clock.
+// The rates a device runs at, sorted strictly ascending (CoreAudio HAL contract).
 static UInt32 ratesOf(AudioObjectID device, Float64 rates[SWITCH_AUDIO_MAX_RATES])
 {
     rates[0] = kRate;
@@ -524,8 +533,25 @@ static UInt32 ratesOf(AudioObjectID device, Float64 rates[SWITCH_AUDIO_MAX_RATES
         return 1;
     const SwitchAudioControl *c = __atomic_load_n(&gControl, __ATOMIC_ACQUIRE);
     UInt32 n = 0;
-    for (UInt32 i = 0; i < SWITCH_AUDIO_MAX_RATES && c->rates[i]; ++i)
-        rates[n++] = c->rates[i];
+    for (UInt32 i = 0; i < SWITCH_AUDIO_MAX_RATES && c->rates[i]; ++i) {
+        const Float64 r = c->rates[i];
+        Boolean duplicate = false;
+        for (UInt32 j = 0; j < n; ++j) {
+            if (rates[j] == r) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate)
+            continue;
+        UInt32 pos = n;
+        while (pos > 0 && rates[pos - 1] > r) {
+            rates[pos] = rates[pos - 1];
+            --pos;
+        }
+        rates[pos] = r;
+        ++n;
+    }
     return n ? n : 1;
 }
 
@@ -603,6 +629,28 @@ static OSStatus RemoveDeviceClient(AudioServerPlugInDriverRef d, AudioObjectID o
     return 0;
 }
 
+static void notifySiblingClockChange(AudioObjectID sibling)
+{
+    if (!gHost)
+        return;
+    static const AudioObjectPropertyAddress deviceProps[] = {
+        {kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+        {kAudioDevicePropertyLatency, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+        {kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain},
+        {kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeInput, kAudioObjectPropertyElementMain},
+    };
+    static const AudioObjectPropertyAddress streamProps[] = {
+        {kAudioStreamPropertyVirtualFormat, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+        {kAudioStreamPropertyPhysicalFormat, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+    };
+    gHost->PropertiesChanged(gHost, sibling, 4, deviceProps);
+    const AudioObjectID out = outputOf(sibling), in = inputOf(sibling);
+    if (out)
+        gHost->PropertiesChanged(gHost, out, 2, streamProps);
+    if (in)
+        gHost->PropertiesChanged(gHost, in, 2, streamProps);
+}
+
 // A rate change (requestRate: the action is the rate). The audio server has stopped this device's IO; the kernel
 // service changes the clock only while the other device's is stopped too, and that device then follows.
 static OSStatus PerformDeviceConfigurationChange(AudioServerPlugInDriverRef d, AudioObjectID o, UInt64 a, void *i)
@@ -626,7 +674,15 @@ static OSStatus PerformDeviceConfigurationChange(AudioServerPlugInDriverRef d, A
     atomic_store_explicit(&gRate, newRate, memory_order_release);
     pthread_mutex_unlock(&gLock);
     os_log(OS_LOG_DEFAULT, "SwitchAudio: clock now %.0f Hz", newRate);
-    gHost->RequestDeviceConfigurationChange(gHost, o == kSpeaker ? kCodec : kSpeaker, a, NULL);
+    const AudioObjectID sibling = o == kSpeaker ? kCodec : kSpeaker;
+    // Only request an async config change on an active sibling; when idle, PropertiesChanged avoids a late
+    // shared-clock-domain reconfiguration racing against AVAudioEngine startup on the active device.
+    if (usersOf(sibling) > 0) {
+        if (gHost)
+            gHost->RequestDeviceConfigurationChange(gHost, sibling, a, NULL);
+    } else {
+        notifySiblingClockChange(sibling);
+    }
     return 0;
 }
 
@@ -1063,11 +1119,11 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
         case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
             REPLY(UInt32, o != kMic);
         case kAudioDevicePropertyLatency:
-            REPLY(UInt32, o == kMic ? 0 : latencyFrames());
+            REPLY(UInt32, o == kMic ? 0 : latencyFrames(rateOf(o)));
         case kAudioDevicePropertySafetyOffset:
             if (o == kMic)
                 REPLY(UInt32, SWITCH_AUDIO_PERIOD_FRAMES);
-            REPLY(UInt32, scopeIn ? inputSafetyFrames() : latencyFrames() + SWITCH_AUDIO_PERIOD_FRAMES);
+            REPLY(UInt32, scopeIn ? inputSafetyFrames(o, rateOf(o)) : outputSafetyFrames(rateOf(o)));
         case kAudioDevicePropertyNominalSampleRate:
             REPLY(Float64, rateOf(o));
         case kAudioDevicePropertyAvailableNominalSampleRates: {
@@ -1371,6 +1427,10 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
         }
         muteObj = route == SwitchAudioRouteHeadphones ? kCodecMute : kSpeakerMute;
         sentMute = effectiveMuteLocked(muteObj);
+        if (first) {
+            atomic_store_explicit(&gZeroSeed, atomic_load_explicit(&gZeroSeed, memory_order_relaxed) + 1,
+                                  memory_order_release);
+        }
         pthread_mutex_unlock(&gLock);
 
         sendRoute(route);
@@ -1393,8 +1453,6 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
             startedNew = true;
             if (first) {
                 atomic_store_explicit(&gZeroOrigin, nowFrames(), memory_order_release);
-                atomic_store_explicit(&gZeroSeed, atomic_load_explicit(&gZeroSeed, memory_order_relaxed) + 1,
-                                      memory_order_release);
             }
             os_log(OS_LOG_DEFAULT, "SwitchAudio: %{public}s IO started (volume control %.1f dB)", what,
                    (double)toDb(atomic_load_explicit(&gVolume, memory_order_relaxed)));

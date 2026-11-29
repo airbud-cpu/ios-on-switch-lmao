@@ -305,6 +305,8 @@ TEST_F(PlugIn, OutputMuteControlsAndTiming)
 
     EXPECT_EQ(Value<UInt32>(kSpeaker, kAudioDevicePropertyLatency), 480u);
     EXPECT_EQ(Value<UInt32>(kSpeaker, kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeOutput), 960u);
+    EXPECT_EQ(Value<UInt32>(kSpeaker, kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeInput), 480u);
+    EXPECT_EQ(Value<UInt32>(kCodec, kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeInput), 960u);
     EXPECT_EQ(Value<UInt32>(kSpeaker, kAudioDevicePropertyZeroTimeStampPeriod), 16384u);
 }
 
