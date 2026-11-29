@@ -239,6 +239,7 @@ host_test(
     srcs = [
         "switch_thermal_dfll_test.cpp",
         "//drivers/SwitchPower:SwitchThermalDfll.h",
+        "//drivers/SwitchPower:SwitchThermalDfllLandingMath.h",
         "//drivers/TegraDFLL:TegraDFLL.h",
     ],
     data = [

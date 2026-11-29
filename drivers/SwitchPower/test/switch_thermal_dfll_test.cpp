@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "../../TegraDFLL/TegraDFLL.h"
+#include "../SwitchThermalDfllLandingMath.h"
 #include "bazel/testing/source_text.h"
 
 namespace {
@@ -320,5 +321,63 @@ TEST(ThermalDfllSource, NoSleepWhereTheGovernorOrAlertWait)
     const std::string sysctl = switch_ios::test::Body(source, "int SwitchThermal::dfllLandingSysctl(");
     ASSERT_FALSE(sysctl.empty());
     EXPECT_EQ(sysctl.find("runAction"), std::string::npos) << "the whole landing on the loop sleeps under its gate";
+
+    const std::string probe = switch_ios::test::Body(switch_ios::test::SourceText("../SwitchThermalDfllLanding.h"),
+                                                     "static uint32_t probeCpuKhz(");
+    ASSERT_FALSE(probe.empty());
+    EXPECT_NE(probe.find("switch_dfll_landing::measureProbeKhz("), std::string::npos);
+    EXPECT_NE(probe.find("ml_set_interrupts_enabled(FALSE)"), std::string::npos);
+    EXPECT_NE(probe.find("ml_set_interrupts_enabled(enabled)"), std::string::npos);
+}
+
+TEST(ThermalDfllLandingProbe, AveragesClosedLoopLutLimitCyclingAcrossPhases)
+{
+    constexpr uint64_t kTimerHz = 19200000ULL;
+    const auto ticksForKhz = [](uint32_t khz) -> uint64_t {
+        return (switch_dfll_landing::kProbeBurstAdds * (kTimerHz / 1000ULL) + khz / 2ULL) / khz;
+    };
+    const auto ticksToNs = [](uint64_t ticks) -> uint64_t {
+        return (ticks * 1000000000ULL) / kTimerHz;
+    };
+
+    constexpr uint32_t kAskedKhz = 1581000u;
+    constexpr uint32_t kFloorKhz = 1568352u;  // 0.8% below 1581 MHz
+    constexpr uint32_t kCycle[4] = {1589000u, 1589000u, 1589000u, 1554000u};
+
+    for (uint32_t phase = 0; phase < 4; ++phase) {
+        uint64_t wallTicks = 1000000ULL;
+        const uint32_t khz = switch_dfll_landing::measureProbeKhz(
+            [&](uint32_t burst) -> uint64_t {
+                const uint64_t t0 = wallTicks;
+                const uint64_t dt = ticksForKhz(kCycle[(burst + phase) % 4]);
+                wallTicks = t0 + dt + 9600ULL;  // 500 us IRQ gap between bursts must not enter totalTicks
+                return dt;
+            },
+            ticksToNs);
+        EXPECT_GE(khz, kFloorKhz) << "phase=" << phase;
+        EXPECT_LE(khz, kAskedKhz + 3000u) << "phase=" << phase;
+        EXPECT_GE(khz, kAskedKhz - 3000u) << "phase=" << phase;
+    }
+
+    const uint32_t stuckLow = switch_dfll_landing::measureProbeKhz(
+        [&](uint32_t) {
+            return ticksForKhz(1548000u);
+        },
+        ticksToNs);
+    EXPECT_LT(stuckLow, kFloorKhz);
+
+    const uint32_t pinnedFast = switch_dfll_landing::measureProbeKhz(
+        [&](uint32_t) {
+            return ticksForKhz(1683000u);
+        },
+        ticksToNs);
+    EXPECT_NEAR(pinnedFast, 1683000u, 2000u);
+
+    const uint32_t zeroTicks = switch_dfll_landing::measureProbeKhz(
+        [](uint32_t) {
+            return 0ULL;
+        },
+        ticksToNs);
+    EXPECT_EQ(zeroTicks, 0u);
 }
 }  // namespace
