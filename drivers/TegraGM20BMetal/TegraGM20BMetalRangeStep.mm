@@ -36,8 +36,12 @@ void SwitchMetalRangeEncode::refresh(size_t pass)
                 // what the pass writes of it lands in its planes' rows: their pools go stale
                 const bool held =
                     (use.access & gm20b::ResourceUse::Write) ? fresh_.erase(t) != 0 : !fresh_.insert(t).second;
-                if (!held)
+                if (!held) {
+                    const auto savedSeg = rc_->heldSegment();
                     gm20b::fillXrPools(*rc_, t->_raw);
+                    rc_->restoreHeldSegment(savedSeg);
+                    fusedAt_ = SIZE_MAX;
+                }
                 return;
             }
             const gm20b::Texture &x = t->_raw;
@@ -49,9 +53,12 @@ void SwitchMetalRangeEncode::refresh(size_t pass)
                 return;
             if (x.texelRows)
                 standInFresh_.erase(t);
+            const auto savedSeg = rc_->heldSegment();
             gm20b::BlitEncoder *b = rc_->blit();
             gm20bMoveShadowImage(*b, x, true);
             b->end();
+            rc_->restoreHeldSegment(savedSeg);
+            fusedAt_ = SIZE_MAX;
         });
 }
 
@@ -120,6 +127,8 @@ bool SwitchMetalRangeEncode::drawStandIns(const std::vector<__unsafe_unretained 
         conv->end();
         return true;
     };
+    if (!stale.empty())
+        fusedAt_ = SIZE_MAX;
     for (__unsafe_unretained SwitchMetalTexture *t : stale) {
         codes_.push_back(gm20bStandInCodes(t));
         gm20b::Texture x = codes_.back();
@@ -127,9 +136,11 @@ bool SwitchMetalRangeEncode::drawStandIns(const std::vector<__unsafe_unretained 
         own.standIn = nullptr;
         useTexture(rc_, t, false);
         if (gm20b::srgbPair(x.format)) {  // RG8Unorm_sRGB: its bytes widened by the copy engine (srgb_pair.h)
+            const auto savedSeg = rc_->heldSegment();
             gm20b::BlitEncoder *b = rc_->blit();
             const bool widened = b->widenSrgbPair(x);
             b->end();
+            rc_->restoreHeldSegment(savedSeg);
             if (!widened) {
                 constexpr const char *kUnlike = "an RG8Unorm_sRGB texture whose stand-in is not of its texels";
                 standInFails(cb_, ahead_, kUnlike, MTLCommandBufferErrorInternal);

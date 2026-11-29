@@ -319,12 +319,17 @@ void RenderEncoder::end()
         colorTarget(p, 0, *t, layers);
         kit(p, switch_gm20b_render_area, 1u, r.x1, r.y1);
         p.m(ZT_SELECT, 0);
-        const uint32_t ownTileSize = tiledCacheTileSize(t->bpp * std::max<uint32_t>(t->samples, 1u));
+        const uint32_t ownBpp = t->bpp * std::max<uint32_t>(t->samples, 1u);
+        const uint32_t ownTileSize = tiledCacheTileSize(ownBpp);
         if (tiledCache(d.k_.info()) && cb_->tiledCacheDirty_ && ownTileSize != cb_->tiledCacheSize_) {
-            tiledCacheDrain(p, d.k_.info());
-            cb_->tiledCacheDirty_ = false;
+            if (!tiledCacheSizeCompatible(cb_->tiledCacheSize_, ownBpp)) {
+                tiledCacheDrain(p, d.k_.info());
+                cb_->tiledCacheDirty_ = false;
+                tiledCacheSetSize(p, d.k_.info(), ownTileSize, cb_->tiledCacheSize_);
+            }
+        } else {
+            tiledCacheSetSize(p, d.k_.info(), ownTileSize, cb_->tiledCacheSize_);
         }
-        tiledCacheSetSize(p, d.k_.info(), ownTileSize, cb_->tiledCacheSize_);
         uint32_t v[4] = {};
         clearWords(pass_.color[c.target].texture->format, c.value, v,
                    !called_ && pass_.color[c.target].texture->compressed);
@@ -357,12 +362,17 @@ void RenderEncoder::end()
             const Rect r = planeRect(0, 0, frame.width, frame.height);
             kit(p, switch_gm20b_render_area, 0u, r.x1, r.y1);
             zetaTargetWords(p, &t, zetaLayers);
-            const uint32_t zetaTileSize = tiledCacheTileSize(t.bpp * std::max<uint32_t>(t.samples, 1u));
+            const uint32_t zetaBpp = t.bpp * std::max<uint32_t>(t.samples, 1u);
+            const uint32_t zetaTileSize = tiledCacheTileSize(zetaBpp);
             if (tiledCache(d.k_.info()) && cb_->tiledCacheDirty_ && zetaTileSize != cb_->tiledCacheSize_) {
-                tiledCacheDrain(p, d.k_.info());
-                cb_->tiledCacheDirty_ = false;
+                if (!tiledCacheSizeCompatible(cb_->tiledCacheSize_, zetaBpp)) {
+                    tiledCacheDrain(p, d.k_.info());
+                    cb_->tiledCacheDirty_ = false;
+                    tiledCacheSetSize(p, d.k_.info(), zetaTileSize, cb_->tiledCacheSize_);
+                }
+            } else {
+                tiledCacheSetSize(p, d.k_.info(), zetaTileSize, cb_->tiledCacheSize_);
             }
-            tiledCacheSetSize(p, d.k_.info(), zetaTileSize, cb_->tiledCacheSize_);
             zetaClearValues(p, bits & 1, zs.depth, bits & 2, zs.stencil);
             if (bits & 1)
                 d.clearZbcDepth(t, true, zs.depth);
@@ -419,10 +429,14 @@ void RenderEncoder::end()
         totalBpp += z->bpp * std::max<uint32_t>(z->samples, 1u);
     const uint32_t nextTileSize = tiledCacheTileSize(totalBpp);
     if (tiledCache(d.k_.info()) && cb_->tiledCacheDirty_ && nextTileSize != cb_->tiledCacheSize_) {
-        tiledCacheDrain(p, d.k_.info());
-        cb_->tiledCacheDirty_ = false;
+        if (!tiledCacheSizeCompatible(cb_->tiledCacheSize_, totalBpp)) {
+            tiledCacheDrain(p, d.k_.info());
+            cb_->tiledCacheDirty_ = false;
+            tiledCacheSetSize(p, d.k_.info(), nextTileSize, cb_->tiledCacheSize_);
+        }
+    } else {
+        tiledCacheSetSize(p, d.k_.info(), nextTileSize, cb_->tiledCacheSize_);
     }
-    tiledCacheSetSize(p, d.k_.info(), nextTileSize, cb_->tiledCacheSize_);
     // ahead of the depth clear, which sets the region, or the load of a stored one; over the plane the pass renders (a
     // turned drawable's own axes, zcullBegin)
     bool zcullAfterTir = false;
@@ -437,6 +451,12 @@ void RenderEncoder::end()
             criterion = zcullCriterion(c & 0xff, c >> 8 & 0xff, c >> 16 & 0xff);
 #endif
         [[maybe_unused]] const bool nvnFmt = nvnEmitZcullFormats(p, zs, zcull_.stencilOn, regionFormat, zFormat);
+        // Preserve the zFormat used when a stored ZCULL region was initialized so LOAD_ZCULL matches STORE_ZCULL.
+        if (zcull_.load && zcull_.slot >= 0 && zcull_.slot < int(std::size(cb_->scratch_->zcullSlotZFormat)))
+            zFormat = cb_->scratch_->zcullSlotZFormat[zcull_.slot];
+        if (zcull_.store && !zcull_.invalidated && zcull_.slot >= 0 &&
+            zcull_.slot < int(std::size(cb_->scratch_->zcullSlotZFormat)))
+            cb_->scratch_->zcullSlotZFormat[zcull_.slot] = zFormat;
         SWITCH_METAL_DIAGNOSTIC(d.stats.nvnFormatPasses += nvnFmt);
         zcullRegionWords(p, zcull_.region, zs.texture->format, zcull_.dir, zcull_.storage, zcull_.storageBytes,
                          criterion, regionFormat, zFormat);

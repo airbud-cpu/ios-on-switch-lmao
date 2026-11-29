@@ -97,7 +97,7 @@ TEST(PassHazard, CrossStageAndNonPlainDependenciesKeepTheDrain)
     EXPECT_FALSE(gm20b::pixelBarrierHolds(unknown, pass(64, 64)));
 }
 
-TEST(PassHazard, ATargetAnEarlierPassSampledKeepsTheDrain)
+TEST(PassHazard, PlainFragmentSampledTargetUsesPixelBarrierOnWarWhileVertexAndExplicitDrain)
 {
     const HazardImage t = image(0x10000, gm20b::kHazardBgra8, 64, 64), u = image(0x20000, gm20b::kHazardBgra8, 64, 64);
     PassUses a = pass(64, 64);
@@ -107,7 +107,38 @@ TEST(PassHazard, ATargetAnEarlierPassSampledKeepsTheDrain)
     gm20b::advanceChain(chain, a, true);
     PassUses b = pass(64, 64);
     b.write(t);
-    EXPECT_FALSE(gm20b::pixelBarrierHolds(chain, b));
+    EXPECT_EQ(gm20b::drainCause(chain, b), gm20b::DrainCause::None);
+    EXPECT_TRUE(gm20b::pixelBarrierHolds(chain, b));
+    EXPECT_FALSE(gm20b::passesIndependent(chain, b));
+
+    PassUses vsRead = pass(64, 64);
+    vsRead.vertexSamples = true;
+    vsRead.write(u);
+    vsRead.sample(t, false);
+    PassChain vsChain;
+    gm20b::advanceChain(vsChain, vsRead, true);
+    EXPECT_EQ(gm20b::drainCause(vsChain, b), gm20b::DrainCause::WriteSampled);
+    EXPECT_FALSE(gm20b::pixelBarrierHolds(vsChain, b));
+
+    PassUses explicitRead = pass(64, 64);
+    explicitRead.write(u);
+    explicitRead.sample(t, true);
+    PassChain explicitChain;
+    gm20b::advanceChain(explicitChain, explicitRead, true);
+    EXPECT_EQ(gm20b::drainCause(explicitChain, b), gm20b::DrainCause::WriteSampled);
+    EXPECT_FALSE(gm20b::pixelBarrierHolds(explicitChain, b));
+
+    HazardImage nonPlain = t;
+    nonPlain.plain = false;
+    PassUses npRead = pass(64, 64);
+    npRead.write(u);
+    npRead.sample(nonPlain, false);
+    PassChain npChain;
+    gm20b::advanceChain(npChain, npRead, true);
+    PassUses npWrite = pass(64, 64);
+    npWrite.write(nonPlain);
+    EXPECT_EQ(gm20b::drainCause(npChain, npWrite), gm20b::DrainCause::WriteSampled);
+    EXPECT_FALSE(gm20b::pixelBarrierHolds(npChain, npWrite));
 }
 
 TEST(PassHazard, TheChainHoldsEveryPassSinceTheDrain)
@@ -440,8 +471,62 @@ TEST(PassHazard, BlockLinearMipChainUsesPixelBarrierAcrossDisjointLevelsAndDrain
 
     PassUses overwriteL0 = pass(320, 180);
     overwriteL0.write(levelImg(0));
-    EXPECT_EQ(gm20b::drainCause(pc, overwriteL0), gm20b::DrainCause::WriteSampled);
-    EXPECT_FALSE(gm20b::pixelBarrierHolds(pc, overwriteL0));
+    EXPECT_EQ(gm20b::drainCause(pc, overwriteL0), gm20b::DrainCause::None);
+    EXPECT_TRUE(gm20b::pixelBarrierHolds(pc, overwriteL0));
+    EXPECT_FALSE(gm20b::passesIndependent(pc, overwriteL0));
+
+    PassUses vsComposite = pass(1280, 720);
+    vsComposite.vertexSamples = true;
+    vsComposite.write(image(0x900000, gm20b::kHazardBgra8, 1280, 720));
+    vsComposite.sample(wholeMip, false);
+    PassChain vsPc;
+    gm20b::advanceChain(vsPc, vsComposite, true);
+    EXPECT_EQ(gm20b::drainCause(vsPc, overwriteL0), gm20b::DrainCause::WriteSampled);
+    EXPECT_FALSE(gm20b::pixelBarrierHolds(vsPc, overwriteL0));
+}
+
+TEST(PassHazard, VariableBlurMipPyramidPingPongAndWideCompositeStayOnPixelBarrier)
+{
+    const HazardImage wholeMip = image(0x100000, gm20b::kHazardRgba16f, 320, 180);
+    PassChain pyramid;
+    for (uint32_t l = 0; l < 5; ++l) {
+        HazardImage level = wholeMip;
+        level.va = wholeMip.va + uint64_t(l) * 0x10000;
+        level.bytes = 0x10000;
+        PassUses p = pass(std::max(320u >> l, 1u), std::max(180u >> l, 1u));
+        p.write(level);
+        if (l > 0)
+            p.sample(wholeMip, false);
+        if (l > 0) {
+            EXPECT_EQ(gm20b::drainCause(pyramid, p), gm20b::DrainCause::None) << "level " << l;
+            EXPECT_TRUE(gm20b::pixelBarrierHolds(pyramid, p)) << "level " << l;
+        }
+        gm20b::advanceChain(pyramid, p, l == 0);
+    }
+
+    const HazardImage ping = image(0x1000000, gm20b::kHazardRgba16f, 320, 180),
+                      pong = image(0x2000000, gm20b::kHazardRgba16f, 320, 180);
+    PassChain blur;
+    for (uint32_t step = 0; step < 8; ++step) {
+        PassUses p = pass(320, 180);
+        p.write((step & 1) ? pong : ping);
+        if (step > 0) {
+            p.sample((step & 1) ? ping : pong, false);
+            EXPECT_EQ(gm20b::drainCause(blur, p), gm20b::DrainCause::None) << "ping-pong " << step;
+            EXPECT_TRUE(gm20b::pixelBarrierHolds(blur, p)) << "ping-pong " << step;
+            EXPECT_FALSE(gm20b::passesIndependent(blur, p)) << "ping-pong " << step;
+        }
+        gm20b::advanceChain(blur, p, step == 0);
+    }
+
+    PassUses wide = pass(1280, 720);
+    wide.write(image(0x8000000, gm20b::kHazardBgra8, 1280, 720));
+    for (uint32_t i = 0; i < 32; ++i)
+        wide.sample(image(0x4000000 + uint64_t(i) * 0x10000, gm20b::kHazardBgra8, 64, 64), false);
+    EXPECT_TRUE(wide.known);
+    EXPECT_EQ(wide.sampledCount, 32u);
+    EXPECT_EQ(gm20b::drainCause(blur, wide), gm20b::DrainCause::None);
+    EXPECT_TRUE(gm20b::pixelBarrierHolds(blur, wide));
 }
 
 }  // namespace

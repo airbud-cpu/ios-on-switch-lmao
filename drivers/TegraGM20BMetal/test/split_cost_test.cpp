@@ -114,4 +114,30 @@ TEST(SplitCost, RasterEstimateClipsScissorAndFractionalViewport)
     EXPECT_EQ(gm20b::rasterPixelLimit(state, 1280, 720), 0u);
 }
 
+TEST(SplitCost, SmallDrawAlongsideLargeDrawUsesMarginalFloor)
+{
+    const auto split = fixture();
+    gm20b::SplitPassPlan plan;
+    plan.add(&split, split, 1, 500000);
+    plan.add(&split, split, 1, 2000);
+    plan.finish();
+    EXPECT_TRUE(plan.accepts(&split, split, 500000));
+    EXPECT_TRUE(plan.accepts(&split, split, 2000));
+    EXPECT_FALSE(plan.accepts(&split, split, 4));
+}
+
+TEST(SplitCost, IncrementalFinishAccumulatesMonotonicallyAcrossPasses)
+{
+    const auto split = fixture();
+    gm20b::SplitPassPlan plan;
+    plan.add(&split, split, 1, 10000);
+    plan.finish();
+    EXPECT_FALSE(plan.accepts(&split, split, 10000));
+    for (int i = 0; i < 7; ++i) {
+        plan.add(&split, split, 1, 10000);
+        plan.finish();
+    }
+    EXPECT_TRUE(plan.accepts(&split, split, 10000));
+}
+
 }  // namespace

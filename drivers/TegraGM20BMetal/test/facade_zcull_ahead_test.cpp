@@ -279,4 +279,41 @@ TEST(GM20BFacadeZcullAhead, AnAdjacentLoadingPassEncodedAheadKeepsTheRegion)
     EXPECT_EQ(m.loads, 0);
 }
 
+// Reproduces the encode-ahead timing of ZcullArms.swift's `carried` arm: the worker steps through the filler clear-only
+// passes ahead of the commit while the last clear sits at the step boundary; keeping clear-only coalescing inside the
+// step leaves betweenEncoders() true so gm20bPipelineSplit splits the CB and carries the zcull region.
+TEST(GM20BFacadeZcullAhead, CarriedArmsWithWaitAheadSplitsBetweenClearsAndCarriesRegion)
+{
+    ASSERT_TRUE(openedWithZcull().device != nil);
+    id<MTLCommandQueue> queue = [openedWithZcull().device newCommandQueue];
+    id<MTLTexture> colour = scale_frames::targets(openedWithZcull().device, kShape)[0];
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                 width:8
+                                                                                height:8
+                                                                             mipmapped:NO];
+    d.usage = MTLTextureUsageRenderTarget;
+    d.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> filler = [openedWithZcull().device newTextureWithDescriptor:d];
+    id<MTLTexture> depth = depthTexture();
+    ASSERT_TRUE(filler != nil && depth != nil);
+    const long long loads = counter(@"zcull_loads"), carried = counter(@"zcull_carried");
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    [[cb computeCommandEncoder] endEncoding];
+    depthPass(cb, colour, depth, true);
+    for (int k = 0; k < 10; k++) {
+        MTLRenderPassDescriptor *clear = [MTLRenderPassDescriptor renderPassDescriptor];
+        clear.colorAttachments[0].texture = filler;
+        clear.colorAttachments[0].loadAction = MTLLoadActionClear;
+        clear.colorAttachments[0].storeAction = MTLStoreActionStore;
+        [[cb renderCommandEncoderWithDescriptor:clear] endEncoding];
+    }
+    EXPECT_EQ(scale_frames::waitAhead(cb), 0u);
+    depthPass(cb, colour, depth, false);
+    [cb commit];
+    [cb waitUntilCompleted];
+    EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted);
+    EXPECT_EQ(counter(@"zcull_loads") - loads, 1);
+    EXPECT_EQ(counter(@"zcull_carried") - carried, 1) << "the load must split into a carried job";
+}
+
 }  // namespace

@@ -65,6 +65,10 @@ struct CommandBufferScratch {
     BufferWrites textureWrites;
     uint64_t zcullChannelGen = 0;
     uint8_t zcullRegionCommitted = 0;
+    uint32_t zcullSlotZFormat[4] = {~0u, ~0u, ~0u, ~0u};
+    uint32_t zcullSlotZFormatCommitted[4] = {~0u, ~0u, ~0u, ~0u};
+    HeldSegment heldSegmentAtBegin;
+    uint32_t scrubBlits = 0;
 };
 
 class CommandBuffer {
@@ -261,6 +265,16 @@ public:
     // a multisampled attachment's resolve by the 2D engine (probe_ops.h); false: none for its format or grid
     bool probeResolve(const Texture &multisampled, const Texture &into);
 #endif
+    HeldSegment heldSegment() const
+    {
+        return heldSegment_;
+    }
+
+    void restoreHeldSegment(const HeldSegment &held)
+    {
+        heldSegment_ = held;
+    }
+
     // Nothing of it is on the GPU any more: the rings get back what it took, the root table's shadow what it was. A carry
     // it resumed is lost (counted in zcull_carries_lost) and ends.
     void abandon();

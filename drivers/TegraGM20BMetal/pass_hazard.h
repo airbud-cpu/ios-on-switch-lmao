@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Maxwell GM20B 3D pass-to-pass hazard rule: after the previous pass flushes the tiled cache (TILED_CACHE_FLUSH),
-// PIXEL_SHADER_BARRIER followed by INVALIDATE_TEXTURE_DATA_CACHE_PIXEL_ORDERED (0x0f74) orders ROP->FS reads and
-// ROP->ROP writes of plain color targets (including single-sample block-linear mip chains) regardless of format,
-// dimensions or sample pattern. Full WAIT_FOR_IDLE is kept for cross-stage reads (VS/TS/GS, unnamed useResource),
-// depth/stencil, WAR over earlier sampled textures, unknown passes (heaps, fence waits, storage/shader/buffer writes),
-// non-plain targets (volatile pitch, memoryless, zeta, planar, multisample, layered/3D), and scratch-vs-real overlap.
+// PIXEL_SHADER_BARRIER followed by INVALIDATE_TEXTURE_DATA_CACHE_PIXEL_ORDERED (0x0f74) orders ROP->FS reads,
+// FS->ROP WAR overwrites, and ROP->ROP writes of plain color targets (including single-sample block-linear mip
+// chains) regardless of format, dimensions or sample pattern. Full WAIT_FOR_IDLE is kept for cross-stage reads
+// (VS/TS/GS, unnamed useResource), depth/stencil, non-plain WAR over earlier sampled textures, unknown passes
+// (heaps, fence waits, storage/shader/buffer writes), non-plain targets (volatile pitch, memoryless, zeta, planar,
+// multisample, layered/3D), and scratch-vs-real overlap.
 #pragma once
 #include <cstdint>
 #include <iterator>
@@ -77,7 +78,7 @@ constexpr bool heldWrite(const HazardImage &written)
     return written.plain;
 }
 
-constexpr uint32_t kPassImages = 16, kChainImages = 128;
+constexpr uint32_t kPassImages = 64, kChainImages = 128;
 
 enum class DrainCause : uint8_t {
     None,
@@ -209,8 +210,9 @@ constexpr DrainCause drainCause(const PassChain &chain, const PassUses &next)
         const HazardImage &target = next.written[w];
         if (overlapsAny(target, chain.depths, chain.depthCount))
             return DrainCause::Depth;
-        if (overlapsAny(target, chain.sampled, chain.sampledCount))
-            return DrainCause::WriteSampled;
+        for (uint8_t j = 0; j < chain.sampledCount; j++)
+            if (overlaps(target, chain.sampled[j]) && !(heldWrite(target) && heldRead(chain.sampled[j])))
+                return DrainCause::WriteSampled;
         if (overlapsAny(target, chain.scratch, chain.scratchCount))
             return DrainCause::Scratch;
         for (uint8_t j = 0; j < chain.writtenCount; j++)
@@ -288,8 +290,10 @@ namespace pass_hazard_detail {
 inline bool addOnce(HazardImage *list, uint8_t &count, const HazardImage &image)
 {
     for (uint8_t j = 0; j < count; j++)
-        if (list[j].va == image.va && list[j].bytes == image.bytes && list[j].importBase == image.importBase)
+        if (list[j].va == image.va && list[j].bytes == image.bytes && list[j].importBase == image.importBase) {
+            list[j].plain = list[j].plain && image.plain;
             return true;
+        }
     if (count == kChainImages)
         return false;
     list[count++] = image;
@@ -313,8 +317,12 @@ inline void advanceChain(PassChain &chain, const PassUses &next, bool drained)
     chain.depth = chain.unknownDepth || chain.depthCount > 0;
     for (uint8_t w = 0; w < next.writtenCount && chain.valid; w++)
         chain.valid = addOnce(chain.written, chain.writtenCount, next.written[w]);
-    for (uint8_t s = 0; s < next.sampledCount && chain.valid; s++)
-        chain.valid = addOnce(chain.sampled, chain.sampledCount, next.sampled[s]);
+    for (uint8_t s = 0; s < next.sampledCount && chain.valid; s++) {
+        HazardImage sampled = next.sampled[s];
+        if (next.vertexSamples || next.named[s])
+            sampled.plain = false;
+        chain.valid = addOnce(chain.sampled, chain.sampledCount, sampled);
+    }
     for (uint8_t k = 0; k < next.scratchCount && chain.valid; k++)
         chain.valid = addOnce(chain.scratch, chain.scratchCount, next.scratch[k]);
 }

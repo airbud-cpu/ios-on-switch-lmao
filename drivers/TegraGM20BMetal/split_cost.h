@@ -131,7 +131,7 @@ public:
             candidate.viable = saved > cost;
             candidate.surplus = candidate.viable ? saved - cost : 0;
         }
-        uint64_t surplus = 0, drain = 0, viableDraws = 0;
+        uint64_t surplus = 0, drain = 0;
         for (size_t i = 0; i < candidates_.size(); ++i) {
             if (!candidates_[i].viable)
                 continue;
@@ -145,32 +145,32 @@ public:
             if (seen)
                 continue;
             uint64_t ownerSurplus = candidates_[i].surplus;
-            uint64_t ownerDraws = candidates_[i].draws;
             uint64_t ownerDrain = candidates_[i].split->cost.drainCycles;
             for (size_t k = i + 1; k < candidates_.size(); ++k) {
                 if (!candidates_[k].viable || candidates_[k].owner != owner)
                     continue;
                 ownerSurplus = std::max(ownerSurplus, candidates_[k].surplus);
-                ownerDraws = std::max(ownerDraws, candidates_[k].draws);
                 ownerDrain = std::max<uint64_t>(ownerDrain, candidates_[k].split->cost.drainCycles);
             }
             surplus = plus(surplus, ownerSurplus);
             drain = std::max(drain, ownerDrain);
-            viableDraws = plus(viableDraws, ownerDraws);
         }
         for (auto &candidate : candidates_) {
-            candidate.admitted = candidate.viable && surplus > drain;
+            uint64_t ownerMaxSurplus = 0;
+            for (const auto &other : candidates_)
+                if (other.viable && other.owner == candidate.owner)
+                    ownerMaxSurplus = std::max(ownerMaxSurplus, other.surplus);
+            const uint64_t otherOwnersSurplus = surplus >= ownerMaxSurplus ? surplus - ownerMaxSurplus : 0;
+            const uint64_t effectiveSurplus = plus(otherOwnersSurplus, candidate.surplus);
+            candidate.admitted = candidate.viable && effectiveSurplus > drain;
             if (!candidate.admitted) {
                 candidate.minimumPixels = UINT64_MAX;
                 continue;
             }
             const auto &split = *candidate.split;
-            const uint64_t amortized =
-                plus(ceilDiv(plus(candidate.fixedCycles, candidate.variableCycles), candidate.draws),
-                     ceilDiv(drain, viableDraws));
             const uint64_t marginal = plus(ceilDiv(split.cost.prologueWarpCycles, 32),
                                            ceilDiv(recordBytes + split.frontierBytes, bytesPerCycle));
-            candidate.minimumPixels = pixelsForCycles(split, std::max(amortized, marginal));
+            candidate.minimumPixels = pixelsForCycles(split, marginal);
         }
     }
 

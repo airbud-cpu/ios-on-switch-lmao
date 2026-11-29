@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <optional>
 #include <type_traits>
 
 #include "gm20b_gpu_internal.h"
@@ -220,37 +221,40 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
     blockLinear |= !pitchTarget;
     // the device's backings: those the last passes asked the same of with no lock, else under the device's lock once a
     // pass however many attachments need one (the compression thread trims them under it)
-    Device::DeferredFrees deferred(*dev_);
+    std::optional<Device::DeferredFrees> deferred;
     std::unique_lock<gm20b::Mutex> backingLock(dev_->lock_, std::defer_lock);
     const auto backing = [&](const Texture &shape, uint32_t tag, bool linear, bool compression, bool copied = false) {
         if (Texture *b = backingLock.owns_lock() ? nullptr : dev_->lastBacking(shape, tag, linear, compression, copied))
             return b;
         if (!backingLock.owns_lock()) {
+            if (!deferred)
+                deferred.emplace(*dev_);
             backingLock.lock();
             SWITCH_METAL_ENCODE_COUNT(Locks);
         }
-        return dev_->backing(backingLock, deferred, shape, tag, linear, compression, copied);
+        return dev_->backing(backingLock, *deferred, shape, tag, linear, compression, copied);
     };
-    // a colour texture as the depth attachment: a Depth32Float backing (zeta_colour.h)
-    const Texture zetaShape = zeta && !zeta->zeta ? colourAsDepthShape(*zeta) : zeta ? *zeta : Texture();
-    if (zeta && backed(*zeta)) {
-        Texture *b = backing(layered(planeShaped(zetaShape, e.rot_)), 0, false, true);
-        if (!b)
-            return refused(kNoMemory);
-        e.pass_.depthStencil.texture = b;
-        backings_.push_back(b);
-    } else if (zeta && !pass.separate.stencil && (!zeta->zeta || shortOf(*zeta))) {
-        // the copy engine is proven over no compressed zeta: the backing takes no compression
-        bool compressed = false;
+    if (zeta && (backed(*zeta) || (!pass.separate.stencil && (!zeta->zeta || shortOf(*zeta))))) {
+        const Texture zetaShape = !zeta->zeta ? colourAsDepthShape(*zeta) : *zeta;
+        if (backed(*zeta)) {
+            Texture *b = backing(layered(planeShaped(zetaShape, e.rot_)), 0, false, true);
+            if (!b)
+                return refused(kNoMemory);
+            e.pass_.depthStencil.texture = b;
+            backings_.push_back(b);
+        } else {
+            // the copy engine is proven over no compressed zeta: the backing takes no compression
+            bool compressed = false;
 #if SWITCH_METAL_DIAGNOSTICS
-        compressed = e.zetaShadowCompressed_ = dev_->probeZetaShadow.load(std::memory_order_relaxed);
+            compressed = e.zetaShadowCompressed_ = dev_->probeZetaShadow.load(std::memory_order_relaxed);
 #endif
-        Texture *b = backing(layered(zetaShape), 0, false, compressed, true);
-        if (!b)
-            return refused(kNoMemory);
-        e.pass_.depthStencil.texture = b;
-        e.zetaShadowOf_ = zeta;
-        backings_.push_back(b);
+            Texture *b = backing(layered(zetaShape), 0, false, compressed, true);
+            if (!b)
+                return refused(kNoMemory);
+            e.pass_.depthStencil.texture = b;
+            e.zetaShadowOf_ = zeta;
+            backings_.push_back(b);
+        }
     }
     uint8_t scratchMask = 0;
     for (uint32_t j = 0; j < pass.count && j < 8; ++j)
@@ -270,10 +274,15 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
                            "multisampled one, or of a format with no colour twin");
         if (!t->renderable && !t->shadowTarget && !depthColour)
             return refused("a colour attachment the driver does not render to (pass.fmt's at record)");
-        const Texture own = depthColour ? zetaColourView(*t, depthColour) : *t;
-        const bool mixed = blockLinear && !t->blockLinear && !backed(*t);
-        if (((t->shadowTarget || own.zetaPages || shortOf(*t)) && !backed(*t)) ||
-            mixed) {  // rendered through a pool image (end(): copied in before, back after)
+        const bool isBacked = backed(*t);
+        const bool mixed = blockLinear && !t->blockLinear && !isBacked;
+        const bool needsShadow =
+            (!isBacked && (t->shadowTarget || t->zetaPages || depthColour || shortOf(*t))) || mixed;
+        if (!needsShadow && !isBacked)
+            continue;
+        Texture ownCopy;
+        const Texture &own = depthColour ? (ownCopy = zetaColourView(*t, depthColour)) : *t;
+        if (needsShadow) {  // rendered through a pool image (end(): copied in before, back after)
             SWITCH_METAL_DIAGNOSTIC(dev_->stats.xrPlaneShadows += t->xrPlane != 0);
             if (mixed) {
                 SWITCH_METAL_DIAGNOSTIC(dev_->stats.rtMixed++);
@@ -294,16 +303,16 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
             backings_.push_back(b);
             continue;
         }
-        if (backed(*t)) {  // back it for this pass
-            Texture *b = backing(layered(planeShaped(own, e.rot_)), scratchTags[j], blockLinear,
-                                 layers == 1 && (dev_->storageCompressedOk() || !(pass.storageMask >> j & 1)));
-            if (!b)
-                return refused(kNoMemory);
-            e.pass_.color[j].texture = b;
-            e.memoryless_[j] = true;
-            e.memorylessMask_ |= uint8_t(1u << j);
-            backings_.push_back(b);
-        }
+        // back it for this pass
+        const bool plainShape = layers == 1 && !e.rot_.turned() && own.layers == 1;
+        Texture *b = backing(plainShape ? own : layered(planeShaped(own, e.rot_)), scratchTags[j], blockLinear,
+                             layers == 1 && (dev_->storageCompressedOk() || !(pass.storageMask >> j & 1)));
+        if (!b)
+            return refused(kNoMemory);
+        e.pass_.color[j].texture = b;
+        e.memoryless_[j] = true;
+        e.memorylessMask_ |= uint8_t(1u << j);
+        backings_.push_back(b);
     }
     if (hidden) {
         Texture *b = backing(e.hiddenZetaShape(pass), 0, false, true);
@@ -340,7 +349,8 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
     }
     if (backingLock.owns_lock())
         backingLock.unlock();
-    deferred.flush();
+    if (deferred)
+        deferred->flush();
     encodersOpened_++;
     // the depth's stored region (zcull_planes.h), taken before this pass's own write leaves it stale
     ZcullStored zcullHeld = zeta ? scratch_->zcullPlanes.held(zeta->va) : ZcullStored();
@@ -362,14 +372,16 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
     // the render area: from the origin, the smallest attachment's extent, each axis within the pass's target size where it
     // names one (m2v render_pass.rs `area`); Metal's default viewport and scissor cover it (render_state.rs `metal_defaults`)
     // (a separate pair's stencil is an attachment of its own extent, as an M4 Max counts it)
-    const Texture *extents[10] = {zeta, pass.separate.stencil};
-    for (uint32_t j = 0; j < pass.count && j < 8; j++)
-        extents[2 + j] = e.pass_.color[j].texture;
-    for (const Texture *t : extents)
+    const auto minExtent = [&](const Texture *t) {
         if (t) {
             e.areaW_ = e.areaW_ ? std::min(e.areaW_, t->width) : t->width;
             e.areaH_ = e.areaH_ ? std::min(e.areaH_, t->height) : t->height;
         }
+    };
+    minExtent(zeta);
+    minExtent(pass.separate.stencil);
+    for (uint32_t j = 0; j < pass.count && j < 8; j++)
+        minExtent(e.pass_.color[j].texture);
     if (e.rot_.turned())
         frameArea(pass, e.rot_, e.areaW_, e.areaH_);
     if (pass.width)
@@ -379,34 +391,36 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
     // (a separate depth and stencil pair renders a scratch zeta of the pass's, which keeps zcull off)
     // (a mixed pass keeps zcull off: which sample layout its regions take under target-independent rasterisation is not
     // in the class header)
-    ZcullAsk zask;
-    zask.on = dev_->zcullOn_ && e.rasterSamples_ <= e.samples_;
+    if (zeta) {
+        ZcullAsk zask;
+        zask.on = dev_->zcullOn_ && e.rasterSamples_ <= e.samples_;
 #if SWITCH_METAL_DIAGNOSTICS
-    e.tirProbe_ = e.samples_ == 1 && e.rasterSamples_ == 4 ? dev_->probeTir.load(std::memory_order_relaxed) : 0;
-    zask.on |= dev_->zcullOn_ && (e.tirProbe_ & kTirProbeZcull);
+        e.tirProbe_ = e.samples_ == 1 && e.rasterSamples_ == 4 ? dev_->probeTir.load(std::memory_order_relaxed) : 0;
+        zask.on |= dev_->zcullOn_ && (e.tirProbe_ & kTirProbeZcull);
 #endif
-    zask.depth = zeta && !pass.separate.stencil && zetaHasDepth(zeta->format) && pass.depthStencil.depthEnabled;
-    zask.cleared = pass.depthStencil.clearDepth && !std::isnan(pass.depthStencil.depth);
-    zask.layers = layers;
-    zask.zetaLayers = zeta ? std::max(zeta->layers, 1u) : 1;
-    zask.atStorageBase = zeta && (!zeta->storage.va || zeta->va == zeta->storage.va);
-    Rect zcullArea = e.planeArea();
+        zask.depth = !pass.separate.stencil && zetaHasDepth(zeta->format) && pass.depthStencil.depthEnabled;
+        zask.cleared = pass.depthStencil.clearDepth && !std::isnan(pass.depthStencil.depth);
+        zask.layers = layers;
+        zask.zetaLayers = std::max(zeta->layers, 1u);
+        zask.atStorageBase = !zeta->storage.va || zeta->va == zeta->storage.va;
+        Rect zcullArea = e.planeArea();
 #if SWITCH_METAL_DIAGNOSTICS
-    if (e.tirProbe_ & kTirProbeSampleGrid)
-        zcullArea = {zcullArea.x0 * 2, zcullArea.y0 * 2, zcullArea.x1 * 2, zcullArea.y1 * 2};
+        if (e.tirProbe_ & kTirProbeSampleGrid)
+            zcullArea = {zcullArea.x0 * 2, zcullArea.y0 * 2, zcullArea.x1 * 2, zcullArea.y1 * 2};
 #endif
-    const bool zcullKeep = zeta && e.pass_.depthStencil.texture == zeta && pass.depthStencil.stored;
-    zcullBegin(e.zcull_, zask, dev_->zcullInfo_, zcullArea.x0, zcullArea.y0, zcullArea.x1 - zcullArea.x0,
-               zcullArea.y1 - zcullArea.y0, layers, zcullHeld, zcullKeep, [&](uint64_t bytes, int &slot) {
-                   return zcullSlot(zeta->va, bytes, slot);
-               });
-    if (e.zcull_.load) {
-        [[maybe_unused]] const bool carried = zcullFromPersistent ? true : scratch_->zcullPlanes.loaded(zeta->va);
-        SWITCH_METAL_DIAGNOSTIC(zcullCounts_.carried += carried);
-        if (zcullFromPersistent)
+        const bool zcullKeep = e.pass_.depthStencil.texture == zeta && pass.depthStencil.stored;
+        zcullBegin(e.zcull_, zask, dev_->zcullInfo_, zcullArea.x0, zcullArea.y0, zcullArea.x1 - zcullArea.x0,
+                   zcullArea.y1 - zcullArea.y0, layers, zcullHeld, zcullKeep, [&](uint64_t bytes, int &slot) {
+                       return zcullSlot(zeta->va, bytes, slot);
+                   });
+        if (e.zcull_.load) {
+            [[maybe_unused]] const bool carried = zcullFromPersistent ? true : scratch_->zcullPlanes.loaded(zeta->va);
+            SWITCH_METAL_DIAGNOSTIC(zcullCounts_.carried += carried);
+            if (zcullFromPersistent)
+                dev_->zcullCarry_.noteWanted(zeta->va);
+        } else if (!pass.depthStencil.clearDepth && zask.on && zask.depth) {
             dev_->zcullCarry_.noteWanted(zeta->va);
-    } else if (zeta && !pass.depthStencil.clearDepth && zask.on && zask.depth) {
-        dev_->zcullCarry_.noteWanted(zeta->va);
+        }
     }
     // DontCare can become a clear after later draws establish readBits_. Treat its deferred prologue write like Clear.
     bool hasStoredDontCare = false, hasStoredClear = false, hasNarrowable = false, volatileColor = false;
@@ -463,7 +477,7 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
     for (uint32_t j = 0; j < pass.count && j < 8; j++)
         if (pass.color[j].texture && pass.color[j].load != ColorAttachment::Load)
             for (const Texture *t : {static_cast<const Texture *>(pass.color[j].texture), e.shadowOf_[j]})
-                if (t)
+                if (t && __atomic_load_n(&t->ropBlendSerial, __ATOMIC_RELAXED) != 0)
                     __atomic_store_n(&t->ropBlendSerial, uint64_t(0), __ATOMIC_RELAXED);
     passes++;
     inRender_ = true;

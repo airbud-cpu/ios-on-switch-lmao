@@ -140,7 +140,8 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
         }
         if (!coalescedClear)
             re_->continuePass(stores, discards);
-        planSplitPrograms(cb, at, *re_, own);
+        const size_t scanLimit = whole_ ? to_ : std::min(to_, ended_);
+        planSplitPrograms(cb, at, *re_, own, scanLimit);
         planPassUses(cb, at, planned_, own);
         return true;
     }
@@ -166,7 +167,6 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
     }
     const size_t fuseLimit = whole_ ? to_ : std::min(to_, ended_);
     if (!gm20bGroupedPass(cb, at)) {
-        const bool shadows = sampledShadows_ || standIns_;
         bool havePrevFusion = false;
         gm20b::FusionPass prevFusion;
         size_t prevBegin = at;
@@ -181,14 +181,17 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
                 break;
             const SwitchMetalPass &prevPass = own ? cb->_passes.own(prevHeader.pass) : cb->_passes[prevHeader.pass];
             const SwitchMetalPass &nextPass = own ? cb->_passes.own(nextHeader.pass) : cb->_passes[nextHeader.pass];
-            const bool coalesceClears = isClearOnlyPassHeader(prevHeader) && isClearOnlyPassHeader(nextHeader);
+            // Do not coalesce a clear-only pass across the encode-ahead step boundary: keeping re_ closed at `until`
+            // lets gm20bPipelineSplit cut cleanly between encoders.
+            const bool coalesceClears = !(ahead_ && next >= gm20bAheadStepUntil()) &&
+                                        isClearOnlyPassHeader(prevHeader) && isClearOnlyPassHeader(nextHeader);
             if (!canFusePassHeaders(prevPass, nextPass, coalesceClears) || !fusionTestedLaidOut(cb, at, next, own))
                 break;
             if (!havePrevFusion) {
-                prevFusion = fusionPass(cb, prevBegin, shadows, own);
+                prevFusion = fusionPass(cb, prevBegin, own, &fresh_, &standInFresh_);
                 havePrevFusion = true;
             }
-            const gm20b::FusionPass nextFusion = fusionPass(cb, next, shadows, own);
+            const gm20b::FusionPass nextFusion = fusionPass(cb, next, own, &fresh_, &standInFresh_);
             if (!gm20b::canFusePasses(prevFusion, nextFusion))
                 break;
             gm20b::PassDesc fused;
@@ -216,6 +219,7 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
             next = nextEnd;
         }
     }
+    bool hasRotated = false, mayOverlap = false, hasTexelRows = false;
     const uint8_t colorMask = pass.colorMask ? pass.colorMask : 0xffu;
     for (uint8_t cm = colorMask; cm; cm &= uint8_t(cm - 1)) {
         const unsigned j = unsigned(__builtin_ctz(cm));
@@ -223,6 +227,9 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
         __unsafe_unretained SwitchMetalTexture *t = (SwitchMetalTexture *)a.texture;
         if (!t)
             continue;
+        hasRotated |= t->_raw.rotation != 0;
+        mayOverlap |= gm20b::plainRowsPooled(t->_raw) || gm20b::xrPlanesOverlap(t->_raw);
+        hasTexelRows |= t->_raw.texelRows != nullptr;
         gm20b::Texture *standIn = t->_raw.planarStandIn;
         if (t->_raw.planar && !standIn &&
             !(standIn = planarScratch_[j] = rc->turnScratch(gm20b::kPlanarStandInFormat, t->_raw.width, t->_raw.height,
@@ -304,14 +311,16 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
             if (__unsafe_unretained SwitchMetalTexture *r = (SwitchMetalTexture *)a.resolve)
                 resolves_.push_back({j, r, a.store == MTLStoreActionStoreAndMultisampleResolve,
                                      uint32_t(a.resolveLevel), uint32_t(a.resolveSlice)});
-        const MTLClearColor k = a.clear;
-        const double exact[4] = {k.red, k.green, k.blue, k.alpha};
-        if (!gm20b::integerClearSlots(t->_raw.format, exact, p.color[j].clear))
-            for (int c = 0; c < 4; c++)
-                p.color[j].clear[c] = float(exact[c]);
-        if (t->_raw.ycbcrStore)  // Metal holds a clear's colour rounded to the nearest half, a draw's maybe not
-            for (float &c : p.color[j].clear)
-                c = float(_Float16(c));
+        if (a.load == MTLLoadActionClear) {
+            const MTLClearColor k = a.clear;
+            const double exact[4] = {k.red, k.green, k.blue, k.alpha};
+            if (!gm20b::integerClearSlots(t->_raw.format, exact, p.color[j].clear))
+                for (int c = 0; c < 4; c++)
+                    p.color[j].clear[c] = float(exact[c]);
+            if (t->_raw.ycbcrStore)  // Metal holds a clear's colour rounded to the nearest half, a draw's maybe not
+                for (float &c : p.color[j].clear)
+                    c = float(_Float16(c));
+        }
         if (gm20b::formatStandIn(t->_raw.format))
             formatTargets_.push_back({t, j});
         p.count = j + 1;
@@ -323,6 +332,7 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
     separateResolved_[0] = separateResolved_[1] = nullptr;
     if (__unsafe_unretained SwitchMetalTexture *z =
             (SwitchMetalTexture *)pass.depth) {  // (gm20bDepthStencil: decided at record)
+        hasRotated |= z->_raw.rotation != 0;
         __unsafe_unretained SwitchMetalTexture *s = (SwitchMetalTexture *)pass.zeta[1].texture;
         // (gm20bSeparateZeta: two textures, or one at two levels or slices)
         const bool separate =
@@ -381,19 +391,30 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
         if (standInPass(t, j, false))
             return false;
     standInLoads_.clear();
-    PlanDraws draws(cb, at, to_, *rc);
-    const size_t next = header.end;
-    if (!loadPlanes(p) || !formatStandIns(pass, p, draws, next < to_ && gm20bContinuesPass(cb, next)))
+    if (!planeLoads_.empty() && !loadPlanes(p))
         return false;
-    if (loadedTargets_ && !reachOfLoadedTargets(pass, p, draws, *rc, loadedReach_, why_)) {
-        gm20bReachFails(cb, ahead_, *why_, loadedReach_.memory, rc->refusal);
-        return fail(PredEncPlanarRT, *why_, loadedTargets_, 0, *why_);
-    }
-    overlappingPlanes(pass, p);
-    texelRowsTargets(pass);
-    if (!turned_.begin(*rc, p, draws, why_)) {
-        gm20bReachFails(cb, ahead_, *why_, turned_.failedForMemory(), rc->refusal);
-        return fail(PredPassRotated, *why_, 0, 0, *why_);
+    if (!formatTargets_.empty() || loadedTargets_ || hasRotated) {
+        PlanDraws draws(cb, at, to_, *rc);
+        const size_t next = header.end;
+        if (!formatTargets_.empty() && !formatStandIns(pass, p, draws, next < to_ && gm20bContinuesPass(cb, next)))
+            return false;
+        if (loadedTargets_ && !reachOfLoadedTargets(pass, p, draws, *rc, loadedReach_, why_)) {
+            gm20bReachFails(cb, ahead_, *why_, loadedReach_.memory, rc->refusal);
+            return fail(PredEncPlanarRT, *why_, loadedTargets_, 0, *why_);
+        }
+        if (mayOverlap)
+            overlappingPlanes(pass, p);
+        if (hasTexelRows)
+            texelRowsTargets(pass);
+        if (hasRotated && !turned_.begin(*rc, p, draws, why_)) {
+            gm20bReachFails(cb, ahead_, *why_, turned_.failedForMemory(), rc->refusal);
+            return fail(PredPassRotated, *why_, 0, 0, *why_);
+        }
+    } else {
+        if (mayOverlap)
+            overlappingPlanes(pass, p);
+        if (hasTexelRows)
+            texelRowsTargets(pass);
     }
     p.metalDraws = true;
     // the recording failed every pass Metal's validation stops (TegraGM20BMetalPassErrors.h): render() refuses the rest for
@@ -404,9 +425,9 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
     }
     counters_->started(at, *re_);
     passDraws_ = rc->draws;
-    planSplitPrograms(cb, at, *re_, own);
+    planSplitPrograms(cb, at, *re_, own, fuseLimit);
     planned_.reset();
-    planned_.known = !sampledShadows_ && !standIns_;
+    planned_.known = true;
     planPassUses(cb, at, planned_, own);
     return true;
 }

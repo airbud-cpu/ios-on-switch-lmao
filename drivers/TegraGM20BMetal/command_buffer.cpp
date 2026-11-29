@@ -113,8 +113,11 @@ CommandBuffer *Device::begin()
     if (cb.scratch_->zcullChannelGen != channelGeneration()) {
         cb.scratch_->zcullChannelGen = channelGeneration();
         cb.scratch_->zcullRegionCommitted = 0;
+        for (uint32_t &f : cb.scratch_->zcullSlotZFormatCommitted)
+            f = ~0u;
     }
     cb.zcullRegion_ = cb.scratch_->zcullRegionCommitted;
+    memcpy(cb.scratch_->zcullSlotZFormat, cb.scratch_->zcullSlotZFormatCommitted, sizeof cb.scratch_->zcullSlotZFormat);
     cb.zcullOwner_ = ++zcullOwners_;
     cb.zcullTo_ = nullptr;
     cb.zcullKept_ = 0;
@@ -203,6 +206,8 @@ CommandBuffer *Device::begin()
     cb.rasterHeld_ = rasterHeld_;
     cb.extrasLive_ = extrasLive_;
     cb.heldSegment_ = heldSegment_;
+    cb.scratch_->heldSegmentAtBegin = heldSegment_;
+    cb.scratch_->scrubBlits = 0;
     cb.segmentBinds_ = 0;
     cb.drawn_ = false;
     reapAtBegin();
@@ -265,7 +270,11 @@ CommandBuffer *Device::begin()
     cb.geometryBudget_ = {};
     cb.scratch_->geometryPool.clear();
     cb.geometryRevision_ = 0;
+    const HeldSegment heldBeforeScrub = cb.heldSegment_;
+    const uint32_t blitsBeforeScrub = cb.blits;
     scrubInto(cb);
+    cb.scratch_->scrubBlits = cb.blits - blitsBeforeScrub;
+    cb.heldSegment_ = heldBeforeScrub;
     return &cb;
 }
 
@@ -803,6 +812,7 @@ bool CommandBuffer::commit(uint32_t &seqno)
         entryNeedsShaderData_ = true;
         entryNeedsTexData_ = true;
     }
+    const bool ranCompute = computeHeaderUpdated_;
     computeHeaderUpdated_ = false;
     if (slmGiven)
         d.slmChannel_ = slmGiven;
@@ -819,9 +829,15 @@ bool CommandBuffer::commit(uint32_t &seqno)
     d.ds_ = ds_;
     d.rasterHeld_ = rasterHeld_;
     d.extrasLive_ = extrasLive_;
-    d.heldSegment_ = heldSegment_;
+    // Pure copy-engine submissions (e.g. private compressed moves, fresh fills, CE readbacks) touch only SUBC_COPY and
+    // never alter 3D state registers, so the channel keeps its held state segment across them.
+    const bool pureCopyBlit = !passes && !ranCompute && blits > 0 && encodersOpened_ == blits &&
+                              lastEngine_ == BarrierEngine::Copy && (blits <= scratch_->scrubBlits + 1) &&
+                              !scratch_->blit.usedTwoD_;
+    d.heldSegment_ = pureCopyBlit ? scratch_->heldSegmentAtBegin : heldSegment_;
     scratch_->zcullChannelGen = d.channelGeneration();
     scratch_->zcullRegionCommitted = zcullRegion_;
+    memcpy(scratch_->zcullSlotZFormatCommitted, scratch_->zcullSlotZFormat, sizeof scratch_->zcullSlotZFormatCommitted);
     const uint64_t now = backings_.empty() ? 0 : compClock();
     for (Texture *b : backings_) {
         Device::Backing &k = Device::backingOf(*b);

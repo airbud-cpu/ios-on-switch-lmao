@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #import "TegraGM20BMetalInternal.h"
+#import "TegraGM20BMetalStandIns.h"
 #include "bound_texture.h"
 #include "draw_check.h"
 #include "xr_pools.h"
@@ -27,7 +28,9 @@ __attribute__((noinline)) static uint8_t *bytesRoomSlow(SwitchMetalBytes &s, uin
     chunk = uint32_t(s.at);
     offset = s.used;
     s.used += padded;
-    const gm20b::Buffer &cur = s.chunks.own(s.at);
+    gm20b::Buffer &cur = s.chunks.own(s.at);
+    if (cur.hostVisible && !cur.gpuVolatile)
+        cur.markCpuDirty();
     s.curCpu = cur.cpu;
     s.curLen = uint32_t(std::min<uint64_t>(cur.length, UINT32_MAX));
     s.curOk = cur.va != 0;
@@ -80,65 +83,70 @@ void recordBytes(__unsafe_unretained SwitchMetalCommandBuffer *cb, Cmd m, const 
     const uint32_t aligned = length ? (uint32_t(length) + 15u) & ~15u : 16u;
     if (aligned > length)
         memset(to + length, 0, aligned - length);
-    if (gm20b::Buffer &buf = cb->_bytes.chunks.own(chunk); !buf.gpuVolatile)
-        buf.markCpuDirty();
     m.a = offset;
     m.b = uint32_t(length);
     m.c = chunk;
     [cb recordBinding:m];
 }
 
-static inline bool needsVertexShadow(__unsafe_unretained SwitchMetalRenderEncoder *e, int stage, NSUInteger index)
+static inline bool needsVertexShadow(__unsafe_unretained SwitchMetalRenderEncoder *e, NSUInteger index)
 {
-    if (stage != 1 || (e->_drew && index > 2))
+    __unsafe_unretained SwitchMetalPipeline *pipe = e->_pipe;
+    if (__builtin_expect(pipe != nil, 1)) {
+        if (__builtin_expect(!pipe->_caTransform, 1))
+            return false;
+        if (index <= 2)
+            return true;
+        return !e->_drew && pipe->_raw && pipe->_raw->rec && pipe->_raw->rec->vertexSlot == index;
+    }
+    if (e->_drew && index > 2)
         return false;
-    if (e->_pipe)
-        return e->_pipe->_caTransform;
     return gGm20bAnyCaTransform.load(std::memory_order_relaxed);
 }
 
-static void bindBytes(__unsafe_unretained SwitchMetalRenderEncoder *e, int stage, const void *bytes, NSUInteger length,
-                      NSUInteger index)
+template <int kStage>
+__attribute__((always_inline)) static inline void bindBytes(__unsafe_unretained SwitchMetalRenderEncoder *e,
+                                                            const void *bytes, NSUInteger length, NSUInteger index)
 {
     SWITCH_API(ApiBind);
-    if (stage >= 1 && stage <= 2 && index < 31)
-        e->_bufBound[stage - 1] &= ~(1u << index);
+    if (__builtin_expect(index < 31, 1))
+        e->_bufBound[kStage - 1] &= ~(1u << index);
     __unsafe_unretained SwitchMetalCommandBuffer *cb = e->_cb;
-    const bool shadow = needsVertexShadow(e, stage, index);
-    if (!cb->_commandLog && (stage == 1 || stage == 2) && index < 31) {
+    const bool shadow = kStage == 1 ? needsVertexShadow(e, index) : false;
+    if (__builtin_expect(!cb->_commandLog && index < 31, 1)) {
         uint32_t shadowOff = 0;
-        constexpr NSUInteger kShadowed = 1024;
-        if (shadow && length <= kShadowed) {
-            shadowOff = uint32_t(cb->_shadow.size() + 1);
-            cb->_shadow.appendBytes(static_cast<const uint8_t *>(bytes), length);
+        if constexpr (kStage == 1) {
+            constexpr NSUInteger kShadowed = 1024;
+            if (__builtin_expect(shadow && length <= kShadowed, 0)) {
+                shadowOff = uint32_t(cb->_shadow.size() + 1);
+                cb->_shadow.appendBytes(static_cast<const uint8_t *>(bytes), length);
+            }
         }
         const uint32_t padded = std::max<uint32_t>((uint32_t(length) + 255) & ~255u, 256);
         uint32_t chunk, offset;
         bool ok = false;
         uint8_t *to = bytesRoom(cb->_bytes, padded, chunk, offset, ok);
-        if (!ok)
+        if (__builtin_expect(!ok, 0))
             reportBytesOom(cb, length);
-        if (length)
+        if (__builtin_expect(length != 0, 1))
             memcpy(to, bytes, length);
-        const uint32_t aligned = length ? (uint32_t(length) + 15u) & ~15u : 16u;
-        if (aligned > length)
-            memset(to + length, 0, aligned - length);
-        if (gm20b::Buffer &buf = cb->_bytes.chunks.own(chunk); !buf.gpuVolatile)
-            buf.markCpuDirty();
-        cb->_plan.bindBytes(uint32_t(stage - 1), uint32_t(index), chunk, offset, uint32_t(length), shadowOff);
+        const uint32_t rem = uint32_t(length) & 15u;
+        if (__builtin_expect(rem != 0 || !length, 0))
+            memset(to + length, 0, 16u - rem);
+        cb->_plan.bindBytes(uint32_t(kStage - 1), uint32_t(index), chunk, offset, uint32_t(length), shadowOff);
         return;
     }
-    recordBytes(cb, cmd(OpBytes, uint8_t(stage), uint16_t(index)), bytes, length, shadow);
+    recordBytes(cb, cmd(OpBytes, uint8_t(kStage), uint16_t(index)), bytes, length, shadow);
 }
 
 - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
-    bindBytes(self, 1, bytes, length, index);
+    bindBytes<1>(self, bytes, length, index);
 }
 
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
-    bindBytes(self, 2, bytes, length, index);
+    bindBytes<2>(self, bytes, length, index);
 }
 
 static inline void bindBuffer(__unsafe_unretained SwitchMetalRenderEncoder *e, int stage,
@@ -244,12 +252,17 @@ bool gm20bBindTexture(__unsafe_unretained SwitchMetalRenderEncoder *e, int stage
         gm20b::addSlot(slots.texTouched[stage - 1], uint32_t(index));
     }
     if (x && (x->_raw.sampled || gm20b::xrPlanesPooled(x->_raw) || x->_raw.texelRows)) {
-        gm20bPipelineStop(cb, VetoShadows);
+        if (!__atomic_load_n(&x->_shadowCurrent, __ATOMIC_ACQUIRE))
+            gm20bPipelineStop(cb, VetoShadows);
         cb->_sampledShadows = true;
         cb->_directIneligible = true;
     }
-    if (x && x->_raw.standIn) {
-        gm20bPipelineStop(cb, VetoShadows);
+    // Two-plane RGB10A8_2P_XR10 textures sample their plane headers directly; TegraGM20BMetalCubic.mm records
+    // VetoShadows and _xrStandIns only when a draw falls back to the stand-in.
+    if (x && x->_raw.standIn && !x->_raw.xrPlanes) {
+        __unsafe_unretained SwitchMetalTexture *holder = gm20bStandInHolder(x);
+        if (!__atomic_load_n(&holder->_standInCurrent, __ATOMIC_ACQUIRE))
+            gm20bPipelineStop(cb, VetoShadows);
         cb->_standIns = true;
         cb->_directIneligible = true;
     }

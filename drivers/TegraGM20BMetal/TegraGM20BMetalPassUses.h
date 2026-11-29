@@ -66,18 +66,45 @@ __attribute__((objc_externally_retained)) inline void planPassUses(SwitchMetalCo
         if (target && !(use.access & (gm20b::ResourceUse::Sample | gm20b::ResourceUse::Explicit)))
             return;
         if (use.access & reads) {
+            if (!uses.known)
+                return;
             __unsafe_unretained SwitchMetalTexture *texture = (__bridge SwitchMetalTexture *)use.object;
-            gm20b::HazardImage image = gm20b::hazardImage(texture->_raw);
+            const gm20b::Texture &raw = texture->_raw;
+            const bool explicitUse = (use.access & gm20b::ResourceUse::Explicit) != 0;
+            if (raw.texelRows) {
+                uses.known = false;
+                return;
+            }
+            const bool usesStandIn = raw.standIn && (!raw.xrPlanes || (own && cb->_xrStandIns.count(texture)));
+            if (usesStandIn) {
+                uses.sample(gm20b::hazardImage(*raw.standIn), explicitUse);
+                return;
+            }
+            if (raw.xrPlanes) {
+                if (raw.luma) {
+                    uses.sample(gm20b::hazardImage(*raw.luma), explicitUse);
+                    if (raw.luma->sampled)
+                        uses.sample(gm20b::hazardImage(*raw.luma->sampled), explicitUse);
+                }
+                if (raw.chroma && !raw.chroma->memoryless) {
+                    uses.sample(gm20b::hazardImage(*raw.chroma), explicitUse);
+                    if (raw.chroma->sampled)
+                        uses.sample(gm20b::hazardImage(*raw.chroma->sampled), explicitUse);
+                }
+                return;
+            }
+            gm20b::HazardImage image = gm20b::hazardImage(raw);
             if (texture->_viewPart && texture->_levelsOwner && texture->_levelsOwner->_raw.chain &&
-                texture->_levelsOwner->_raw.layers == 1 && texture->_levelsOwner->_raw.depth == 1 &&
-                !texture->_raw.span.bytes) {
+                texture->_levelsOwner->_raw.layers == 1 && texture->_levelsOwner->_raw.depth == 1 && !raw.span.bytes) {
                 const uint32_t base = texture->_levelsBase;
                 const uint32_t count = uint32_t(texture->_descriptor.mipmapLevelCount);
                 if (const uint64_t span =
                         gm20b::mipLevelRangeBytes(texture->_levelsOwner->_raw.chain->layout, base, count))
                     image.bytes = span;
             }
-            uses.sample(image, use.access & gm20b::ResourceUse::Explicit);
+            uses.sample(image, explicitUse);
+            if (raw.sampled)
+                uses.sample(gm20b::hazardImage(*raw.sampled), explicitUse);
         }
     });
     if (!cached) {

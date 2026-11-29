@@ -136,7 +136,8 @@ __attribute__((always_inline)) inline bool RenderEncoder::writeSetEntry(Pipeline
         return true;
     }
     if (e.kind == EntryUbo || e.kind == EntryTessBuffer) {
-        const Bound b = e.kind == EntryUbo ? bufs_[e.stage - 1][e.slot] : tessBuffer(e.slot);
+        Bound tess;
+        const Bound &b = e.kind == EntryUbo ? bufs_[e.stage - 1][e.slot] : (tess = tessBuffer(e.slot));
         if (b.va && (!b.buffer || b.buffer->gpuVolatile))
             cb_->noteVolatileShaderInput();
         if (bufferStorage(e))
@@ -396,10 +397,8 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
         variants = lastVariantTable_;
     } else {
         variants = __atomic_load_n(&pl->variantTable, __ATOMIC_ACQUIRE);
-        if (variants) {
-            lastVariantInput_ = pl;
-            lastVariantTable_ = variants;
-        }
+        lastVariantInput_ = pl;
+        lastVariantTable_ = variants;
     }
     Pipeline *prepared = pl;
     if (variants) {
@@ -644,12 +643,14 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
             [&](PreparedDescriptorWords &prepared, uint32_t moved, bool &memoryChanged) {
                 SWITCH_METAL_ENCODE_COUNT(DescriptorBuilds);
                 uint32_t *set = prepared.words.data();
-                for (uint32_t i = 0; i < entries.size(); i++)
-                    if (moved >> i & 1) {
-                        const bool inMem = (pl->memoryEntries >> i & 1) != 0;
-                        if (!writeSetEntry(pl, entries[i], set, prepared, why, inMem ? &memoryChanged : nullptr))
-                            return false;
-                    }
+                const uint32_t validMask =
+                    entries.size() >= 32 ? ~0u : (entries.size() ? ((1u << entries.size()) - 1u) : 0u);
+                for (uint32_t m = moved & validMask; m; m &= m - 1) {
+                    const uint32_t i = uint32_t(__builtin_ctz(m));
+                    const bool inMem = (pl->memoryEntries >> i & 1) != 0;
+                    if (!writeSetEntry(pl, entries[i], set, prepared, why, inMem ? &memoryChanged : nullptr))
+                        return false;
+                }
                 if (r.spillWords[0] || r.spillWords[1])
                     fillSpills(*pl, moved, false, prepared, set, &memoryChanged);
                 return true;
@@ -894,17 +895,23 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
         p.incArray(BLEND_CONST_RED, blendColor_, 4);
         blendColorDirty_ = false;
     }
-    if (r.vertexSlot < 31) {
-        const Bound &vb = bufs_[0][r.vertexSlot];
-        if (vb.va && (!vb.buffer || vb.buffer->gpuVolatile))
-            cb_->noteVolatileShaderInput();
-    }
-    for (uint8_t s : r.vertexStreams) {
-        const uint32_t slot = (s & ~kStreamBindStride);
-        if (slot && slot - 1 < 31) {
-            const Bound &vb = bufs_[0][slot - 1];
+    if (!cb_->volatileShaderInput_) {
+        if (r.vertexSlot < 31) {
+            const Bound &vb = bufs_[0][r.vertexSlot];
             if (vb.va && (!vb.buffer || vb.buffer->gpuVolatile))
                 cb_->noteVolatileShaderInput();
+        }
+        if (!cb_->volatileShaderInput_) {
+            for (uint8_t s : r.vertexStreams) {
+                const uint32_t slot = (s & ~kStreamBindStride);
+                if (slot && slot - 1 < 31) {
+                    const Bound &vb = bufs_[0][slot - 1];
+                    if (vb.va && (!vb.buffer || vb.buffer->gpuVolatile)) {
+                        cb_->noteVolatileShaderInput();
+                        break;
+                    }
+                }
+            }
         }
     }
     bindStreams(p, *pl, indexed, vFirst, count);

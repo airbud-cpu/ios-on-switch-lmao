@@ -208,6 +208,7 @@ bool SwitchMetalRangeEncode::makeImages(const std::vector<__unsafe_unretained Sw
         if (!isVicConverted(t))
             copies |= t->_raw.planar || t->_raw.onePlane;
     if (copies) {
+        const auto savedSeg = rc->heldSegment();
         gm20b::BlitEncoder *conv = rc->blit();
         for (__unsafe_unretained SwitchMetalTexture *t : planar) {
             if (isVicConverted(t))
@@ -218,11 +219,13 @@ bool SwitchMetalRangeEncode::makeImages(const std::vector<__unsafe_unretained Sw
                 conv->splitPlane(t->_raw);
         }
         conv->end();
+        rc->restoreHeldSegment(savedSeg);
     }
     // YCbCr textures' planes whose rows or offset are 16 bytes apart but not 32 (ImageIO's photo thumbnails, a width of
     // 360: rows of 368) are sampled through pool images (gm20b::Texture::sampled, createSurfaceTexture): filled from the
     // planes by the copy engine first, as refresh() fills a sampled surface's (r7u: without it the conversion read
     // whatever the pool held, magenta and green stripes of older images)
+    const auto savedFillSeg = rc->heldSegment();
     gm20b::BlitEncoder *fill = nullptr;
     for (__unsafe_unretained SwitchMetalTexture *t : planar)
         if (t->_raw.ycbcr && !isVicConverted(t))
@@ -232,8 +235,10 @@ bool SwitchMetalRangeEncode::makeImages(const std::vector<__unsafe_unretained Sw
                         fill = rc->blit();
                     fill->copyTexels(*x, 0, 0, 0, *x->sampled, 0, 0, 0, x->width, x->height);
                 }
-    if (fill)
+    if (fill) {
         fill->end();
+        rc->restoreHeldSegment(savedFillSeg);
+    }
     // YCbCr textures: a pass of the pack's conversion state each, into the image the draws sample. The image is the
     // texture's own block-linear colour target, so render() refuses the pass only for want of memory.
     for (__unsafe_unretained SwitchMetalTexture *t : planar) {
@@ -265,6 +270,7 @@ bool SwitchMetalRangeEncode::makeImages(const std::vector<__unsafe_unretained Sw
         conv->end();
     }
     // the levels of those whose every lod reads level 0: level 0's corner each (level_zero.h)
+    const auto savedLevelsSeg = rc->heldSegment();
     gm20b::BlitEncoder *levels = nullptr;
     for (__unsafe_unretained SwitchMetalTexture *t : planar)
         if (t->_raw.levelZero) {
@@ -272,7 +278,9 @@ bool SwitchMetalRangeEncode::makeImages(const std::vector<__unsafe_unretained Sw
                 levels = rc->blit();
             gm20b::copyLevelZero(*levels, t->_raw);
         }
-    if (levels)
+    if (levels) {
         levels->end();
+        rc->restoreHeldSegment(savedLevelsSeg);
+    }
     return true;
 }
