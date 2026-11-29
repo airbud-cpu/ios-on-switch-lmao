@@ -470,6 +470,8 @@ int switch_gpu_cached_copy(const uint64_t *srcPages, const uint64_t *dstPages, u
 	}
 	srcMap.pending = false;
 	dstMap.pending = false;
+	if (!result)
+		switch_gpu_mapping_mark_l2_flushed(dstMap.mapping);
 	unmapWindow(&dstMap);
 	unmapWindow(&srcMap);
 	IOLockWakeup(queue.sync->lock, &queue.jobs, false);

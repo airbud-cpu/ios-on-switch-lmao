@@ -46,6 +46,7 @@ tgm_chan gpu;
 volatile uint32_t fence;
 unsigned maps, unmaps, execs, commits, aborts, tokenRefs, roomWaits, roomWaitsUnderQueueLock,
 	adoptions, binds, retirementPendingAtRoomWait;
+uint32_t lastExecFlags;
 // A full ring's exec runs the retirement work on another thread, which finds queue.lock held.
 bool retireAtFullRing;
 // Each channel's tokens carry its id; a replaced channel keeps answering for them.
@@ -245,6 +246,10 @@ extern "C" int switch_gpu_vm_map(tgm_vm *vm, uint64_t va, uint64_t bytes, tgm_me
 	return switch_gpu_vm_map_volatile(vm, va, bytes, mem, offset, kind, readOnly, 0, out);
 }
 
+extern "C" void switch_gpu_mapping_mark_l2_flushed(switch_gpu_mapping *)
+{
+}
+
 extern "C" void switch_gpu_vm_unmap(tgm_vm *, switch_gpu_mapping **p)
 {
 	if (!*p)
@@ -307,9 +312,12 @@ extern "C" int switch_gpu_chan_exec_visibility(tgm_chan *, const tgm_push *push,
 					       const tgm_prof *, uint32_t flags)
 {
 	EXPECT_TRUE(entered);
-	EXPECT_TRUE(locked);
-	EXPECT_GT(binds, 0u);
-	EXPECT_TRUE(flags & SWITCH_GPU_SUBMIT_EXTERNAL_VISIBILITY);
+	lastExecFlags = flags;
+	if (count) {
+		EXPECT_TRUE(locked);
+		EXPECT_GT(binds, 0u);
+		EXPECT_TRUE(flags & SWITCH_GPU_SUBMIT_EXTERNAL_VISIBILITY);
+	}
 	execDeps.assign(deps, deps + depCount);
 	++execs;
 	if (nextError) {
@@ -1050,4 +1058,31 @@ TEST_F(CheckedCopy, WriterPromiseErrorAbortsWithoutBindingOrExecuting)
 	EXPECT_EQ(execs, 0u);
 	EXPECT_EQ(aborts, 1u);
 	EXPECT_EQ(tokenRefs, 0u);
+}
+
+TEST_F(CheckedCopy, QueuedFlushesCoalesceWhenBusyAndPropagateTlbInvalAll)
+{
+	auto a = allocation(), b = allocation();
+	for (uint32_t i = 0; i < Jobs; ++i)
+		ASSERT_EQ(copy(a, b), 0);
+	EXPECT_EQ(execs, Jobs);
+
+	unsigned doneCount = 0;
+	auto onDone = [](void *arg, int status) {
+		EXPECT_EQ(status, 0);
+		++*static_cast<unsigned *>(arg);
+	};
+	EXPECT_EQ(switch_gpu_copy_l2_flush_queued(onDone, &doneCount, 0), 0);
+	EXPECT_EQ(switch_gpu_copy_l2_flush_queued(onDone, &doneCount, 1), 0);
+	EXPECT_EQ(execs, Jobs) << "all slots busy: queued without submitting";
+	EXPECT_EQ(doneCount, 0u);
+
+	finish();
+	EXPECT_EQ(execs, Jobs + 1u) << "both queued flushes coalesced into one GPU flush";
+	EXPECT_TRUE(lastExecFlags & SWITCH_GPU_SUBMIT_L2_FLUSH_INVALIDATE);
+	EXPECT_TRUE(lastExecFlags & SWITCH_GPU_SUBMIT_TLB_INVAL_ALL);
+	EXPECT_EQ(doneCount, 0u);
+
+	finish();
+	EXPECT_EQ(doneCount, 2u);
 }

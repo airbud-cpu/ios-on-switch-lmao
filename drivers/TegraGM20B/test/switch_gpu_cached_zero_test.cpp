@@ -236,6 +236,10 @@ extern "C" int switch_gpu_vm_map(tgm_vm *vm, uint64_t va, uint64_t bytes, tgm_me
 	return switch_gpu_vm_map_volatile(vm, va, bytes, mem, offset, kind, readOnly, 0, out);
 }
 
+extern "C" void switch_gpu_mapping_mark_l2_flushed(switch_gpu_mapping *)
+{
+}
+
 extern "C" void switch_gpu_vm_unmap(tgm_vm *, switch_gpu_mapping **mapping)
 {
 	if (*mapping == &pushWindow) {

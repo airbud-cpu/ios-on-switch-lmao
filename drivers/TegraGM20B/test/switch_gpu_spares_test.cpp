@@ -111,6 +111,20 @@ TEST(Spares, BetweenOneAndTwoCapsNothingGoesBackAndNothingIsMade)
 	EXPECT_FALSE(switch_gpu_spares_give_back(0, kReaper + 2 * kCap, kReaper, 2 * kCap));
 }
 
+TEST(Spares, IdleThresholdKeepsSparesWarmAtNormalSwitchAvailablePages)
+{
+	constexpr uint64_t kIdle = (337ULL << 20) / 16384;
+	constexpr uint64_t kCap = SWITCH_GPU_SPARE_CAP_BYTES / 16384;
+	constexpr uint64_t kNormalSwitchAvail = (700ULL << 20) / 16384;
+
+	EXPECT_FALSE(switch_gpu_spares_give_back(0, kNormalSwitchAvail, kIdle, 0));
+	EXPECT_FALSE(switch_gpu_spares_give_back(0, kNormalSwitchAvail, kIdle, kCap));
+	EXPECT_FALSE(switch_gpu_spares_give_back(0, kIdle + kCap / 2, kIdle, 0));
+	EXPECT_TRUE(switch_gpu_spares_give_back(0, kIdle + kCap / 2, kIdle, kCap));
+	EXPECT_TRUE(switch_gpu_spares_give_back(0, kIdle - 1, kIdle, 0));
+	EXPECT_TRUE(switch_gpu_spares_give_back(1, kNormalSwitchAvail, kIdle, 0));
+}
+
 // Boot 21: 94 of 96 MiB of spares in classes no one asked for and no depth above 16 MiB. A class up to 32 MiB learns a
 // depth, each class's spares hold a quarter of the cap at most, and a class below its depth takes its room from the
 // largest class kept past its own.

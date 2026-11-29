@@ -310,6 +310,8 @@ int switch_gpu_backing_begin_conversion_checked(struct switch_gpu_backing_use *u
 /* begin_conversion_checked, any lease count, ordered, for a caller whose own references keep every use's backing from
  * begin through commit or abort (a connection's BOs inside its submit gate): the transaction takes and drops none, so a
  * job's uses never wait on the registry's lock. */
+int switch_gpu_backing_preclean_needed(const struct switch_gpu_backing_use *uses, uint32_t count);
+void switch_gpu_backing_preclean(const struct switch_gpu_backing_use *uses, uint32_t count);
 int switch_gpu_backing_begin_held(struct switch_gpu_backing_use *uses, uint32_t count,
 				  struct switch_gpu_cpu_lease *const *leases, uint32_t lease_count,
 				  const struct switch_gpu_backing_guard *guards,

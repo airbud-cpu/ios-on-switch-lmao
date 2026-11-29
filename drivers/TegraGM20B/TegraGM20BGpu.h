@@ -142,6 +142,9 @@ extern uint64_t tgm_retire_gpu_flushes;
  * taken, -11 when the ring has no room, and nothing is queued; a later retirement pass asks again (a holder's unlock or
  * a job's fence schedules one). */
 int switch_gpu_copy_l2_flush(void (*fn)(void *arg, int status), void *arg);
+int switch_gpu_copy_l2_tlb_flush(void (*fn)(void *arg, int status), void *arg);
+int switch_gpu_copy_l2_flush_queued(void (*fn)(void *arg, int status), void *arg, int tlb_all);
+void tgm_ltc_flush(void);
 /* User range [TGM_USER_VA_START, TGM_KERNEL_VA): raw binds. read_only: the GPU may only read the range (a write is an
  * MMU fault). tgm_vm_map and tgm_vm_unmap invalidate the L2 and the TLB before they return; tgm_vm_map_ordered (a
  * claimed space's) leaves both to the next submission of each of its channels (TegraGM20BTlb.h). A compressible kind
@@ -196,6 +199,7 @@ int switch_gpu_mapping_installed(const struct switch_gpu_mapping *mapping);
  * word at va until it reaches target, then invalidates the TLB (switch_gpu bind epoch, SwitchGpuClientRetirement.h). */
 void tgm_vm_bind_wait(struct tgm_vm *vm, uint64_t va, const volatile uint32_t *cpu,
 		      uint32_t target);
+void switch_gpu_chan_bind_cap(struct tgm_chan *chan, uint32_t epoch);
 /* The VA range from a mapping's first entry to the end of its last. */
 int switch_gpu_mapping_span(const struct switch_gpu_mapping *mapping, uint64_t *va,
 			    uint64_t *bytes);
@@ -293,6 +297,8 @@ enum {
 	SWITCH_GPU_SUBMIT_VOLATILE_VISIBILITY = 1u << 5,
 	/* explicit L2 write-back before invalidate (retirement flush), without a TLB drain */
 	SWITCH_GPU_SUBMIT_L2_FLUSH_INVALIDATE = 1u << 6,
+	/* full L2 drain + PDB_ALL TLB invalidate (async PT quarantine release) */
+	SWITCH_GPU_SUBMIT_TLB_INVAL_ALL = 1u << 7,
 };
 
 int switch_gpu_chan_exec_visibility(struct tgm_chan *chan, const struct tgm_push *push,

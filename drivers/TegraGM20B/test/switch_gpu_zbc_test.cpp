@@ -152,5 +152,12 @@ TEST(SwitchGpuZbcPolicy, Gf100ColorAndDepthUseSharedSlotPolicyAndFreeFallback)
 		EXPECT_TRUE(body.has("switch_gpu_zbc_pick_slot(")) << sig;
 		EXPECT_TRUE(body.has("zbc = free_idx;")) << sig;
 	}
+	const auto init = switch_ios::test::Block(gf100, "gf100_gr_zbc_init(struct gf100_gr *gr)");
+	EXPECT_EQ(init.count("gf100_gr_zbc_color_get("), 5u)
+		<< "five boot colour slots (no redundant f32_0 alongside FMT_ZERO)";
+	const auto color =
+		switch_ios::test::Block(gf100, "gf100_gr_zbc_color_get_ex(struct gf100_gr *gr,");
+	EXPECT_TRUE(color.has("gr->zbc_color[i].format == 1"))
+		<< "all-zero clears reuse FMT_ZERO across formats";
 }
 }  // namespace

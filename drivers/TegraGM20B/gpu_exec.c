@@ -774,7 +774,7 @@ chan_exec_body(struct tgm_chan *chan, const struct tgm_push *pushes, uint32_t co
 		return -ENODEV;
 	if (may_wait) {
 		idle_wake();
-		tgm_chan_ramfc_due(chan);
+		tgm_chan_ramfc_kick(chan);
 	}
 	/* from its first submission: a channel made before its connection's GPU priority came (the compositor's, at boot)
 	 * is never held for the compositor's own frame */
@@ -822,6 +822,12 @@ chan_exec_body(struct tgm_chan *chan, const struct tgm_push *pushes, uint32_t co
 	/* a VA rebound over work still queued: nothing after the bind runs before retirement switched its PTEs; the TLB
 	 * invalidate below runs after this acquire */
 	bind = !chan->kernel && bind_pending(chan->vm, &bind_target, &bind_va);
+	if (bind && chan->bind_capped && (s32)(bind_target - chan->bind_cap) > 0) {
+		const volatile u32 *cpu = __atomic_load_n(&chan->vm->bind_cpu, __ATOMIC_ACQUIRE);
+
+		bind_target = chan->bind_cap;
+		bind = cpu && (s32)(__atomic_load_n(cpu, __ATOMIC_ACQUIRE) - bind_target) < 0;
+	}
 	if (bind)
 		PUSH_MTHD(&chan->chan.push, NV906F, SEMAPHOREA, upper_32_bits(bind_va), SEMAPHOREB,
 			  lower_32_bits(bind_va), SEMAPHOREC, bind_target, SEMAPHORED,
@@ -842,9 +848,10 @@ chan_exec_body(struct tgm_chan *chan, const struct tgm_push *pushes, uint32_t co
 	/* The L2 first: page-table lines a GPU-ordered map wrote around (TegraGM20BTlb.h) go before the TLB refetches. */
 	{
 		const int tlb_kind = tgm_tlb_take(&chan->tlb, &chan->vm->tlb);
-		const int tlb_full = tlb_kind == TGM_TLB_UNMAP || bind;
+		const int tlb_all = (visibility & SWITCH_GPU_SUBMIT_TLB_INVAL_ALL) != 0;
+		const int tlb_full = tlb_kind == TGM_TLB_UNMAP || bind || tlb_all;
 
-		tlb = tlb_kind != TGM_TLB_NONE || bind;
+		tlb = tlb_kind != TGM_TLB_NONE || bind || tlb_all;
 		l2_flush_inval = (visibility & SWITCH_GPU_SUBMIT_L2_FLUSH_INVALIDATE) != 0;
 		l2_inval = (l2_on() && host_written) || tlb || l2_flush_inval;
 		if (l2_inval) {
@@ -864,7 +871,9 @@ chan_exec_body(struct tgm_chan *chan, const struct tgm_push *pushes, uint32_t co
 				PUSH_NVSQ(&chan->chan.push, NV906F, NVB06F_FB_FLUSH, 0);
 			PUSH_NVSQ(&chan->chan.push, NV906F, NVB06F_MEM_OP_C, 0, NVB06F_MEM_OP_D,
 				  NVB06F_MEM_OP_D_OPERATION_L2_SYSMEM_INVALIDATE);
-			if (tlb)
+			if (tlb_all)
+				chan_push_tlb_inval(&chan->chan.push, NULL);
+			else if (tlb)
 				chan_push_tlb_inval(&chan->chan.push, chan->vm);
 			/* NOLINTEND(bugprone-signed-bitwise,bugprone-branch-clone) */
 		}
@@ -940,11 +949,19 @@ int tgm_chan_exec(struct tgm_chan *chan, const struct tgm_push *pushes, uint32_t
 	return ret;
 }
 
+void switch_gpu_chan_bind_cap(struct tgm_chan *chan, uint32_t epoch)
+{
+	if (!chan)
+		return;
+	chan->bind_cap = epoch;
+	chan->bind_capped = 1;
+}
+
 void switch_gpu_chan_submit_enter(struct tgm_chan *chan)
 {
 	tgm_gate_enter();
 	idle_wake();
-	tgm_chan_ramfc_due(chan);
+	tgm_chan_ramfc_kick(chan);
 }
 
 void switch_gpu_chan_submit_leave(void)

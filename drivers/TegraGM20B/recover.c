@@ -11,6 +11,7 @@
 #include "TegraGM20BGpu.h"
 #include "TegraGM20BHost.h"
 #include "TegraGM20BRecover.h"
+#include "TegraGM20BSched.h"
 
 /* PFIFO_ENG_TIMEOUT (nvgpu hw_fifo_gm20b.h fifo_eng_timeout_r): nouveau leaves it as reset, and with it off a context
  * switch that never completes stalls every channel with no interrupt at all. Its period counts PTIMER microseconds, and
@@ -415,6 +416,7 @@ void tgm_recover_suspend(void)
 	__atomic_store_n(&ctxsw.engm, 0, __ATOMIC_RELAXED);
 	__atomic_store_n(&ctxsw.resume, 0, __ATOMIC_RELAXED);
 	tgm_acquire_suspend();
+	tgm_sched_suspend();
 }
 
 void tgm_recover_arm(struct nvkm_device *device)

@@ -135,6 +135,12 @@ SwitchGpuRefusal AGXDeviceUserClient::useRefusal(const Bo *bo, switch_gpu_backin
 void AGXDeviceUserClient::leaveSubmitGateForWait(uint32_t slot, JobScratch &job,
 						 switch_gpu_resource_set *set)
 {
+	if (__atomic_load_n(&submitActive_[slot], __ATOMIC_RELAXED)) {
+		__atomic_store_n(&submitActive_[slot], 0u, __ATOMIC_RELEASE);
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+		if (__atomic_load_n(&retirementPending_, __ATOMIC_ACQUIRE))
+			scheduleRetirement();
+	}
 	if (set)
 		switch_gpu_set_leave_slot(set, slot);
 	if (job.gateHeld) {
@@ -211,7 +217,9 @@ IOReturn AGXDeviceUserClient::runJob(const SwitchGpuJobRecord &record, JobScratc
 		}
 		if (channelLevels_[slot] != level_)
 			syncChannelLevel(slot, chan, false);
-		switch_gpu_resource_set *set = head.set ? sets_[head.set - 1] : nullptr;
+		switch_gpu_resource_set *set =
+			head.set ? __atomic_load_n(&sets_[head.set - 1], __ATOMIC_ACQUIRE)
+				 : nullptr;
 		if (head.set && !set)
 			return switch_gpu_refuse(why, SwitchGpuRefusal::NoSet, kIOReturnBadArgument,
 						 head.set);
@@ -227,6 +235,12 @@ IOReturn AGXDeviceUserClient::runJob(const SwitchGpuJobRecord &record, JobScratc
 		const uint32_t siblingCount = set ? collectSiblings(set, slot, siblings) : 0;
 		const IOReturn result =
 			runJobUses(record, job, out, set, siblings, siblingCount, why);
+		if (__atomic_load_n(&submitActive_[slot], __ATOMIC_RELAXED)) {
+			__atomic_store_n(&submitActive_[slot], 0u, __ATOMIC_RELEASE);
+			__atomic_thread_fence(__ATOMIC_SEQ_CST);
+			if (__atomic_load_n(&retirementPending_, __ATOMIC_ACQUIRE))
+				scheduleRetirement();
+		}
 		if (set && job.setHeld) {
 			switch_gpu_set_leave_slot(set, slot);
 			job.setHeld = false;
@@ -247,6 +261,42 @@ IOReturn AGXDeviceUserClient::runJob(const SwitchGpuJobRecord &record, JobScratc
 			reholdPromises(record.promises);
 		return result;
 	}
+}
+
+IOReturn AGXDeviceUserClient::reenterJobAfterPrepare(
+	uint32_t slot, tgm_chan *chan, const TegraGM20BAbiJob &head, JobScratch &job,
+	switch_gpu_resource_set *set, const BindingTable::Snapshot *bindSnap, uint64_t snapBindGen,
+	uint64_t snapBoGen, switch_gpu_sibling_wait *siblings, uint32_t &siblingCount,
+	SwitchGpuRefusalNote &why)
+{
+	if (!reenterSubmitGate(slot, job))
+		return switch_gpu_refuse(why, SwitchGpuRefusal::Closing, kIOReturnNotOpen);
+	if (chans_[slot] != chan)
+		return switch_gpu_refuse(why, SwitchGpuRefusal::NoChannel, kIOReturnNotResponding);
+	const bool gensChanged = __atomic_load_n(&boGen_, __ATOMIC_ACQUIRE) != snapBoGen ||
+				 __atomic_load_n(&bindGen_, __ATOMIC_ACQUIRE) != snapBindGen;
+	if (set && (__atomic_load_n(&sets_[head.set - 1], __ATOMIC_ACQUIRE) != set ||
+		    !switch_gpu_set_enter_slot(set, slot, head.set_generation))) {
+		job.roomRetry = true;
+		return kIOReturnSuccess;
+	}
+	if (set)
+		job.setHeld = true;
+	if (gensChanged) {
+		job.useCache.invalidate();
+		job.roomRetry = true;
+		return kIOReturnSuccess;
+	}
+	__atomic_store_n(&submitActive_[slot], (snapBindGen << 1) | 1u, __ATOMIC_RELEASE);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	if (bindTable_.snapshot() != bindSnap) {
+		job.useCache.invalidate();
+		job.roomRetry = true;
+		return kIOReturnSuccess;
+	}
+	if (set)
+		siblingCount = collectSiblings(set, slot, siblings);
+	return kIOReturnSuccess;
 }
 
 IOReturn AGXDeviceUserClient::runJobUses(const SwitchGpuJobRecord &record, JobScratch &job,
@@ -315,7 +365,18 @@ IOReturn AGXDeviceUserClient::runJobUses(const SwitchGpuJobRecord &record, JobSc
 		return ret;
 	};
 	const uint64_t chanUid = tgm_chan_uid(chan);
-	const uint64_t snapBindGen = __atomic_load_n(&bindGen_, __ATOMIC_ACQUIRE);
+	const BindingTable::Snapshot *bindSnap = nullptr;
+	uint64_t snapBindGen = 1u;
+	uint32_t snapBindEpoch = 0u;
+	for (;;) {
+		bindSnap = bindTable_.snapshot();
+		snapBindGen = bindSnap ? bindSnap->gen : 1u;
+		snapBindEpoch = bindSnap ? bindSnap->bindEpoch : 0u;
+		__atomic_store_n(&submitActive_[slot], (snapBindGen << 1) | 1u, __ATOMIC_RELEASE);
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+		if (bindTable_.snapshot() == bindSnap)
+			break;
+	}
 	const uint64_t snapBoGen = __atomic_load_n(&boGen_, __ATOMIC_ACQUIRE);
 	const bool sameUses = (head.flags & TegraGM20BJobSameUses) != 0;
 	if (sameUses) {
@@ -344,7 +405,8 @@ IOReturn AGXDeviceUserClient::runJobUses(const SwitchGpuJobRecord &record, JobSc
 					use.access, use.reserved));
 			rangedUses += bytes != 0;
 			const BindingTable::Entry *binding =
-				addressed ? bindTable_.find(use.handle, bytes ? bytes : 1)
+				addressed ? BindingTable::findIn(bindSnap, use.handle,
+								 bytes ? bytes : 1)
 					  : nullptr;
 			const Bo *bo =
 				addressed ? (binding ? binding->bo : nullptr) : findBo(use.handle);
@@ -428,7 +490,42 @@ IOReturn AGXDeviceUserClient::runJobUses(const SwitchGpuJobRecord &record, JobSc
 	const uint32_t sharedNamed = 0;
 	(void)sharedNamed;
 #endif
-	tgm_views_job_writes(job.written, writtenCount);
+	const bool needViews = tgm_views_job_writes_needed(job.written, writtenCount) != 0;
+	const bool needPreclean =
+		count && switch_gpu_backing_preclean_needed(job.uses, useTotal) != 0;
+	if (needViews || needPreclean) {
+		if (needViews) {
+			for (uint32_t i = 0; i < writtenCount; ++i)
+				if (job.written[i])
+					tgm_coh_hold(job.written[i]);
+		}
+		if (needPreclean) {
+			for (uint32_t i = 0; i < useTotal; ++i)
+				if (job.uses[i].backing)
+					switch_gpu_backing_retain(job.uses[i].backing);
+		}
+		leaveSubmitGateForWait(slot, job, job.setHeld ? set : nullptr);
+		job.setHeld = false;
+		if (needViews) {
+			tgm_views_job_writes(job.written, writtenCount);
+			for (uint32_t i = 0; i < writtenCount; ++i)
+				if (job.written[i])
+					tgm_coherency_put(job.written[i]);
+		}
+		if (needPreclean) {
+			switch_gpu_backing_preclean(job.uses, useTotal);
+			for (uint32_t i = 0; i < useTotal; ++i)
+				if (job.uses[i].backing)
+					switch_gpu_backing_release(job.uses[i].backing);
+		}
+		const IOReturn prep =
+			reenterJobAfterPrepare(slot, chan, head, job, set, bindSnap, snapBindGen,
+					       snapBoGen, siblings, siblingCount, why);
+		if (prep != kIOReturnSuccess)
+			return refuseWrites(prep);
+		if (job.roomRetry)
+			return prep;
+	}
 	job.phases.end(TGM_SUBMIT_RESOLVE);
 	SwitchGpuEventJob *events = job.events;
 	// the job's event waits, then the pack image's word while the image streams in (its programs are read from the
@@ -586,6 +683,7 @@ refresh:
 				(quietEnd ? uint32_t(SWITCH_GPU_SUBMIT_QUIET) : 0u);
 			if (events->released())
 				switch_gpu_chan_event_releases(chan, uint32_t(completion.value));
+			switch_gpu_chan_bind_cap(chan, snapBindEpoch);
 			error = switch_gpu_chan_exec_events_validated(
 				chan, pushes, count, fences, job.dependencies, dependencies,
 				siblings, siblingCount, words, wordCount, &seqno, nullptr,
@@ -624,7 +722,7 @@ refresh:
 		if (error)
 			break;
 		if (set) {
-			if (sets_[head.set - 1] != set ||
+			if (__atomic_load_n(&sets_[head.set - 1], __ATOMIC_ACQUIRE) != set ||
 			    !switch_gpu_set_enter_slot(set, slot, head.set_generation)) {
 				job.roomRetry = true;
 				error = -11;
@@ -633,6 +731,14 @@ refresh:
 			job.setHeld = true;
 		}
 		if (gensChanged) {
+			job.roomRetry = true;
+			error = -11;
+			break;
+		}
+		__atomic_store_n(&submitActive_[slot], (snapBindGen << 1) | 1u, __ATOMIC_RELEASE);
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+		if (bindTable_.snapshot() != bindSnap) {
+			job.useCache.invalidate();
 			job.roomRetry = true;
 			error = -11;
 			break;

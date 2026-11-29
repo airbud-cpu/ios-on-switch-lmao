@@ -161,9 +161,9 @@ int tgm_vm_new(struct tgm_vm **pvm)
 		ret = nvif_vmm_ctor(&tgm_gpu.mmu, "uvmm", NVIF_CLASS_VMM_GM200, RAW, TGM_KERNEL_VA,
 				    TGM_VA_LIMIT - TGM_KERNEL_VA, &args, sizeof(args), &vm->vmm);
 		if (!ret) {
-			struct nvkm_vmm *vmm = nvkm_uvmm_search(
-				(struct nvkm_client *)tgm_gpu.client.object.priv,
-				vm->vmm.object.handle);
+			struct nvkm_vmm *vmm =
+				nvkm_uvmm_search((struct nvkm_client *)tgm_gpu.client.object.priv,
+						 vm->vmm.object.handle);
 
 			if (!IS_ERR_OR_NULL(vmm)) {
 				if (vmm->pd && vmm->pd->pt[0]) {
@@ -241,6 +241,74 @@ static void mmu_invalidate_pdb(u32 pd_inval_addr)
 			nvkm_rd32(device, 0x100c80));
 	}
 	mutex_unlock(&device->mmu->mutex);
+}
+
+int nvxnu_pt_quarantine_ready(void)
+{
+	return __atomic_load_n(&tgm_gpu.stage, __ATOMIC_ACQUIRE) >= 3;
+}
+
+int nvxnu_pt_quarantine_flush(void (*fn)(void *arg, int status), void *arg)
+{
+	return switch_gpu_copy_l2_flush_queued(fn, arg, 1);
+}
+
+void nvxnu_mmu_invalidate_all_locked(void)
+{
+	if (!tgm_gpu.device || !tgm_gpu.device->mmu || !tgm_gpu.device->ltc)
+		return;
+	mmu_invalidate_pdb(0);
+}
+
+void nvxnu_mmu_invalidate_all(void)
+{
+	if (!tgm_gpu.device || !tgm_gpu.device->mmu || !tgm_gpu.device->ltc)
+		return;
+	tgm_gate_enter();
+	mmu_invalidate_pdb(0);
+	gate_leave();
+}
+
+void tgm_ltc_flush(void)
+{
+	if (!tgm_gpu.device || !tgm_gpu.device->ltc)
+		return;
+	tgm_gate_enter();
+	nvkm_ltc_flush(tgm_gpu.device->ltc);
+	gate_leave();
+}
+
+static DEFINE_MUTEX(tgm_tags_work_lock);
+static void *tgm_tags_work;
+
+static void tgm_tags_clear_work(void *arg)
+{
+	(void)arg;
+	if (!tgm_gpu.device || !tgm_gpu.device->fb || !tgm_gpu.device->ltc)
+		return;
+	if (!gate_try())
+		return;
+	nvkm_memory_tags_drain(tgm_gpu.device, nvkm_ltc_tags_clear);
+	gate_leave();
+}
+
+void nvxnu_tags_clear_schedule(void)
+{
+	void *work = __atomic_load_n(&tgm_tags_work, __ATOMIC_ACQUIRE);
+
+	if (!work) {
+		mutex_lock(&tgm_tags_work_lock);
+		work = tgm_tags_work;
+		if (!work) {
+			work = nvxnu_work_alloc_low(tgm_tags_clear_work, NULL);
+			__atomic_store_n(&tgm_tags_work, work, __ATOMIC_RELEASE);
+		}
+		mutex_unlock(&tgm_tags_work_lock);
+	}
+	if (work)
+		nvxnu_work_schedule(work);
+	else
+		tgm_tags_clear_work(NULL);
 }
 
 /* The owner has drained mapping callers and its retirement worker before destroying the VM. */
