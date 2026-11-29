@@ -19,7 +19,7 @@ fn headers_single_source_of_truth_parsed() {
     assert!(owned_method(0x0000));
     assert!(owned_method(0x1C04));
     assert!(!owned_method(0x1C00));
-    assert_eq!(chip_facts(), 0x40000);
+    assert_eq!(chip_facts(), 0x60000);
     assert!(own_states().contains_key("two_plane_cover | f two_plane_load"));
     assert_eq!(color_table_words().len(), 1024);
 
@@ -166,6 +166,7 @@ fn split_record_decode_and_slm_and_stamp() {
         push: vec![],
         push_metadata: false,
         turn_refused: false,
+        amplification_instanced: false,
         raster_ordered: false,
         half_blend_color_word: 0,
         iterated: 0,

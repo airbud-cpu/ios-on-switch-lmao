@@ -356,6 +356,28 @@ pub(crate) fn fetch_free_iterated<'a>(
     None
 }
 
+fn iterated_program_reads_dst(words: &[u32]) -> bool {
+    for &w in words {
+        let op = (w >> 3) & 7;
+        let a = (w >> 9) & 7;
+        let b = (w >> 12) & 15;
+        let c = (w >> 16) & 7;
+        let d = (w >> 19) & 15;
+        let uses_a = op <= 4;
+        let uses_b = op <= 3 || op == 5 || op == 6;
+        let uses_cd = op <= 1;
+        let uses_d = uses_cd || op == 5 || op == 6;
+        if (uses_a && a == 1) || (uses_b && b == 5) || (uses_cd && c == 1) || (uses_d && d == 5) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn iterated_noop_zero_source(it: &IteratedProgram) -> bool {
+    !it.words.is_empty() && iterated_program_reads_dst(&it.words) && it.noop_zero_source
+}
+
 pub(crate) fn emit_iterated_blend(out: &mut Vec<u32>, it: &IteratedProgram, colour: usize, fmt: u32) {
     out.push(hdr(1, 0x1360 + 4 * (colour as u32), 1));
     out.push(1);
@@ -375,7 +397,15 @@ pub(crate) fn emit_iterated_blend(out: &mut Vec<u32>, it: &IteratedProgram, colo
                 &[u32::from(tri[0]), u32::from(tri[1]), u32::from(tri[2])],
             );
         }
-        push_m(out, 0x02F4, 0);
+        push_m(
+            out,
+            ITERATED_BLEND_OPTIMIZATION,
+            if iterated_noop_zero_source(it) {
+                NOOP_SOURCE_RGBA_0000
+            } else {
+                NOOP_NEVER
+            },
+        );
         push_m(out, 0x0DF0, 0);
         push_0inc(out, 0x0DF4, &it.words);
         push_m(out, 0x0DD4, it.words.len() as u32);

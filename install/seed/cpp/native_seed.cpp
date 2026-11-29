@@ -217,6 +217,7 @@ extern "C" switch_seed_status_t switch_seed_native_bucket(const switch_seed_nati
             setErrBuf(err_buf, err_cap, std::string("unsupported kind: ") + opts->kind);
             return SWITCH_SEED_ERR_INVALID_ARG;
         }
+        direct.makeVariants(true);
 
         std::vector<JsonValue> rows;
         std::map<uint64_t, CompiledRender> compiled;

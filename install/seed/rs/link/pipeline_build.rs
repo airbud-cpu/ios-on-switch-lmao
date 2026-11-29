@@ -340,6 +340,7 @@ pub(crate) fn pipeline_of(
         push,
         push_metadata: (flags & 4) != 0,
         turn_refused: (flags & 64) != 0,
+        amplification_instanced: (flags & 128) != 0,
         raster_ordered: (flags & 256) != 0,
         half_blend_color_word,
         iterated: 0,

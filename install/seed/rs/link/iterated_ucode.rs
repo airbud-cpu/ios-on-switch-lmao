@@ -327,6 +327,11 @@ pub struct IteratedProgram {
     pub uniform_slot: u8,
     pub uniform_offset: u16,
     pub uniform_words: u8,
+    pub noop_zero_source: bool,
+}
+
+pub fn default_noop_zero_source(name: &str) -> bool {
+    !matches!(name, "dlc" | "dlc.u" | "sds" | "adc.f16") && !name.ends_with(".x")
 }
 
 pub fn build_program(
@@ -342,8 +347,10 @@ pub fn build_program(
         AlphaMode::Fixed(src, dst) => (ENABLE_RGB, src, dst),
         AlphaMode::Ucode => (ENABLE_RGBA, OGL_ONE, OGL_ZERO),
     };
+    let name = name.into();
+    let noop_zero_source = default_noop_zero_source(&name);
     IteratedProgram {
-        name: name.into(),
+        name,
         words: code.into_iter().map(Insn::encode).collect(),
         enable,
         constants,
@@ -352,6 +359,7 @@ pub fn build_program(
         uniform_slot: 0xFF,
         uniform_offset: 0,
         uniform_words: 0,
+        noop_zero_source,
     }
 }
 

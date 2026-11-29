@@ -168,7 +168,9 @@ struct DirectAsked {
 inline bool directMade(const NmbDirectState *state, void *ctx) noexcept
 {
     DirectAsked &a = *static_cast<DirectAsked *>(ctx);
+#if defined(__cpp_exceptions)
     try {
+#endif
         a.splittable = splitsFragment(*state);
         a.outcome = directRecord(*state, a.compile, a.rules, a.key, a.attributes, a.out, a.why, a.registers, a.split,
                                  a.variants, a.xrSlots, a.stageTextures, a.kindName);
@@ -179,6 +181,7 @@ inline bool directMade(const NmbDirectState *state, void *ctx) noexcept
             for (uint32_t k = 0; k < 2; k++)
                 a.bound->spill[k].assign(d.spill[k], d.spill[k] + d.spillWords[k]);
         }
+#if defined(__cpp_exceptions)
     } catch (const std::exception &e) {
         a.outcome = CompileOutcome::Failed;
         try {
@@ -192,6 +195,7 @@ inline bool directMade(const NmbDirectState *state, void *ctx) noexcept
         } catch (...) {
         }
     }
+#endif
     return true;
 }
 
@@ -206,8 +210,11 @@ struct DirectAskedKernel {
 inline bool directMadeKernel(const NmbDirectKernel *kernel, void *ctx) noexcept
 {
     DirectAskedKernel &a = *static_cast<DirectAskedKernel *>(ctx);
+#if defined(__cpp_exceptions)
     try {
+#endif
         a.outcome = directKernel(*kernel, a.compile, a.key, a.out, a.why);
+#if defined(__cpp_exceptions)
     } catch (const std::exception &e) {
         a.outcome = CompileOutcome::Failed;
         try {
@@ -221,6 +228,7 @@ inline bool directMadeKernel(const NmbDirectKernel *kernel, void *ctx) noexcept
         } catch (...) {
         }
     }
+#endif
     return true;
 }
 

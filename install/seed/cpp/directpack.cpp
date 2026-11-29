@@ -12,6 +12,7 @@
 #include <vector>
 #include "drivers/TegraGM20BMetal/direct_core.h"
 #include "drivers/TegraGM20BMetal/emit.h"
+#include "drivers/TegraGM20BMetal/own_states.h"
 #include "drivers/TegraGM20BMetal/plugin/MetallibSlice.h"
 #include "drivers/TegraGM20BMetal/plugin/TwoPlaneStandIn.h"
 #include "drivers/TegraGM20BMetal/record_parts.h"
@@ -353,6 +354,48 @@ extern "C" switch_seed_status_t switch_seed_directpack(const switch_seed_directp
             if (!w.ok) {
                 setErr(err_buf, err_cap, std::string("directpack write failed: ") + std::strerror(w.err));
                 return SWITCH_SEED_ERR_IO;
+            }
+        }
+
+        if (own) {
+            for (const gm20b::OwnKernel &ok : gm20b::kOwnKernels) {
+                if (isCancelled()) {
+                    setErr(err_buf, err_cap, "cancelled");
+                    return SWITCH_SEED_ERR_CANCELLED;
+                }
+                std::string fnErr;
+                auto fn = store.makeFunction(own, ok.function, "", {}, false, fnErr);
+                if (!fn) {
+                    writeHead(w, "DKRN", ok.key, gm20b::CompileOutcome::Refused,
+                              std::string("no own kernel function ") + ok.function);
+                    kernelsDropped++;
+                    continue;
+                }
+                switch_seed::ComputeDescriptor desc;
+                desc.function = fn;
+                gm20b::KernelDispatchCore ask(ok.threads, {}, false);
+                for (uint32_t slot = 0; slot < ok.textures; ++slot) {
+                    gm20b::BoundTextureDesc td;
+                    td.pixelFormat = ok.formats[slot];
+                    td.textureType = 2;
+                    td.usage = ok.writable[slot] ? 2u : 1u;
+                    td.mipmapLevelCount = 1;
+                    td.arrayLength = 1;
+                    td.sampleCount = 1;
+                    ask.texture(slot, td, false);
+                }
+                gm20b::ComputeRecord rec;
+                std::string kWhy;
+                uint32_t facts[3] = {};
+                const gm20b::CompileOutcome outcome = !switch_seed::kernelFacts(desc, facts, kWhy)
+                                                          ? gm20b::CompileOutcome::Refused
+                                                          : direct.kernel(&desc, ask.dispatch(), ok.key, rec, kWhy);
+                writeKernel(w, ok.key, outcome, kWhy, rec, facts);
+                kernels[uint32_t(outcome)]++;
+                if (!w.ok) {
+                    setErr(err_buf, err_cap, std::string("directpack write failed: ") + std::strerror(w.err));
+                    return SWITCH_SEED_ERR_IO;
+                }
             }
         }
 

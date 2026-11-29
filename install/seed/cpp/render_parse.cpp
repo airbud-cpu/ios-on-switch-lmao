@@ -11,7 +11,10 @@
 namespace switch_seed {
 namespace {
 
+constexpr uint64_t kPixelFormatRGBA8Unorm = 70;
+constexpr uint64_t kPixelFormatRGBA8Unorm_sRGB = 71;
 constexpr uint64_t kPixelFormatBGRA8Unorm = 80;
+constexpr uint64_t kPixelFormatBGRA8Unorm_sRGB = 81;
 constexpr uint64_t kPixelFormatDepth32Float = 252;
 constexpr uint64_t kPixelFormatR32Uint = 53;
 constexpr uint64_t kPixelFormatRGBA16Uint = 113;
@@ -382,6 +385,10 @@ gm20b::ProbeTexturesCore probeTexturesOf(const std::string &line, bool ours)
         return probeTex(kPixelFormatDepth32Float, 4);
     if (ours && line.find("| f stencil_bits_ms_") != std::string::npos)
         return probeTex(kPixelFormatR32Uint, 4);
+    if (ours && line.find("| v resolve_vert | f resolve_rgba8_srgb_4x_rop_frag") != std::string::npos)
+        return probeTex(kPixelFormatRGBA8Unorm_sRGB, 4);
+    if (ours && line.find("| v resolve_vert | f resolve_bgra8_srgb_4x_rop_frag") != std::string::npos)
+        return probeTex(kPixelFormatBGRA8Unorm_sRGB, 4);
     if (ours && line.find("| v resolve_vert | f resolve_") != std::string::npos)
         return probeTex(kPixelFormatBGRA8Unorm, 4);
 
@@ -398,7 +405,7 @@ gm20b::ProbeTexturesCore probeTexturesOf(const std::string &line, bool ours)
                           {"f xr_planes_frag", kPixelFormatRG32Uint, 1},
                           {"f xr_planes_srgb_frag", kPixelFormatRG32Uint, 1},
                           {"f xr_two_planes_frag", kPixelFormatR32Uint, 1},
-                          {"f two_plane_store", kPixelFormatRGBA16Float, 1},
+                          {"f two_plane_store", kPixelFormatRGBA8Unorm, 1},
                           {"f xr_two_planes_srgb_frag", kPixelFormatR32Uint, 1},
                           {"f ycbcr_store_", kPixelFormatRGBA32Float, 1},
                           {"f ycbcr_packed_", kPixelFormatR32Uint, 1},

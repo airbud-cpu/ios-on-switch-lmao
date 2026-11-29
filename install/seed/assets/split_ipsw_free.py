@@ -32,9 +32,11 @@ OS_BUILD = re.compile(r' os=(\S+)')
 COLOR_FIELDS = re.compile(r' c(\d)=(\d+):(\d+(?::\d+){7})(?= |$)')
 
 YCBCR_TARGETS = frozenset(range(500, 549)) - {542} | {588, 589}
+YCBCR_TEN_BIT = frozenset(range(504, 511)) | frozenset(range(524, 531)) | frozenset(range(543, 549))
 YCBCR_STAND_IN = 125
+YCBCR_TEN_BIT_STAND_IN = 115
 STAND_INS = {588: 55, 589: 105}
-FORMAT_STAND_INS = {11: 71, 31: 71, 41: 125, 42: 125, 44: 125, 84: 70, 85: 71, 93: 125}
+FORMAT_STAND_INS = {11: 71, 31: 71, 41: 125, 42: 125, 44: 125, 84: 70, 85: 71, 93: 115}
 HOLDS_ALPHA = frozenset({41, 42, 44, 84, 85})
 ALPHA_ONE_RGB = {8: 1, 9: 0, 10: 0}
 ALPHA_ONE_ALPHA = {8: 1, 9: 0, 10: 1}
@@ -104,7 +106,8 @@ def stand_in(line: str) -> str:
         if fmt in FORMAT_STAND_INS:
             fields = FORMAT_STAND_INS[fmt], match[3] if fmt in HOLDS_ALPHA else alpha_one(match[3])
         else:
-            fields = STAND_INS.get(fmt, YCBCR_STAND_IN), alpha_one(match[3])
+            default_stand_in = YCBCR_TEN_BIT_STAND_IN if fmt in YCBCR_TEN_BIT else YCBCR_STAND_IN
+            fields = STAND_INS.get(fmt, default_stand_in), alpha_one(match[3])
         head = head[: match.start(2)] + f'{fields[0]}:{fields[1]}' + head[match.end(3) :]
     return head + bar + tail
 

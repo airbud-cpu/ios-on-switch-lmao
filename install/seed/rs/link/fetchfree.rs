@@ -144,6 +144,7 @@ pub fn attach(
                 uniform_slot: slot,
                 uniform_offset: offset,
                 uniform_words: words,
+                noop_zero_source: true,
             };
             (rec, (name.to_owned(), Some(slot), Some(offset), Some(words)))
         } else if let Some(prog) = table.get(name) {

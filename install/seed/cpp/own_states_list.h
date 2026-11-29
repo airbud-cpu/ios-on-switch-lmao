@@ -21,10 +21,14 @@ inline void appendOwnStateLines(std::vector<std::string> &lines)
                             "125 | v ycbcr_vert | f ycbcr_load_srgb_frag",
                             "125 | v ycbcr_vert | f ycbcr_load_codes_frag",
                             "125 | v ycbcr_vert | f ycbcr_load_luma_first_frag",
-                            "125 | v ycbcr_vert | f ycbcr_load_packed_converted_frag",
-                            "125 | v ycbcr_vert | f ycbcr_load_packed_srgb_frag",
-                            "125 | v ycbcr_vert | f ycbcr_load_packed_codes10_frag",
-                            "125 | v ycbcr_vert | f ycbcr_load_packed_luma_first_frag",
+                            "115 | v ycbcr_vert | f ycbcr_load_converted_f16_frag",
+                            "115 | v ycbcr_vert | f ycbcr_load_srgb_f16_frag",
+                            "115 | v ycbcr_vert | f ycbcr_load_codes_f16_frag",
+                            "115 | v ycbcr_vert | f ycbcr_load_luma_first_f16_frag",
+                            "115 | v ycbcr_vert | f ycbcr_load_packed_converted_frag",
+                            "115 | v ycbcr_vert | f ycbcr_load_packed_srgb_frag",
+                            "115 | v ycbcr_vert | f ycbcr_load_packed_codes10_frag",
+                            "115 | v ycbcr_vert | f ycbcr_load_packed_luma_first_frag",
                             "10 | v ycbcr_store_vert | f ycbcr_store_luma8_frag",
                             "20 | v ycbcr_store_vert | f ycbcr_store_luma16_frag",
                             "30 | v ycbcr_store_vert | f ycbcr_store_chroma8_frag",
@@ -98,6 +102,8 @@ inline void appendOwnStateLines(std::vector<std::string> &lines)
                             "70 | v resolve_vert | f resolve_rgba8_srgb_4x_frag",
                             "80 | v resolve_vert | f resolve_bgra8_srgb_2x_frag",
                             "80 | v resolve_vert | f resolve_bgra8_srgb_4x_frag",
+                            "71 | v resolve_vert | f resolve_rgba8_srgb_4x_rop_frag",
+                            "81 | v resolve_vert | f resolve_bgra8_srgb_4x_rop_frag",
                             "92 | v resolve_vert | f resolve_rg11b10f_frag",
                             "115 | v resolve_vert | f resolve_rgba16f_frag",
                             "1 | v resolve_vert | f resolve_a8_frag",
@@ -178,7 +184,7 @@ inline void appendOwnStateLines(std::vector<std::string> &lines)
                         o.substr(bar));
     }
     for (const char *out : {"125 | v fmt_vert | f fmt_load_frag",
-                            "125 | v fmt_vert | f fmt_load_rgb9e5_frag",
+                            "115 | v fmt_vert | f fmt_load_rgb9e5_frag",
                             "23 | v fmt_vert | f fmt_store_abgr4_frag",
                             "23 | v fmt_vert | f fmt_store_a1bgr5_frag",
                             "23 | v fmt_vert | f fmt_store_bgra4_frag",
@@ -255,7 +261,7 @@ inline void appendOwnStateLines(std::vector<std::string> &lines)
             lines.push_back(std::string("@O R ok=1 label=raw.own samples=") + samples + " topo=0 ds=" + depth +
                             samples + "_frag");
     for (const char *samples : {"2", "4"})
-        for (const char *out : {"125 | v fmt_vert | f fmt_load_ms", "125 | v fmt_vert | f fmt_load_rgb9e5_ms",
+        for (const char *out : {"125 | v fmt_vert | f fmt_load_ms", "115 | v fmt_vert | f fmt_load_rgb9e5_ms",
                                 "23 | v fmt_vert | f fmt_store_abgr4_ms", "23 | v fmt_vert | f fmt_store_bgra4_ms",
                                 "23 | v fmt_vert | f fmt_store_a1bgr5_ms", "53 | v fmt_vert | f fmt_store_rgb9e5_ms",
                                 "115 | v xr_target_vert | f xr_target_load_bgr10_ms",
@@ -271,9 +277,9 @@ inline void appendOwnStateLines(std::vector<std::string> &lines)
             lines.push_back(std::string("@O R ok=1 label=raw.own samples=") + samples + " topo=0 ds=0/0 c0=" +
                             o.substr(0, bar) + ":15:0:1:0:0:1:0:0" + o.substr(bar) + samples + "_frag");
         }
-    lines.push_back("@O R ok=1 label=raw.own samples=1 topo=0 ds=0/0 c0=125:15:0:1:0:0:1:0:0 | v fmt_vert | f "
+    lines.push_back("@O R ok=1 label=raw.own samples=1 topo=0 ds=0/0 c0=115:15:0:1:0:0:1:0:0 | v fmt_vert | f "
                     "fmt_resolve_rgb9e5_frag");
-    for (const char *out : {"c0=115:15:0:1:0:0:1:0:0 | v two_plane_cover | f two_plane_load",
+    for (const char *out : {"c0=70:15:0:1:0:0:1:0:0 | v two_plane_cover | f two_plane_load",
                             "c0=10:15:0:1:0:0:1:0:0 c1=30:15:0:1:0:0:1:0:0 | v two_plane_cover | f two_plane_store",
                             "c0=53:15:0:1:0:0:1:0:0 c1=13:15:0:1:0:0:1:0:0 | v xr_vert | f xr_planes_split_frag",
                             "c0=53:15:0:1:0:0:1:0:0 c1=13:15:0:1:0:0:1:0:0 | v xr_target_vert | f "

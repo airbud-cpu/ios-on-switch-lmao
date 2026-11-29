@@ -32,6 +32,15 @@ class SplitIpswFreeTest(unittest.TestCase):
         mapped = split_ipsw_free.stand_in(line)
         self.assertIn(' c0=125:15:1:1:0:0:1:1:0 ', mapped)
 
+        ten_bit = (
+            'R ok=1 samples=1 c0=505:15:1:8:9:0:10:8:0 c1=93:15:0:1:0:0:1:0:0 '
+            '| v v_fn lib=/System/Library/PrivateFrameworks/RenderBox.framework/default.metallib '
+            '| f f_fn lib=/System/Library/PrivateFrameworks/RenderBox.framework/default.metallib '
+        )
+        mapped_ten_bit = split_ipsw_free.stand_in(ten_bit)
+        self.assertIn(' c0=115:15:1:1:0:0:1:1:0 ', mapped_ten_bit)
+        self.assertIn(' c1=115:15:0:1:0:0:1:0:0 ', mapped_ten_bit)
+
     def test_own_build_keeps_other_ca_for_names(self) -> None:
         lines = [
             'R ok=1 os=21H461 label=com.apple.coreanimation.A samples=1 | v va | f fa ',

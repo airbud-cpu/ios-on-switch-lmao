@@ -43,10 +43,9 @@ fn clamp_to_alpha(asm: &mut Asm, flags: &str, k_quarter: u32) {
     if flags.contains('u') {
         return;
     }
-    asm.mmadd("PBR", "DST_A", "1-SRC_A", "SRC_A", "1-DST_A");
-    asm.mmadd("PBR", "SRC_A", "DST_A", "PBR", "ONE");
-    asm.min("PBR", "PBR", "ONE");
+    asm.mmadd("PBR", "DST_A", "1-SRC_A", "SRC_A", "ONE");
     if flags.contains('x') {
+        asm.min("PBR", "PBR", "ONE");
         asm.madd_k("PBR", "PBR", "K", "PBR", k_quarter);
     }
     asm.min("T0", "T0", "PBR");
@@ -98,11 +97,10 @@ pub fn separable(name: &str, flags: &str) -> IteratedProgram {
                 }
                 "dif" => {
                     asm.mul("T1", "DST", "SRC_A");
-                    asm.mul("PBR", "SRC", "DST_A");
-                    asm.max("T0", "T1", "PBR");
-                    asm.mul("PBR", "SRC", "DST_A");
-                    asm.min("T1", "T1", "PBR");
-                    asm.sub("T0", "T0", "T1");
+                    asm.mul("T2", "SRC", "DST_A");
+                    asm.max("T0", "T1", "T2");
+                    asm.min("PBR", "T1", "T2");
+                    asm.sub("T0", "T0", "PBR");
                 }
                 "ovl" => {
                     asm.add("PBR", "DST", "DST");
@@ -133,9 +131,10 @@ pub fn separable(name: &str, flags: &str) -> IteratedProgram {
                     asm.max_cc("T0", "T1", "PBR", "GE");
                 }
                 "sbt" => {
-                    asm.mul("T0", "SRC", "DST_A");
-                    asm.mul("PBR", "SRC_A", "DST");
-                    asm.sub("T0", "T0", "PBR");
+                    asm.mmsub("PBR", "DST", "1-SRC_A", "DST", "SRC_A");
+                    asm.add("T0", "PBR", "SRC");
+                    clamp_to_alpha(asm, flags, 1);
+                    return;
                 }
                 "div" => {
                     asm.mul("T1", "SRC", "DST_A");
@@ -165,13 +164,16 @@ pub fn separable(name: &str, flags: &str) -> IteratedProgram {
                     asm.mov_cc("T0", "ZERO", "LT");
                 }
                 "lbn" => {
-                    asm.sub("PBR", "SRC_A", "SRC");
-                    asm.mmsub("T0", "SRC_A", "DST", "PBR", "DST_A");
+                    asm.add("PBR", "SRC", "DST");
+                    asm.mmsub("T0", "PBR", "ONE", "SRC_A", "DST_A");
+                    return;
                 }
                 "llt" => {
-                    asm.add("PBR", "SRC", "SRC");
-                    asm.sub("PBR", "SRC_A", "PBR");
-                    asm.mmsub("T0", "SRC_A", "DST", "PBR", "DST_A");
+                    asm.sub("PBR", "SRC", "SRC_A");
+                    asm.madd("PBR", "PBR", "DST_A", "SRC");
+                    asm.add("T0", "PBR", "DST");
+                    clamp_to_alpha(asm, flags, 1);
+                    return;
                 }
                 "slt" => {
                     asm.add("T1", "SRC", "SRC");
@@ -247,8 +249,7 @@ pub fn sover_by_luma(lighten: bool) -> IteratedProgram {
             asm.mul("T2", "T1", "SRC_A");
             asm.sub("PBR", "ONE", "T2");
             asm.mmadd("T0", "PBR", "DST", "T1", "SRC");
-            asm.sub("PBR", "ONE", "T2");
-            ucode_alpha(asm, "PBR", "DST_A", "T2", "ONE");
+            ucode_alpha(asm, "T2", "1-DST_A", "DST_A", "ONE");
         },
         consts,
         UCODE_ALPHA,

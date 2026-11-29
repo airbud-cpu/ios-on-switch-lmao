@@ -86,6 +86,7 @@ pub struct PipelineRecord {
     pub push: Vec<(u32, u32)>,
     pub push_metadata: bool,
     pub turn_refused: bool,
+    pub amplification_instanced: bool,
     pub raster_ordered: bool,
     pub half_blend_color_word: u16,
     pub iterated: u16,

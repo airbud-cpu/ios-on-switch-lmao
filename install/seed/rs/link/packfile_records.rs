@@ -126,6 +126,9 @@ pub fn pipeline_bytes(
     if rec.turn_refused {
         flags |= 64;
     }
+    if rec.amplification_instanced {
+        flags |= 128;
+    }
     if rec.raster_ordered {
         flags |= 256;
     }
