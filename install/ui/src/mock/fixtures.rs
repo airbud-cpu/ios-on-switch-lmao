@@ -21,8 +21,9 @@ pub fn demo_builds() -> Vec<BuildOption> {
             label: "iPadOS 27.2".to_owned(),
             product: "iPad12,1".to_owned(),
             release_tag: "v0.2.0".to_owned(),
-            download_summary: "~7.8 GiB download · min 16 GiB".to_owned(),
+            download_summary: "~7.8 GiB download · ~24 GiB temp disk space · min 16 GiB card slot".to_owned(),
             min_partition_bytes: 16 * GIB,
+            host_workspace_bytes: 24 * GIB,
             unsupported_reason: None,
         },
         BuildOption {
@@ -30,8 +31,9 @@ pub fn demo_builds() -> Vec<BuildOption> {
             label: "iPadOS 17.7.11".to_owned(),
             product: "iPad7,1".to_owned(),
             release_tag: "v0.2.0".to_owned(),
-            download_summary: "~6.1 GiB download · min 16 GiB".to_owned(),
+            download_summary: "~6.1 GiB download · ~16 GiB temp disk space · min 16 GiB card slot".to_owned(),
             min_partition_bytes: 16 * GIB,
+            host_workspace_bytes: 16 * GIB,
             unsupported_reason: None,
         },
         BuildOption {
@@ -41,6 +43,7 @@ pub fn demo_builds() -> Vec<BuildOption> {
             release_tag: "v0.3.0".to_owned(),
             download_summary: "~8.4 GiB download".to_owned(),
             min_partition_bytes: 16 * GIB,
+            host_workspace_bytes: 26 * GIB,
             unsupported_reason: Some("Requires a newer installer (unknown step kind 'apfs_v3')".to_owned()),
         },
     ]
@@ -50,14 +53,19 @@ pub fn demo_cards(scenario: DemoScenario) -> Vec<CardOption> {
     if scenario == DemoScenario::NoCards {
         return Vec::new();
     }
+    if scenario == DemoScenario::NoHekate {
+        return vec![stock_card_without_hekate("disk4")];
+    }
     let pending = scenario == DemoScenario::PendingJournal;
     vec![
         CardOption {
             id: "disk4".to_owned(),
+            device_path: "/dev/disk4".to_owned(),
             name: "SanDisk Extreme PRO 1TB".to_owned(),
             capacity_bytes: 954 * GIB,
             scheme: "GPT + hybrid MBR".to_owned(),
             layout_summary: "820 GiB FAT32 (410 GiB used) · 64 GiB iOS · 32 GiB emuMMC · 38 GiB L4T".to_owned(),
+            has_hekate: true,
             slot: SlotStatus::ExistingIos {
                 size_bytes: 64 * GIB,
                 partition_index: 10,
@@ -73,7 +81,7 @@ pub fn demo_cards(scenario: DemoScenario) -> Vec<CardOption> {
                 total_card_bytes: 954 * GIB,
                 fat_total_bytes: 820 * GIB,
                 fat_used_bytes: 410 * GIB,
-                other_partitions_bytes: 70 * GIB,
+                other_partitions_bytes: 134 * GIB,
                 relocate_estimate: RelocationEstimate::Samples(vec![
                     (16 * GIB, 512 * MIB),
                     (64 * GIB, 4 * GIB + 256 * MIB),
@@ -85,10 +93,12 @@ pub fn demo_cards(scenario: DemoScenario) -> Vec<CardOption> {
         },
         CardOption {
             id: "disk5".to_owned(),
+            device_path: "/dev/disk5".to_owned(),
             name: "Samsung PRO Plus 256GB".to_owned(),
             capacity_bytes: 238 * GIB,
             scheme: "MBR-only hekate".to_owned(),
             layout_summary: "206 GiB FAT32 (88 GiB used) · 32 GiB emuMMC".to_owned(),
+            has_hekate: true,
             slot: SlotStatus::None,
             pending_journal: None,
             size_constraints: Some(SizeConstraints {
@@ -102,18 +112,45 @@ pub fn demo_cards(scenario: DemoScenario) -> Vec<CardOption> {
             }),
             unusable_reason: None,
         },
+        stock_card_without_hekate("disk6"),
         CardOption {
-            id: "disk6".to_owned(),
+            id: "disk7".to_owned(),
+            device_path: "/dev/disk7".to_owned(),
             name: "Kingston Canvas Go! 128GB".to_owned(),
             capacity_bytes: 119 * GIB,
             scheme: "GPT + hybrid MBR".to_owned(),
             layout_summary: "119 GiB FAT32 (108 GiB used · 11 GiB free)".to_owned(),
+            has_hekate: true,
             slot: SlotStatus::None,
             pending_journal: None,
             size_constraints: None,
-            unusable_reason: Some("Only 11.0 GiB free on FAT32 — at least 16 GiB is required.".to_owned()),
+            unusable_reason: Some("Only 11.0 GiB free on FAT32. At least 16 GiB is required.".to_owned()),
         },
     ]
+}
+
+fn stock_card_without_hekate(id: &str) -> CardOption {
+    CardOption {
+        id: id.to_owned(),
+        device_path: format!("/dev/{id}"),
+        name: "Lexar PLAY 512GB".to_owned(),
+        capacity_bytes: 476 * GIB,
+        scheme: "FAT32".to_owned(),
+        layout_summary: "476 GiB FAT32 (142 GiB used · Nintendo folder only)".to_owned(),
+        has_hekate: false,
+        slot: SlotStatus::None,
+        pending_journal: None,
+        size_constraints: Some(SizeConstraints {
+            min_bytes: 16 * GIB,
+            max_bytes: 280 * GIB,
+            total_card_bytes: 476 * GIB,
+            fat_total_bytes: 476 * GIB,
+            fat_used_bytes: 142 * GIB,
+            other_partitions_bytes: 0,
+            relocate_estimate: RelocationEstimate::Proportional,
+        }),
+        unusable_reason: None,
+    }
 }
 
 pub fn align_down(value: u64, alignment: u64) -> u64 {

@@ -1,287 +1,38 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 pub mod fixtures;
 pub mod sim;
+pub mod types;
 
 pub use fixtures::{
     ALIGN_BYTES, COARSE_STEP_BYTES, DEFAULT_IOS_BYTES, FINE_STEP_BYTES, GIB, KIB, MIB, TIB, align_down, align_up,
     demo_builds, demo_cards, format_bytes, format_duration, format_gib, interpolate_samples, snap_nearest,
 };
 pub use sim::{RunOutcome, SimulatedRun, StageState, StageStatus};
+pub use types::{
+    BuildOption, CardOption, DemoScenario, DiskSegments, GateRejection, HardmodStatus, HostSpaceShortfall, Mode,
+    PendingJournal, RelocationEstimate, SizeConstraints, SlotStatus, SwitchModel, WizardStep,
+};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DemoScenario {
-    Standard,
-    PendingJournal,
-    WriteError,
-    NoCards,
-}
-
-impl DemoScenario {
-    pub const ALL: [DemoScenario; 4] = [
-        DemoScenario::Standard,
-        DemoScenario::PendingJournal,
-        DemoScenario::WriteError,
-        DemoScenario::NoCards,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            DemoScenario::Standard => "Standard",
-            DemoScenario::PendingJournal => "Pending Journal",
-            DemoScenario::WriteError => "Write Error",
-            DemoScenario::NoCards => "No Card",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WizardStep {
-    Setup,
-    Card,
-    Size,
-    Confirm,
-    Progress,
-}
-
-impl WizardStep {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Setup => "Setup",
-            Self::Card => "microSD",
-            Self::Size => "Allocation",
-            Self::Confirm => "Review",
-            Self::Progress => "Install",
-        }
-    }
-
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::Setup => "Set up your microSD",
-            Self::Card => "Choose a microSD card",
-            Self::Size => "Choose a partition size",
-            Self::Confirm => "Review your changes",
-            Self::Progress => "Installation progress",
-        }
-    }
-
-    pub fn subtitle(self) -> &'static str {
-        match self {
-            WizardStep::Setup => "Choose the operation and iPadOS release to stage.",
-            WizardStep::Card => "Select the Nintendo Switch microSD card to prepare.",
-            WizardStep::Size => "Allocate a 16 MiB-aligned APFS container from FAT32 free space.",
-            WizardStep::Confirm => "Verify what stays untouched and confirm the target device.",
-            WizardStep::Progress => "Simulated execution — no disk or network I/O is performed.",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode {
-    PartitionAndInstall,
-    Install,
-    Partition,
-}
-
-impl Mode {
-    pub const ALL: [Mode; 3] = [Mode::PartitionAndInstall, Mode::Install, Mode::Partition];
-
-    pub fn needs_build(self) -> bool {
-        matches!(self, Mode::PartitionAndInstall | Mode::Install)
-    }
-
-    pub fn needs_size(self) -> bool {
-        matches!(self, Mode::PartitionAndInstall | Mode::Partition)
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Mode::PartitionAndInstall => "Partition & Install",
-            Mode::Install => "Install iPadOS",
-            Mode::Partition => "Partition microSD",
-        }
-    }
-
-    pub fn summary(self) -> &'static str {
-        match self {
-            Mode::PartitionAndInstall => {
-                "Shrink Horizon FAT32, carve a 16 MiB-aligned iOS partition, and write iPadOS."
-            }
-            Mode::Install => "Write iPadOS into an existing iOS, iOS-setup, or Linux partition on the card.",
-            Mode::Partition => "Shrink Horizon FAT32 and carve an empty iOS-setup slot without installing yet.",
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BuildOption {
-    pub id: String,
-    pub label: String,
-    pub product: String,
-    pub release_tag: String,
-    pub download_summary: String,
-    pub min_partition_bytes: u64,
-    pub unsupported_reason: Option<String>,
-}
-
-impl BuildOption {
-    pub fn is_supported(&self) -> bool {
-        self.unsupported_reason.is_none()
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SlotStatus {
-    None,
-    ExistingIos { size_bytes: u64, partition_index: u32 },
-}
-
-impl SlotStatus {
-    pub fn label(&self) -> String {
-        match self {
-            SlotStatus::None => "No iOS slot".to_owned(),
-            SlotStatus::ExistingIos {
-                size_bytes,
-                partition_index,
-            } => format!("iOS slot #{partition_index} ({})", format_bytes(*size_bytes)),
-        }
-    }
-
-    pub fn has_slot(&self) -> bool {
-        !matches!(self, SlotStatus::None)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PendingJournal {
-    pub stage: String,
-    pub detail: String,
-    pub progress_pct: u8,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RelocationEstimate {
-    Samples(Vec<(u64, u64)>),
-    Proportional,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SizeConstraints {
-    pub min_bytes: u64,
-    pub max_bytes: u64,
-    pub total_card_bytes: u64,
-    pub fat_total_bytes: u64,
-    pub fat_used_bytes: u64,
-    pub other_partitions_bytes: u64,
-    pub relocate_estimate: RelocationEstimate,
-}
-
-impl SizeConstraints {
-    pub fn estimate_relocation(&self, ios_bytes: u64) -> u64 {
-        match &self.relocate_estimate {
-            RelocationEstimate::Samples(points) => interpolate_samples(points, ios_bytes),
-            RelocationEstimate::Proportional => {
-                if self.fat_total_bytes == 0 || self.fat_used_bytes == 0 {
-                    return 0;
-                }
-                let carved = ios_bytes.min(self.fat_total_bytes) as u128;
-                let est = (self.fat_used_bytes as u128 * carved) / (self.fat_total_bytes as u128);
-                (est as u64).min(self.fat_used_bytes)
-            }
-        }
-    }
-
-    pub fn clamp_aligned(&self, raw: u64) -> u64 {
-        let min = align_up(self.min_bytes, ALIGN_BYTES);
-        let max = align_down(self.max_bytes, ALIGN_BYTES).max(min);
-        snap_nearest(raw, ALIGN_BYTES).clamp(min, max)
-    }
-
-    pub fn default_size(&self) -> u64 {
-        self.clamp_aligned(DEFAULT_IOS_BYTES)
-    }
-
-    pub fn segments(&self, ios_bytes: u64) -> DiskSegments {
-        let ios = self.clamp_aligned(ios_bytes);
-        let relocated = self.estimate_relocation(ios).min(self.fat_used_bytes);
-        let fat_kept = self.fat_used_bytes.saturating_sub(relocated);
-        let new_fat_total = self.fat_total_bytes.saturating_sub(ios);
-        let fat_free = new_fat_total.saturating_sub(self.fat_used_bytes);
-        DiskSegments {
-            fat_kept_bytes: fat_kept,
-            fat_relocated_bytes: relocated,
-            fat_free_bytes: fat_free,
-            ios_new_bytes: ios,
-            other_bytes: self.other_partitions_bytes,
-            total_bytes: self.total_card_bytes.max(1),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DiskSegments {
-    pub fat_kept_bytes: u64,
-    pub fat_relocated_bytes: u64,
-    pub fat_free_bytes: u64,
-    pub ios_new_bytes: u64,
-    pub other_bytes: u64,
-    pub total_bytes: u64,
-}
-
-impl DiskSegments {
-    pub fn remaining_fat_bytes(self) -> u64 {
-        self.fat_kept_bytes
-            .saturating_add(self.fat_relocated_bytes)
-            .saturating_add(self.fat_free_bytes)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CardOption {
-    pub id: String,
-    pub name: String,
-    pub capacity_bytes: u64,
-    pub scheme: String,
-    pub layout_summary: String,
-    pub slot: SlotStatus,
-    pub pending_journal: Option<PendingJournal>,
-    pub size_constraints: Option<SizeConstraints>,
-    pub unusable_reason: Option<String>,
-}
-
-impl CardOption {
-    pub fn usable_for_mode(&self, mode: Mode) -> Result<(), String> {
-        if let Some(reason) = &self.unusable_reason {
-            return Err(reason.clone());
-        }
-        match mode {
-            Mode::Install if !self.slot.has_slot() => {
-                Err("No existing iOS slot on this card — switch to Partition & Install.".to_owned())
-            }
-            Mode::Partition | Mode::PartitionAndInstall if self.size_constraints.is_none() => {
-                Err("Not enough contiguous free space on FAT32 to carve a 16 GiB slot.".to_owned())
-            }
-            _ => Ok(()),
-        }
-    }
-
-    pub fn matches_confirm(&self, typed: &str) -> bool {
-        typed.trim() == self.id
-    }
-}
+const LOW_HOST_SPACE_BYTES: u64 = 8 * GIB + 400 * MIB;
 
 #[derive(Clone, Debug)]
 pub struct WizardState {
     pub scenario: DemoScenario,
     pub step: WizardStep,
+    pub selected_model: Option<SwitchModel>,
+    pub hardmod: Option<HardmodStatus>,
+    pub rejection: Option<GateRejection>,
     pub mode: Mode,
     pub builds: Vec<BuildOption>,
     pub selected_build_id: String,
     pub cards: Vec<CardOption>,
+    pub live_card_ids: Vec<String>,
     pub selected_card_id: Option<String>,
     pub ios_size_bytes: u64,
     pub resume_journal: bool,
     pub confirm_text: String,
-    pub show_logs: bool,
+    pub host_cache_path: String,
+    pub host_available_bytes: Option<u64>,
     pub run: Option<SimulatedRun>,
 }
 
@@ -290,7 +41,7 @@ impl WizardState {
         let builds = demo_builds();
         let cards = demo_cards(scenario);
         let mode = Mode::PartitionAndInstall;
-        let selected_card_id = first_usable_card_id(&cards, mode);
+        let selected_card_id = first_selectable_card_id(&cards);
         let ios_size_bytes = selected_card_id
             .as_deref()
             .and_then(|id| cards.iter().find(|c| c.id == id))
@@ -299,44 +50,127 @@ impl WizardState {
 
         Self {
             scenario,
-            step: WizardStep::Setup,
+            step: WizardStep::Model,
+            selected_model: None,
+            hardmod: None,
+            rejection: None,
             mode,
             builds,
             selected_build_id: "24B119".to_owned(),
             cards,
+            live_card_ids: Vec::new(),
             selected_card_id,
             ios_size_bytes,
             resume_journal: false,
             confirm_text: String::new(),
-            show_logs: false,
+            host_cache_path: String::new(),
+            host_available_bytes: (scenario == DemoScenario::LowHostSpace).then_some(LOW_HOST_SPACE_BYTES),
             run: None,
         }
+    }
+
+    pub fn select_model(&mut self, model: SwitchModel) {
+        self.selected_model = Some(model);
+        self.rejection = None;
+    }
+
+    pub fn select_hardmod(&mut self, status: HardmodStatus) {
+        self.hardmod = Some(status);
+        self.rejection = None;
+    }
+
+    pub fn dismiss_rejection(&mut self) {
+        self.rejection = None;
     }
 
     pub fn set_scenario(&mut self, scenario: DemoScenario) {
         self.scenario = scenario;
         self.cards = demo_cards(scenario);
+        self.live_card_ids.clear();
+        self.rejection = None;
         self.resume_journal = false;
         self.confirm_text.clear();
         self.run = None;
-        self.selected_card_id = first_usable_card_id(&self.cards, self.mode);
+        self.host_available_bytes = (scenario == DemoScenario::LowHostSpace).then_some(LOW_HOST_SPACE_BYTES);
+        self.selected_card_id = first_selectable_card_id(&self.cards);
+        self.sync_mode_for_selected_card();
         self.sync_size_for_selected_card();
         if self.step == WizardStep::Progress {
-            self.step = WizardStep::Setup;
+            self.step = WizardStep::Card;
         }
+    }
+
+    pub fn set_host_space(&mut self, cache_path: String, available_bytes: Option<u64>) {
+        self.host_cache_path = cache_path;
+        self.host_available_bytes = if self.scenario == DemoScenario::LowHostSpace {
+            Some(LOW_HOST_SPACE_BYTES)
+        } else {
+            available_bytes
+        };
+    }
+
+    pub fn required_host_bytes(&self) -> u64 {
+        if self.resume_journal || !self.mode.needs_build() {
+            return 0;
+        }
+        self.selected_build().map_or(0, |b| b.host_workspace_bytes)
+    }
+
+    pub fn host_space_shortfall(&self) -> Option<HostSpaceShortfall> {
+        let required_bytes = self.required_host_bytes();
+        let available_bytes = self.host_available_bytes?;
+        (required_bytes > 0 && available_bytes < required_bytes).then_some(HostSpaceShortfall {
+            required_bytes,
+            available_bytes,
+        })
     }
 
     pub fn insert_demo_cards(&mut self) {
         self.scenario = DemoScenario::Standard;
         self.cards = demo_cards(DemoScenario::Standard);
-        self.selected_card_id = first_usable_card_id(&self.cards, self.mode);
+        self.live_card_ids.clear();
+        self.rejection = None;
+        self.selected_card_id = first_selectable_card_id(&self.cards);
+        self.sync_mode_for_selected_card();
+        self.sync_size_for_selected_card();
+    }
+
+    pub fn sync_live_cards(&mut self, live: Vec<CardOption>) {
+        let mut combined = live;
+        let live_ids: Vec<String> = combined.iter().map(|c| c.id.clone()).collect();
+        let demo = demo_cards(self.scenario)
+            .into_iter()
+            .filter(|c| !live_ids.contains(&c.id));
+        combined.extend(demo);
+
+        self.cards = combined;
+        self.live_card_ids = live_ids;
+
+        if let Some(GateRejection::HekateNotFound { card_id, .. }) = &self.rejection
+            && !self.cards.iter().any(|c| c.id == *card_id)
+        {
+            self.rejection = None;
+        }
+
+        let keep_selected = self.selected_card_id.as_deref().is_some_and(|id| {
+            self.cards
+                .iter()
+                .any(|c| c.id == id && c.selectable_for_picker().is_ok())
+        });
+        if !keep_selected {
+            self.selected_card_id = first_selectable_card_id(&self.cards);
+        }
+        self.sync_mode_for_selected_card();
         self.sync_size_for_selected_card();
     }
 
     pub fn visible_steps(&self) -> Vec<WizardStep> {
-        let mut steps = vec![WizardStep::Setup, WizardStep::Card];
-        if self.mode.needs_size() && !self.resume_journal {
-            steps.push(WizardStep::Size);
+        let mut steps = vec![WizardStep::Model, WizardStep::Hardmod, WizardStep::Card];
+        if !self.resume_journal {
+            steps.push(WizardStep::Setup);
+            if self.mode.needs_size() {
+                steps.push(WizardStep::Size);
+            }
         }
         steps.push(WizardStep::Confirm);
         steps.push(WizardStep::Progress);
@@ -353,30 +187,36 @@ impl WizardState {
     }
 
     pub fn select_mode(&mut self, mode: Mode) {
+        if let Some(card) = self.selected_card()
+            && card.usable_for_mode(mode).is_err()
+        {
+            return;
+        }
         self.mode = mode;
         self.resume_journal = false;
-        if self.selected_card().is_none_or(|c| c.usable_for_mode(mode).is_err()) {
-            self.selected_card_id = first_usable_card_id(&self.cards, mode);
-        }
         self.sync_size_for_selected_card();
     }
 
     pub fn select_card(&mut self, card_id: &str) {
         if let Some(card) = self.cards.iter().find(|c| c.id == card_id)
-            && card.usable_for_mode(self.mode).is_ok()
+            && card.selectable_for_picker().is_ok()
         {
             self.selected_card_id = Some(card.id.clone());
+            self.rejection = None;
             self.resume_journal = false;
             self.confirm_text.clear();
+            self.sync_mode_for_selected_card();
             self.sync_size_for_selected_card();
         }
     }
 
     pub fn choose_resume_journal(&mut self, card_id: &str) {
         if let Some(card) = self.cards.iter().find(|c| c.id == card_id)
+            && card.has_hekate
             && card.pending_journal.is_some()
         {
             self.selected_card_id = Some(card.id.clone());
+            self.rejection = None;
             self.resume_journal = true;
             self.confirm_text.clear();
             self.step = WizardStep::Confirm;
@@ -398,6 +238,20 @@ impl WizardState {
         self.set_ios_size(target);
     }
 
+    pub fn sync_mode_for_selected_card(&mut self) {
+        let Some(card) = self.selected_card() else {
+            return;
+        };
+        if !card.has_hekate {
+            return;
+        }
+        if card.usable_for_mode(self.mode).is_err()
+            && let Some(&fallback) = Mode::ALL.iter().find(|&&m| card.usable_for_mode(m).is_ok())
+        {
+            self.mode = fallback;
+        }
+    }
+
     pub fn sync_size_for_selected_card(&mut self) {
         if let Some(constraints) = self.selected_card().and_then(|c| c.size_constraints.as_ref()) {
             self.ios_size_bytes = constraints.clamp_aligned(self.ios_size_bytes);
@@ -405,17 +259,26 @@ impl WizardState {
     }
 
     pub fn can_advance(&self) -> bool {
+        if self.rejection.is_some() {
+            return false;
+        }
         match self.step {
+            WizardStep::Model => self.selected_model.is_some(),
+            WizardStep::Hardmod => self.hardmod.is_some(),
+            WizardStep::Card => self.selected_card().is_some_and(|c| c.selectable_for_picker().is_ok()),
             WizardStep::Setup => {
-                !self.mode.needs_build() || self.selected_build().is_some_and(BuildOption::is_supported)
+                let mode_ok = self
+                    .selected_card()
+                    .is_some_and(|c| c.usable_for_mode(self.mode).is_ok());
+                let build_ok = !self.mode.needs_build() || self.selected_build().is_some_and(BuildOption::is_supported);
+                mode_ok && build_ok && self.host_space_shortfall().is_none()
             }
-            WizardStep::Card => self
-                .selected_card()
-                .is_some_and(|c| c.usable_for_mode(self.mode).is_ok()),
             WizardStep::Size => self.selected_card().and_then(|c| c.size_constraints.as_ref()).is_some(),
-            WizardStep::Confirm => self
-                .selected_card()
-                .is_some_and(|c| c.matches_confirm(&self.confirm_text)),
+            WizardStep::Confirm => {
+                self.selected_card()
+                    .is_some_and(|c| c.has_hekate && c.matches_confirm(&self.confirm_text))
+                    && self.host_space_shortfall().is_none()
+            }
             WizardStep::Progress => false,
         }
     }
@@ -424,6 +287,43 @@ impl WizardState {
         if !self.can_advance() {
             return;
         }
+
+        match self.step {
+            WizardStep::Model => {
+                let Some(model) = self.selected_model else {
+                    return;
+                };
+                if !model.is_supported() {
+                    self.rejection = Some(GateRejection::UnsupportedModel(model));
+                    return;
+                }
+            }
+            WizardStep::Hardmod => {
+                let Some(status) = self.hardmod else {
+                    return;
+                };
+                if !status.is_supported() {
+                    self.rejection = Some(GateRejection::NotHardmodded);
+                    return;
+                }
+            }
+            WizardStep::Card => {
+                let Some(card) = self.selected_card() else {
+                    return;
+                };
+                if !card.has_hekate {
+                    self.rejection = Some(GateRejection::HekateNotFound {
+                        card_name: card.name.clone(),
+                        card_id: card.id.clone(),
+                        device_path: card.device_path.clone(),
+                    });
+                    return;
+                }
+            }
+            _ => {}
+        }
+
+        self.rejection = None;
         let steps = self.visible_steps();
         if let Some(pos) = steps.iter().position(|s| *s == self.step)
             && let Some(&next) = steps.get(pos + 1)
@@ -439,6 +339,10 @@ impl WizardState {
 
     pub fn prev_step(&mut self) {
         if self.step == WizardStep::Progress {
+            return;
+        }
+        if self.rejection.is_some() {
+            self.rejection = None;
             return;
         }
         let steps = self.visible_steps();
@@ -458,6 +362,7 @@ impl WizardState {
         if let Some(target_idx) = steps.iter().position(|s| *s == target)
             && target_idx < current_idx
         {
+            self.rejection = None;
             self.step = target;
         }
     }
@@ -485,11 +390,13 @@ impl WizardState {
     }
 
     pub fn restart(&mut self) {
-        self.step = WizardStep::Setup;
+        self.step = WizardStep::Model;
+        self.selected_model = None;
+        self.hardmod = None;
+        self.rejection = None;
         self.resume_journal = false;
         self.confirm_text.clear();
         self.run = None;
-        self.show_logs = false;
     }
 
     pub fn preserved_items(&self) -> Vec<String> {
@@ -528,9 +435,9 @@ impl WizardState {
     }
 }
 
-fn first_usable_card_id(cards: &[CardOption], mode: Mode) -> Option<String> {
+fn first_selectable_card_id(cards: &[CardOption]) -> Option<String> {
     cards
         .iter()
-        .find(|c| c.usable_for_mode(mode).is_ok())
+        .find(|c| c.selectable_for_picker().is_ok())
         .map(|c| c.id.clone())
 }
