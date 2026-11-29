@@ -107,6 +107,22 @@ static inline uint64_t switch_sched_clutch_interactivity_delta(uint64_t pending_
     return pending_delta + ((uint64_t)effective_load * thread_quantum);
 }
 
+/*
+ * Keep freshly woken foreground bursts at base_pri until continuous on-core work
+ * reaches two quanta, so periodic UI threads outrank same-bucket CPU hogs.
+ */
+static inline bool switch_sched_clutch_fg_interactive_burst(int bucket, int fg_bucket, uint64_t continuous_computation,
+                                                            uint64_t fg_quantum)
+{
+    if (bucket != fg_bucket || fg_quantum == 0u) {
+        return false;
+    }
+    if (fg_quantum > UINT64_MAX / 2u) {
+        return true;
+    }
+    return continuous_computation < (fg_quantum * 2u);
+}
+
 #ifdef __cplusplus
 }
 #endif

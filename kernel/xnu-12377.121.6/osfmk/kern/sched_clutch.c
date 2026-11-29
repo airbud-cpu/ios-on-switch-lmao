@@ -3217,6 +3217,66 @@ sched_clutch_update_thread_bucket(thread_t thread);
 static void
 sched_clutch_thread_group_recommendation_change(struct thread_group *tg, cluster_type_t new_recommendation);
 
+static uint64_t
+sched_clutch_thread_continuous_computation(thread_t thread)
+{
+	uint64_t computation = thread->computation_metered;
+	processor_t last_proc = thread->last_processor;
+	const bool on_core = (thread == current_thread()) ||
+	    (last_proc != PROCESSOR_NULL &&
+	    os_atomic_load(&last_proc->active_thread, relaxed) == thread &&
+	    thread->quantum_remaining != 0);
+	if (on_core && thread->computation_epoch != 0) {
+		uint64_t now = mach_absolute_time();
+		if (now > thread->computation_epoch) {
+			computation += now - thread->computation_epoch;
+		}
+	}
+	return computation;
+}
+
+static int
+sched_clutch_compute_timeshare_priority(thread_t thread)
+{
+	if (switch_sched_clutch_fg_interactive_burst(
+		    thread->th_sched_bucket, TH_BUCKET_SHARE_FG,
+		    sched_clutch_thread_continuous_computation(thread),
+		    sched_clutch_thread_quantum[TH_BUCKET_SHARE_FG])) {
+		return MAX(MINPRI_USER, MIN(MAXPRI_KERNEL, thread->base_pri));
+	}
+	return sched_compute_timeshare_priority(thread);
+}
+
+static boolean_t
+sched_clutch_can_update_priority(thread_t thread)
+{
+	if (can_update_priority(thread)) {
+		return TRUE;
+	}
+	return (thread != current_thread() &&
+	       thread->quantum_remaining == 0 &&
+	       thread->computation_metered == 0 &&
+	       thread_get_runq(thread) == PROCESSOR_NULL &&
+	       (thread->state & TH_RUN) != 0 &&
+	       thread->sched_mode == TH_MODE_TIMESHARE &&
+	       !(thread->sched_flags & TH_SFLAG_DEPRESSED_MASK) &&
+	       thread->sched_pri < thread->base_pri &&
+	       switch_sched_clutch_fg_interactive_burst(
+		       thread->th_sched_bucket, TH_BUCKET_SHARE_FG,
+		       thread->computation_metered,
+		       sched_clutch_thread_quantum[TH_BUCKET_SHARE_FG])) ? TRUE : FALSE;
+}
+
+static void
+sched_clutch_update_priority(thread_t thread)
+{
+	if (can_update_priority(thread)) {
+		update_priority(thread);
+	} else if (thread->sched_mode == TH_MODE_TIMESHARE) {
+		thread_recompute_sched_pri(thread, SETPRI_LAZY);
+	}
+}
+
 #endif /* !SCHED_TEST_HARNESS */
 
 const struct sched_dispatch_table sched_clutch_dispatch = {
@@ -3255,12 +3315,12 @@ const struct sched_dispatch_table sched_clutch_dispatch = {
 
 #if !SCHED_TEST_HARNESS
 	.maintenance_continuation                       = sched_timeshare_maintenance_continue,
-	.compute_timeshare_priority                     = sched_compute_timeshare_priority,
+	.compute_timeshare_priority                     = sched_clutch_compute_timeshare_priority,
 	.choose_node                                    = sched_choose_node,
 	.choose_processor                               = choose_processor,
 	.processor_queue_shutdown                       = sched_clutch_processor_queue_shutdown,
-	.can_update_priority                            = can_update_priority,
-	.update_priority                                = update_priority,
+	.can_update_priority                            = sched_clutch_can_update_priority,
+	.update_priority                                = sched_clutch_update_priority,
 	.lightweight_update_priority                    = lightweight_update_priority,
 	.quantum_expire                                 = sched_default_quantum_expire,
 	.processor_runq_stats_count_sum                 = sched_clutch_runq_stats_count_sum,

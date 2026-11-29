@@ -125,6 +125,32 @@ TEST(SwitchUiCriticalTg, ClutchAgeoutLoadCapsInteractivityDeltaUnderBootStorm)
     EXPECT_LE(switch_sched_clutch_interactivity_delta(75000, 6000, 95, 4), 200000u);
 }
 
+TEST(SwitchUiCriticalTg, FgInteractiveBurstProtectsShortWakeupsAndExpiresOnHogs)
+{
+    constexpr int kFixpri = 0;
+    constexpr int kFg = 1;
+    constexpr int kIn = 2;
+    constexpr int kDf = 3;
+    constexpr int kUt = 4;
+    constexpr int kBg = 5;
+    constexpr uint64_t kFgQuantum = 192000u;  // 10 ms at 19.2 MHz
+
+    EXPECT_TRUE(switch_sched_clutch_fg_interactive_burst(kFg, kFg, 0u, kFgQuantum));
+    EXPECT_TRUE(switch_sched_clutch_fg_interactive_burst(kFg, kFg, 136320u, kFgQuantum));  // 7.1 ms frame
+    EXPECT_TRUE(switch_sched_clutch_fg_interactive_burst(kFg, kFg, kFgQuantum, kFgQuantum));
+    EXPECT_TRUE(switch_sched_clutch_fg_interactive_burst(kFg, kFg, 2u * kFgQuantum - 1u, kFgQuantum));
+
+    EXPECT_FALSE(switch_sched_clutch_fg_interactive_burst(kFg, kFg, 2u * kFgQuantum, kFgQuantum));
+    EXPECT_FALSE(switch_sched_clutch_fg_interactive_burst(kFg, kFg, 10u * kFgQuantum, kFgQuantum));
+
+    for (const int other : {kFixpri, kIn, kDf, kUt, kBg}) {
+        EXPECT_FALSE(switch_sched_clutch_fg_interactive_burst(other, kFg, 0u, kFgQuantum));
+    }
+
+    EXPECT_FALSE(switch_sched_clutch_fg_interactive_burst(kFg, kFg, 0u, 0u));
+    EXPECT_TRUE(switch_sched_clutch_fg_interactive_burst(kFg, kFg, UINT64_MAX - 1u, (UINT64_MAX / 2u) + 1u));
+}
+
 TEST(SwitchUiCriticalTg, BothXnuTreesWireThreadGroupWorkIntervalAndExecHooks)
 {
     for (const char *tree : {"../xnu-10063.141.1", "../xnu-12377.121.6"}) {
@@ -154,6 +180,11 @@ TEST(SwitchUiCriticalTg, BothXnuTreesWireThreadGroupWorkIntervalAndExecHooks)
         EXPECT_TRUE(CodeText(clutch).has("#include <switch/ui_critical_tg.h>"));
         EXPECT_NE(clutch.find("switch_sched_clutch_interactivity_delta("), std::string::npos);
         EXPECT_NE(clutch.find("switch_ui_critical_interactivity_floor("), std::string::npos);
+        EXPECT_NE(clutch.find("switch_sched_clutch_fg_interactive_burst("), std::string::npos);
+        const CodeText dispatch(Block(clutch, "const struct sched_dispatch_table sched_clutch_dispatch ="));
+        EXPECT_TRUE(dispatch.has("sched_clutch_compute_timeshare_priority"));
+        EXPECT_TRUE(dispatch.has("sched_clutch_can_update_priority"));
+        EXPECT_TRUE(dispatch.has("sched_clutch_update_priority"));
         const size_t first_ageout = clutch.find("switch_sched_clutch_interactivity_delta(");
         EXPECT_NE(clutch.find("switch_sched_clutch_interactivity_delta(", first_ageout + 1), std::string::npos);
     }
