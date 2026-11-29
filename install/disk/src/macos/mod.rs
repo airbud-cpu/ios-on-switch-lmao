@@ -10,6 +10,7 @@ mod device;
 mod iokit;
 mod list;
 mod mounts;
+mod watch;
 
 #[cfg(all(test, feature = "device-tests"))]
 mod device_tests;
@@ -22,6 +23,7 @@ use std::time::Duration;
 pub(crate) use arbitration::Arbiter;
 pub(crate) use device::flush;
 pub(crate) use list::list;
+pub(crate) use watch::{Watcher, watch};
 
 use crate::OpenOptions;
 use crate::error::{Error, Result};

@@ -4,6 +4,7 @@
 //! which release and eject do after the last write.
 mod ffi;
 mod list;
+mod watch;
 
 use std::fs::{File, OpenOptions as FsOpenOptions};
 use std::io;
@@ -22,6 +23,7 @@ use windows_sys::Win32::System::Ioctl::{
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 pub(crate) use list::list;
+pub(crate) use watch::{Watcher, watch};
 
 use crate::OpenOptions;
 use crate::error::{Error, Result};

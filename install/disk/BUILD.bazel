@@ -18,6 +18,7 @@ rust_library(
     srcs = glob(["src/**/*.rs"]),
     crate_root = "src/lib.rs",
     deps = [
+        "@installer_crates//:fs4",
         "@installer_crates//:thiserror",
     ] + select({
         "@platforms//os:linux": [

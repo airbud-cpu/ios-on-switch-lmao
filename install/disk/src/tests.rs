@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use std::path::{Path, PathBuf};
 
+use crate::WatchEvent;
 use crate::align::{AlignedBuf, Piece, Split, align_down, align_up, split};
 use crate::model::{Bus, Disk, Partition, Volume};
+use crate::parse::uevent::parse_uevent;
 use crate::policy::{Refusal, is_linux_system_mount, is_macos_system_mount};
 
 fn piece(offset: u64, data: std::ops::Range<usize>) -> Option<Piece> {
@@ -196,4 +198,50 @@ fn system_mounts() {
     assert!(is_linux_system_mount(Path::new("/boot/efi")));
     assert!(is_linux_system_mount(Path::new("[SWAP]")));
     assert!(!is_linux_system_mount(Path::new("/media/me/SWITCH SD")));
+}
+
+#[test]
+fn uevent_parser_filters_block_events() {
+    let add = b"add@/devices/pci0/sdb\0ACTION=add\0SUBSYSTEM=block\0DEVNAME=sdb\0";
+    assert_eq!(parse_uevent(add), Some(WatchEvent::Appeared(Some("sdb".to_owned()))));
+
+    let remove = b"remove@/devices/pci0/sdb\0ACTION=remove\0SUBSYSTEM=block\0DEVNAME=sdb\0";
+    assert_eq!(
+        parse_uevent(remove),
+        Some(WatchEvent::Disappeared(Some("sdb".to_owned())))
+    );
+
+    let change = b"change@/devices/pci0/mmcblk0\0ACTION=change\0SUBSYSTEM=block\0DEVNAME=mmcblk0\0";
+    assert_eq!(
+        parse_uevent(change),
+        Some(WatchEvent::Changed(Some("mmcblk0".to_owned())))
+    );
+
+    let usb_only = b"add@/devices/usb1\0ACTION=add\0SUBSYSTEM=usb\0DEVNAME=bus/usb/001/002\0";
+    assert_eq!(parse_uevent(usb_only), None);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_watcher_starts_and_drops_cleanly() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let watcher = crate::watch(move |ev| {
+        let _ = tx.send(ev);
+    })
+    .expect("start DiskArbitration watcher");
+    let first = rx
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("DiskArbitration announces existing disks on registration");
+    assert!(matches!(first, WatchEvent::Appeared(_)));
+    drop(watcher);
+}
+
+#[test]
+fn available_space_queries_existing_and_nested_missing_paths() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let direct = crate::available_space(dir.path()).expect("free space on tempdir");
+    let nested =
+        crate::available_space(&dir.path().join("does-not-exist/yet/cache")).expect("free space via existing ancestor");
+    assert!(direct > 0);
+    assert!(nested > 0);
 }

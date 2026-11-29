@@ -4,6 +4,9 @@
 //! through udisks otherwise. After the close the partition table is read again and the desktop's automounter
 //! mounts what it wants.
 mod udisks;
+mod watch;
+
+pub(crate) use watch::{Watcher, watch};
 
 use std::collections::HashSet;
 use std::ffi::CString;

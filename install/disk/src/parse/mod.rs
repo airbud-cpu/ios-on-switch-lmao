@@ -7,6 +7,8 @@ pub mod mounts;
 pub mod storage;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod sysfs;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub mod uevent;
 
 #[cfg(test)]
 mod storage_tests;

@@ -7,6 +7,7 @@ mod model;
 mod parse;
 mod policy;
 mod raw;
+mod space;
 mod writer;
 
 #[cfg(target_os = "linux")]
@@ -31,6 +32,7 @@ pub use error::{Error, Result};
 pub use model::{Bus, Disk, Partition, Volume};
 pub use policy::Refusal;
 pub use raw::RawDisk;
+pub use space::available_space;
 pub use writer::Writer;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -53,6 +55,29 @@ pub struct OpenOptions {
 /// Every whole disk, internal ones included; [`Disk::refusal`] says which can't be picked.
 pub fn list() -> Result<Vec<Disk>> {
     platform::list()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WatchEvent {
+    Appeared(Option<String>),
+    Disappeared(Option<String>),
+    Changed(Option<String>),
+}
+
+/// Active OS disk-change subscription. Dropping it unregisters the native callback and waits
+/// for any in-flight delivery to finish.
+pub struct Watcher {
+    _inner: platform::Watcher,
+}
+
+/// Subscribes to native OS block-device arrival, removal, and change events without polling.
+pub fn watch<F>(on_event: F) -> Result<Watcher>
+where
+    F: Fn(WatchEvent) + Send + Sync + 'static,
+{
+    Ok(Watcher {
+        _inner: platform::watch(Box::new(on_event))?,
+    })
 }
 
 /// Opens `disk` for writing. The disk is looked up again first: one removed or replaced since it was listed, or one
