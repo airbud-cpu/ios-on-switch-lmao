@@ -1,27 +1,54 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use clap::Parser;
+use serde_json::Value;
 use switch_card::{APFS_TYPE, BASIC_DATA_TYPE, ENTRY_BYTES, Entry, SECTOR};
 use switch_catalog::Catalog;
 use switch_disk::{Bus, Disk, Partition};
-use switch_engine::{
-    CardProbe, EngineEvent, EngineStep, Mode, ProbeJournal, ProbeSize, ProbeSlot, StepOutcome, TargetSpec,
-};
 use switch_installer_lib::{
-    Cli, CliMode, DiscoveredCard, GuardError, catalog_to_build_options, disk_confirm_token, disk_to_card_option,
-    engine_event_to_tui, execute, format_dry_run, image_to_card_option, parse_size_bytes, validate_non_interactive,
+    Cli, CliMode, EXIT_CONFLICT, EXIT_NOT_FOUND, EXIT_OK, EXIT_PERMISSION, EXIT_USAGE, GuardError, SKILL_MD,
+    parse_size_bytes, run_with_argv_io, validate_non_interactive,
 };
-use switch_tui::{ProgressEvent, SlotStatus, StepStatus};
+use switch_ipc::IpcServer;
+use switch_session::{
+    BackendError, BackendRunEvent, BuildOption, CardOption, GIB, HostSpaceInfo, InstallerBackend, InstallerController,
+    LocalOverrides, RelocationEstimate, RunOutcome, RunStartRequest, SizeConstraints, SlotStatus,
+    compute_card_fingerprint, disk_confirm_token,
+};
+use switch_session_live::{catalog_to_build_options, probe_disk_card, probe_image_card};
 use tempfile::TempDir;
 
-const GIB: u64 = 1024 * 1024 * 1024;
 const MIB: u64 = 1024 * 1024;
 
-fn sample_catalog_json() -> serde_json::Value {
+fn invoke(argv: &[&str]) -> (u8, String, String) {
+    invoke_tty(argv, false, false)
+}
+
+fn invoke_tty(argv: &[&str], stdin_tty: bool, stdout_tty: bool) -> (u8, String, String) {
+    let args: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_with_argv_io(args, stdin_tty, stdout_tty, &mut out, &mut err);
+    (
+        code,
+        String::from_utf8(out).expect("stdout utf-8"),
+        String::from_utf8(err).expect("stderr utf-8"),
+    )
+}
+
+fn invoke_json(argv: &[&str]) -> (u8, Value, String) {
+    let (code, stdout, stderr) = invoke(argv);
+    let parsed: Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("expected JSON envelope on stdout ({e}), got:\nstdout={stdout}\nstderr={stderr}"));
+    (code, parsed, stderr)
+}
+
+fn sample_catalog_json() -> Value {
     let dummy32 = "00".repeat(32);
     let dummy48 = "00".repeat(48);
     let disk_m = |size: u64| {
@@ -147,7 +174,7 @@ fn sample_disk(path: &str, model: &str) -> Disk {
 #[test]
 fn cli_parsing_and_size_units() {
     let cli = Cli::try_parse_from([
-        "switch_installer",
+        "switch-ios-installer",
         "--mode",
         "partition+install",
         "--build",
@@ -160,11 +187,11 @@ fn cli_parsing_and_size_units() {
         "--no-eject",
     ])
     .unwrap();
-    assert_eq!(cli.mode, Some(CliMode::PartitionAndInstall));
-    assert_eq!(cli.build.as_deref(), Some("24B119"));
-    assert_eq!(cli.ios_size, Some(64 * GIB));
-    assert!(cli.yes);
-    assert!(cli.no_eject);
+    assert_eq!(cli.legacy.mode, Some(CliMode::PartitionAndInstall));
+    assert_eq!(cli.legacy.build.as_deref(), Some("24B119"));
+    assert_eq!(cli.legacy.ios_size, Some(64 * GIB));
+    assert!(cli.legacy.yes);
+    assert!(cli.legacy.no_eject);
     assert!(!cli.should_use_tui(true));
 
     assert_eq!(parse_size_bytes("64G").unwrap(), 64 * GIB);
@@ -178,33 +205,33 @@ fn cli_parsing_and_size_units() {
 
 #[test]
 fn non_interactive_destructive_guards() {
-    let missing_mode = Cli::try_parse_from(["switch_installer", "--card", "disk4", "--yes"]).unwrap();
+    let missing_mode = Cli::try_parse_from(["switch-ios-installer", "--card", "disk4", "--yes"]).unwrap();
     assert_eq!(
         validate_non_interactive(&missing_mode, Some("disk4"), true),
         Err(GuardError::MissingMode)
     );
 
-    let missing_target = Cli::try_parse_from(["switch_installer", "--mode", "install", "--yes"]).unwrap();
+    let missing_target = Cli::try_parse_from(["switch-ios-installer", "--mode", "install", "--yes"]).unwrap();
     assert_eq!(
         validate_non_interactive(&missing_target, None, true),
         Err(GuardError::MissingTarget)
     );
 
-    let no_yes = Cli::try_parse_from(["switch_installer", "--mode", "install", "--card", "disk4"]).unwrap();
+    let no_yes = Cli::try_parse_from(["switch-ios-installer", "--mode", "install", "--card", "disk4"]).unwrap();
     assert!(matches!(
         validate_non_interactive(&no_yes, Some("disk4"), true),
         Err(GuardError::MissingConfirmation { .. })
     ));
 
     let no_confirm =
-        Cli::try_parse_from(["switch_installer", "--mode", "install", "--card", "disk4", "--yes"]).unwrap();
+        Cli::try_parse_from(["switch-ios-installer", "--mode", "install", "--card", "disk4", "--yes"]).unwrap();
     assert!(matches!(
         validate_non_interactive(&no_confirm, Some("disk4"), true),
         Err(GuardError::MissingConfirmation { .. })
     ));
 
     let wrong_confirm = Cli::try_parse_from([
-        "switch_installer",
+        "switch-ios-installer",
         "--mode",
         "install",
         "--card",
@@ -220,7 +247,7 @@ fn non_interactive_destructive_guards() {
     ));
 
     let ok_real_card = Cli::try_parse_from([
-        "switch_installer",
+        "switch-ios-installer",
         "--mode",
         "install",
         "--card",
@@ -232,11 +259,11 @@ fn non_interactive_destructive_guards() {
     .unwrap();
     assert_eq!(
         validate_non_interactive(&ok_real_card, Some("disk4"), true),
-        Ok(Mode::Install)
+        Ok(switch_engine::Mode::Install)
     );
 
     let ok_image = Cli::try_parse_from([
-        "switch_installer",
+        "switch-ios-installer",
         "--mode",
         "partition+install",
         "--image",
@@ -247,11 +274,11 @@ fn non_interactive_destructive_guards() {
     .unwrap();
     assert_eq!(
         validate_non_interactive(&ok_image, None, true),
-        Ok(Mode::PartitionAndInstall)
+        Ok(switch_engine::Mode::PartitionAndInstall)
     );
 
     let bad_align = Cli::try_parse_from([
-        "switch_installer",
+        "switch-ios-installer",
         "--mode",
         "partition",
         "--image",
@@ -274,126 +301,656 @@ fn build_options_dim_unsupported_catalog_records_with_reason() {
 
     assert_eq!(options[0].id, "24B119");
     assert!(options[0].is_supported());
-    assert!(options[0].min_partition_bytes.unwrap() >= 16 * GIB);
+    assert!(options[0].min_partition_bytes >= 16 * GIB);
 
     assert_eq!(options[1].id, "25A999");
     assert!(!options[1].is_supported());
-    assert!(options[1].min_partition_bytes.is_none());
     let reason = options[1].unsupported_reason.as_deref().unwrap();
     assert!(reason.contains("fileset_v2") || reason.contains("future_step"));
 }
 
 #[test]
-fn card_option_mapping_confirm_tokens_slots_and_journals() {
-    assert_eq!(disk_confirm_token(&sample_disk("/dev/disk4", "SD")), "disk4");
-    assert_eq!(disk_confirm_token(&sample_disk("/dev/sdb", "SD")), "sdb");
-    assert_eq!(
-        disk_confirm_token(&sample_disk(r"\\.\PhysicalDrive2", "SD")),
-        "PhysicalDrive2"
-    );
+fn card_option_mapping_confirm_tokens_and_slots() {
+    assert_eq!(disk_confirm_token(Path::new("/dev/disk4")), "disk4");
+    assert_eq!(disk_confirm_token(Path::new("/dev/sdb")), "sdb");
+    assert_eq!(disk_confirm_token(Path::new(r"\\.\PhysicalDrive2")), "PhysicalDrive2");
 
     let disk = sample_disk("/dev/disk4", "SanDisk 256GB");
-    let inferred = disk_to_card_option(&disk, None);
-    assert_eq!(inferred.confirm_token, "disk4");
+    let card = probe_disk_card(&disk);
+    assert_eq!(card.id, "disk4");
     assert!(matches!(
-        inferred.slot,
+        card.slot,
         SlotStatus::ExistingIos { size_bytes, .. } if size_bytes == 64 * GIB
     ));
-    assert!(inferred.size_constraints.is_some());
+    assert!(card.size_constraints.is_some());
 
-    let probe = CardProbe {
-        capacity_bytes: 256 * GIB,
-        mbr_only: false,
-        layout_summary: "Interrupted partition journal".to_owned(),
-        slot: ProbeSlot::None,
-        pending_journal: Some(ProbeJournal {
-            stage: "Relocating FAT32 tail clusters".to_owned(),
-            detail: "Carving 64 GiB iOS-setup".to_owned(),
-            entry_index: 1,
-            ios_bytes: 64 * GIB,
-        }),
-        size: Some(ProbeSize {
-            min_bytes: 16 * GIB,
-            max_bytes: 120 * GIB,
-            default_bytes: 64 * GIB,
-            total_card_bytes: 256 * GIB,
-            fat_total_bytes: 200 * GIB,
-            fat_used_bytes: 80 * GIB,
-            other_partitions_bytes: 32 * GIB,
-        }),
-        has_boot_volume: true,
-        unusable_reason: None,
-    };
-    let card_opt = disk_to_card_option(&disk, Some(&probe));
-    assert_eq!(
-        card_opt.pending_journal.as_ref().unwrap().stage,
-        "Relocating FAT32 tail clusters"
-    );
-    assert_eq!(card_opt.size_constraints.as_ref().unwrap().max_bytes, 120 * GIB);
-
-    let img_opt = image_to_card_option(Path::new("/tmp/mycard.img"), &probe);
-    assert_eq!(img_opt.confirm_token, "mycard.img");
-    assert!(img_opt.pending_journal.is_some());
+    let tmp = TempDir::new().unwrap();
+    let img = tmp.path().join("mycard.img");
+    write_minimal_gpt_image(&img, 400_000);
+    let img_card = probe_image_card(&img, 0).unwrap();
+    assert_eq!(img_card.id, "mycard.img");
+    assert!(img_card.is_image_file);
+    assert!(matches!(img_card.slot, SlotStatus::ExistingIos { .. }));
 }
 
 #[test]
-fn dry_run_validates_image_and_catalog_without_mutating() {
+fn describe_json_introspects_commands_and_exit_codes() {
+    let (code, env, stderr) = invoke_json(&["/opt/switch/switch-ios-installer", "describe", "--json"]);
+    assert_eq!(code, EXIT_OK);
+    assert!(stderr.is_empty());
+    assert_eq!(env["ok"], true);
+    assert_eq!(env["meta"]["schema_version"], 1);
+    assert_eq!(env["data"]["binary"], "/opt/switch/switch-ios-installer");
+    assert_eq!(env["data"]["exit_codes"].as_array().unwrap().len(), 8);
+
+    let names: Vec<&str> = env["data"]["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
+    for expected in [
+        "version",
+        "describe",
+        "doctor",
+        "cards",
+        "builds",
+        "plan",
+        "install",
+        "partition",
+        "resume",
+        "verify",
+        "status",
+        "wait",
+        "gui",
+        "tui",
+        "session",
+        "skill",
+        "update",
+    ] {
+        assert!(names.contains(&expected), "describe missing command {expected}");
+    }
+    assert!(
+        !names.contains(&"__run-worker"),
+        "hidden worker must not leak into describe"
+    );
+
+    let (code2, env2, _) = invoke_json(&["switch-ios-installer", "describe", "install", "--json"]);
+    assert_eq!(code2, EXIT_OK);
+    assert_eq!(env2["data"]["command"]["risk"], "write_disk");
+    assert_eq!(env2["data"]["command"]["supports_dry_run"], true);
+
+    let (code3, env3, _) = invoke_json(&["switch-ios-installer", "describe", "instal", "--json"]);
+    assert_eq!(code3, EXIT_NOT_FOUND);
+    assert_eq!(env3["error"]["code"], "command_not_found");
+    assert_eq!(env3["error"]["context"]["did_you_mean"], "install");
+}
+
+#[test]
+fn pre_parse_json_usage_errors_return_exit_2_and_did_you_mean() {
+    let (code, env, stderr) = invoke_json(&["/usr/local/bin/switch-ios-installer", "cardss", "--json"]);
+    assert_eq!(code, EXIT_USAGE);
+    assert!(stderr.is_empty());
+    assert_eq!(env["ok"], false);
+    assert!(env["data"].is_null());
+    assert_eq!(env["error"]["code"], "usage_error");
+    assert_eq!(env["error"]["context"]["did_you_mean"], "cards");
+    let next = env["error"]["next_commands"].as_array().unwrap();
+    assert!(
+        next.iter()
+            .any(|c| c.as_str().unwrap().starts_with("/usr/local/bin/switch-ios-installer"))
+    );
+
+    let (code2, env2, stderr2) = invoke_json(&["switch-ios-installer", "cards", "list", "--limt", "5", "--json"]);
+    assert_eq!(code2, EXIT_USAGE);
+    assert!(stderr2.is_empty());
+    assert_eq!(env2["error"]["code"], "usage_error");
+    assert_eq!(env2["error"]["context"]["did_you_mean"], "--limit");
+
+    let (code3, env3, _) = invoke_json(&["switch-ios-installer", "version", "--ios-size", "64G", "--json"]);
+    assert_eq!(code3, EXIT_USAGE);
+    assert_eq!(env3["error"]["code"], "usage_error");
+
+    let (code4, env4, _) = invoke_json(&["/opt/bin/switch-ios-installer", "--json"]);
+    assert_eq!(code4, EXIT_USAGE);
+    assert_eq!(env4["error"]["code"], "usage_error");
+    assert!(
+        env4["error"]["next_commands"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("/opt/bin/switch-ios-installer")
+    );
+
+    let (help_code, help_out, _) = invoke(&["switch-ios-installer", "--help"]);
+    assert_eq!(help_code, EXIT_OK);
+    assert!(help_out.contains("switch-ios-installer"));
+
+    let (ver_code, ver_out, _) = invoke(&["switch-ios-installer", "--version"]);
+    assert_eq!(ver_code, EXIT_OK);
+    assert!(ver_out.contains("0.1.0"));
+}
+
+#[test]
+fn fields_projection_and_limit_control_output_size() {
+    let tmp = TempDir::new().unwrap();
+    let cat_path = tmp.path().join("catalog.json");
+    fs::write(&cat_path, serde_json::to_vec(&sample_catalog_json()).unwrap()).unwrap();
+
+    let (code, env, stderr) = invoke_json(&[
+        "switch-ios-installer",
+        "builds",
+        "list",
+        "--catalog",
+        cat_path.to_str().unwrap(),
+        "--limit",
+        "1",
+        "--fields",
+        "id,label",
+        "--json",
+    ]);
+    assert_eq!(code, EXIT_OK);
+    assert!(stderr.is_empty());
+    assert_eq!(env["data"]["total"], 2);
+    assert_eq!(env["data"]["returned"], 1);
+    assert_eq!(env["data"]["truncated"], true);
+
+    let builds = env["data"]["builds"].as_array().unwrap();
+    assert_eq!(builds.len(), 1);
+    let obj = builds[0].as_object().unwrap();
+    assert_eq!(obj.len(), 2);
+    assert_eq!(obj["id"], "24B119");
+    assert_eq!(obj["label"], "iPadOS 27.2");
+}
+
+#[test]
+fn path_traversal_rejected_with_exit_2() {
+    let (c1, e1, _) = invoke_json(&[
+        "switch-ios-installer",
+        "cards",
+        "list",
+        "--image",
+        "../etc/passwd",
+        "--json",
+    ]);
+    assert_eq!(c1, EXIT_USAGE);
+    assert_eq!(e1["error"]["code"], "invalid_path");
+
+    let (c2, e2, _) = invoke_json(&[
+        "switch-ios-installer",
+        "plan",
+        "--image",
+        "/tmp/../secret.img",
+        "--json",
+    ]);
+    assert_eq!(c2, EXIT_USAGE);
+    assert_eq!(e2["error"]["code"], "invalid_path");
+
+    let (c3, e3, _) = invoke_json(&[
+        "switch-ios-installer",
+        "doctor",
+        "--offline",
+        "--catalog",
+        "../../etc/hosts",
+        "--json",
+    ]);
+    assert_eq!(c3, EXIT_USAGE);
+    assert_eq!(e3["error"]["code"], "invalid_path");
+}
+
+#[test]
+fn plan_dry_run_plan_hash_drift_and_confirmation_gates() {
     let tmp = TempDir::new().unwrap();
     let img = tmp.path().join("dryrun.img");
     write_minimal_gpt_image(&img, 400_000);
     let before = fs::read(&img).unwrap();
 
-    let catalog = sample_catalog_with_supported_and_unsupported();
     let cat_path = tmp.path().join("catalog.json");
     fs::write(&cat_path, serde_json::to_vec(&sample_catalog_json()).unwrap()).unwrap();
+    let img_str = img.to_str().unwrap();
+    let cat_str = cat_path.to_str().unwrap();
 
-    let cli = Cli::try_parse_from([
-        "switch_installer",
+    let (plan_code, plan_env, _) = invoke_json(&[
+        "/abs/switch-ios-installer",
+        "plan",
         "--mode",
         "install",
+        "--image",
+        img_str,
+        "--build",
+        "24B119",
+        "--catalog",
+        cat_str,
+        "--json",
+    ]);
+    assert_eq!(plan_code, EXIT_OK);
+    let plan_hash = plan_env["data"]["plan"]["plan_hash"].as_str().unwrap().to_owned();
+    assert_eq!(plan_hash.len(), 12);
+    let plan_next = plan_env["data"]["next_commands"].as_array().unwrap();
+    assert!(
+        plan_next
+            .iter()
+            .any(|c| c.as_str().unwrap().contains("--confirm-device dryrun.img"))
+    );
+    assert!(
+        plan_next
+            .iter()
+            .all(|c| c.as_str().unwrap().starts_with("/abs/switch-ios-installer "))
+    );
+
+    let (drift_code, drift_env, _) = invoke_json(&[
+        "switch-ios-installer",
+        "install",
+        "--mode",
+        "install",
+        "--image",
+        img_str,
+        "--build",
+        "24B119",
+        "--catalog",
+        cat_str,
+        "--plan-hash",
+        "000000000000",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(drift_code, EXIT_CONFLICT);
+    assert_eq!(drift_env["error"]["code"], "plan_drift");
+    assert_eq!(drift_env["error"]["context"]["actual_plan_hash"], plan_hash);
+
+    let (gate_code, gate_env, _) = invoke_json(&[
+        "switch-ios-installer",
+        "install",
+        "--mode",
+        "install",
+        "--image",
+        img_str,
+        "--build",
+        "24B119",
+        "--catalog",
+        cat_str,
+        "--plan-hash",
+        &plan_hash,
+        "--json",
+    ]);
+    assert_eq!(gate_code, EXIT_PERMISSION);
+    assert_eq!(gate_env["error"]["code"], "confirmation_required");
+
+    let (mismatch_code, mismatch_env, _) = invoke_json(&[
+        "switch-ios-installer",
+        "install",
+        "--mode",
+        "install",
+        "--image",
+        img_str,
+        "--build",
+        "24B119",
+        "--catalog",
+        cat_str,
+        "--plan-hash",
+        &plan_hash,
+        "--confirm-device",
+        "other.img",
+        "--yes",
+        "--json",
+    ]);
+    assert_eq!(mismatch_code, EXIT_PERMISSION);
+    assert_eq!(mismatch_env["error"]["code"], "confirmation_mismatch");
+
+    let (dry_code, dry_env, _) = invoke_json(&[
+        "switch-ios-installer",
+        "install",
+        "--mode",
+        "install",
+        "--image",
+        img_str,
+        "--build",
+        "24B119",
+        "--catalog",
+        cat_str,
+        "--plan-hash",
+        &plan_hash,
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(dry_code, EXIT_OK);
+    assert_eq!(dry_env["meta"]["dry_run"], true);
+    assert_eq!(dry_env["data"]["status"], "dry_run");
+    assert_eq!(fs::read(&img).unwrap(), before, "dry-run must not modify image");
+
+    // Legacy CI flag compatibility (including zero-filled 64 MiB smoke image).
+    let (list_code, list_out, _) = invoke(&["switch-ios-installer", "--catalog", cat_str, "--list-builds"]);
+    assert_eq!(list_code, EXIT_OK);
+    assert!(list_out.contains("24B119"));
+
+    let zero_img = tmp.path().join("smoke-zero.img");
+    let f = File::create(&zero_img).unwrap();
+    f.set_len(64 * MIB).unwrap();
+    let (legacy_code, legacy_env, _) = invoke_json(&[
+        "switch-ios-installer",
+        "--mode",
+        "partition+install",
         "--build",
         "24B119",
         "--image",
-        img.to_str().unwrap(),
-        "--catalog",
-        cat_path.to_str().unwrap(),
+        zero_img.to_str().unwrap(),
         "--dry-run",
-    ])
-    .unwrap();
-
-    assert!(execute(&cli, false).unwrap());
-    assert_eq!(fs::read(&img).unwrap(), before, "dry-run must not modify image");
-
-    let card = DiscoveredCard {
-        option: disk_to_card_option(&sample_disk("/dev/disk4", "SD"), None),
-        target: TargetSpec::image_file(&img),
-        probe: None,
-    };
-    let text = format_dry_run(Mode::Install, &cli, Some(&catalog), &card).unwrap();
-    assert!(text.contains("24B119"));
-    assert!(text.contains("No writes performed (--dry-run)."));
+        "--catalog",
+        cat_str,
+        "--no-tui",
+    ]);
+    assert_eq!(legacy_code, EXIT_OK);
+    assert_eq!(legacy_env["ok"], true);
+    assert_eq!(legacy_env["meta"]["dry_run"], true);
 }
 
 #[test]
-fn engine_events_map_to_tui_progress_events() {
-    let steps = engine_event_to_tui(EngineEvent::SetSteps(vec![EngineStep::new("a", "Step A")]));
-    assert!(matches!(steps, ProgressEvent::SetSteps(v) if v.len() == 1 && v[0].id == "a"));
+fn skill_version_and_offline_doctor_work() {
+    let (v_code, v_env, _) = invoke_json(&["switch-ios-installer", "version", "--json"]);
+    assert_eq!(v_code, EXIT_OK);
+    assert_eq!(v_env["data"]["version"], "0.1.0");
+    assert_eq!(v_env["data"]["protocol_version"], 1);
 
-    let fin = engine_event_to_tui(EngineEvent::StepFinished {
-        step_id: "a".to_owned(),
-        outcome: StepOutcome::Done,
-        elapsed: Duration::from_secs(2),
-    });
-    assert!(matches!(
-        fin,
-        ProgressEvent::StepFinished {
-            status: StepStatus::Done,
-            ..
+    let (s_code, s_env, _) = invoke_json(&["switch-ios-installer", "skill", "--json"]);
+    assert_eq!(s_code, EXIT_OK);
+    let content = s_env["data"]["content"].as_str().unwrap();
+    assert_eq!(content, SKILL_MD);
+    assert!(content.contains("name: switch-ios-installer"));
+    assert!(!content.to_ascii_lowercase().contains(concat!("io", "switch")));
+    assert!(!content.contains('\u{2014}'));
+
+    let tmp = TempDir::new().unwrap();
+    let cat_path = tmp.path().join("catalog.json");
+    fs::write(&cat_path, serde_json::to_vec(&sample_catalog_json()).unwrap()).unwrap();
+    let (d_code, d_env, _) = invoke_json(&[
+        "switch-ios-installer",
+        "doctor",
+        "--offline",
+        "--catalog",
+        cat_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(d_code, EXIT_OK);
+    assert!(d_env["data"]["checks"].as_array().unwrap().len() >= 5);
+}
+
+#[test]
+fn update_check_and_dry_run_apply_with_local_manifest() {
+    let tmp = TempDir::new().unwrap();
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        other => other,
+    };
+    let platform = format!("{}-{arch}", std::env::consts::OS);
+    let sha = "a".repeat(64);
+    let manifest_path = tmp.path().join("release-manifest.json");
+    let manifest = serde_json::json!({
+        "version": "9.9.9",
+        "assets": {
+            platform.clone(): {
+                "name": format!("ios-on-switch-lmao-9.9.9-installer-{platform}"),
+                "url": "https://example.invalid/installer",
+                "sha256": sha,
+            }
         }
-    ));
+    });
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
 
-    let irrev = engine_event_to_tui(EngineEvent::SetIrreversible(true));
-    assert_eq!(irrev, ProgressEvent::SetIrreversible(true));
+    let (c_code, c_env, _) = invoke_json(&[
+        "switch-ios-installer",
+        "update",
+        "--check",
+        "--manifest",
+        manifest_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c_code, EXIT_OK);
+    assert_eq!(c_env["data"]["update_available"], true);
+    assert_eq!(c_env["data"]["latest_version"], "9.9.9");
+
+    let (a_code, a_env, _) = invoke_json(&[
+        "switch-ios-installer",
+        "update",
+        "--apply",
+        "--manifest",
+        manifest_path.to_str().unwrap(),
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(a_code, EXIT_OK);
+    assert_eq!(a_env["data"]["dry_run"], true);
+    assert_eq!(a_env["data"]["applied"], false);
+
+    let older_path = tmp.path().join("older-manifest.json");
+    fs::write(
+        &older_path,
+        serde_json::to_vec(&serde_json::json!({ "version": "0.0.1", "assets": {} })).unwrap(),
+    )
+    .unwrap();
+    let (o_code, o_env, _) = invoke_json(&[
+        "switch-ios-installer",
+        "update",
+        "--check",
+        "--manifest",
+        older_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(o_code, EXIT_OK);
+    assert_eq!(o_env["data"]["update_available"], false);
+}
+
+struct IpcTestBackend;
+
+impl InstallerBackend for IpcTestBackend {
+    fn list_cards(&self) -> Result<Vec<CardOption>, BackendError> {
+        let layout = "200 GiB FAT32";
+        Ok(vec![CardOption {
+            id: "disk4".to_owned(),
+            device_path: "/dev/disk4".to_owned(),
+            name: "Test Card".to_owned(),
+            capacity_bytes: 256 * GIB,
+            scheme: "GPT".to_owned(),
+            layout_summary: layout.to_owned(),
+            card_fingerprint: compute_card_fingerprint("test-4", "/dev/disk4", 256 * GIB, layout),
+            has_hekate: true,
+            mount_point: None,
+            confirm_case_sensitive: false,
+            is_image_file: false,
+            slot: SlotStatus::ExistingIos {
+                size_bytes: 64 * GIB,
+                partition_index: 2,
+            },
+            pending_journal: None,
+            size_constraints: Some(SizeConstraints {
+                min_bytes: 16 * GIB,
+                max_bytes: 128 * GIB,
+                default_bytes: Some(64 * GIB),
+                total_card_bytes: 256 * GIB,
+                fat_total_bytes: 200 * GIB,
+                fat_used_bytes: 20 * GIB,
+                other_partitions_bytes: 56 * GIB,
+                relocate_estimate: RelocationEstimate::Proportional,
+            }),
+            unusable_reason: None,
+        }])
+    }
+
+    fn list_builds(&self) -> Result<Vec<BuildOption>, BackendError> {
+        Ok(vec![BuildOption {
+            id: "24B119".to_owned(),
+            label: "iPadOS 27.2".to_owned(),
+            product: "iPad12,1".to_owned(),
+            release_tag: "v0.1.0".to_owned(),
+            download_summary: "~7.8 GiB".to_owned(),
+            min_partition_bytes: 16 * GIB,
+            host_workspace_bytes: 24 * GIB,
+            pretranslate: true,
+            unsupported_reason: None,
+        }])
+    }
+
+    fn probe_host_space(&self) -> HostSpaceInfo {
+        HostSpaceInfo {
+            cache_path: "/tmp".to_owned(),
+            available_bytes: Some(100 * GIB),
+            total_bytes: Some(500 * GIB),
+        }
+    }
+
+    fn start_run(
+        &self,
+        _req: RunStartRequest,
+        _cancel: Arc<AtomicBool>,
+        on_event: Box<dyn Fn(BackendRunEvent) + Send + Sync>,
+    ) -> Result<(), BackendError> {
+        on_event(BackendRunEvent::Finished(RunOutcome::Done {
+            ejected: true,
+            preserved_note: "preserved".to_owned(),
+            next_steps: vec![],
+            log_path: None,
+        }));
+        Ok(())
+    }
+}
+
+#[test]
+fn live_ipc_session_list_status_set_conflict_start_and_watch() {
+    let dir = TempDir::new().unwrap();
+    // Isolated runtime directory for this test.
+    unsafe {
+        std::env::set_var("SWITCH_INSTALLER_RUNTIME_DIR", dir.path());
+    }
+
+    let ctrl = InstallerController::new(
+        Arc::new(IpcTestBackend),
+        "s-cli-test",
+        "0.1.0",
+        LocalOverrides::default(),
+    );
+    let server = IpcServer::bind(Arc::clone(&ctrl)).expect("bind ipc server");
+    let sid = server.info().session_id.clone();
+
+    let (l_code, l_env, _) = invoke_json(&["switch-ios-installer", "session", "list", "--json"]);
+    assert_eq!(l_code, EXIT_OK);
+    assert_eq!(l_env["data"]["total"], 1);
+    assert_eq!(l_env["data"]["sessions"][0]["session_id"], sid);
+
+    let (st_code, st_env, _) = invoke_json(&["switch-ios-installer", "session", "status", "--session", &sid, "--json"]);
+    assert_eq!(st_code, EXIT_OK);
+    let rev = st_env["data"]["revision"].as_u64().unwrap();
+    let plan_hash = st_env["data"]["snapshot"]["plan"]["plan_hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (set_code, set_env, _) = invoke_json(&[
+        "switch-ios-installer",
+        "session",
+        "set",
+        "--session",
+        &sid,
+        "--model",
+        "oled",
+        "--hardmod",
+        "yes",
+        "--json",
+    ]);
+    assert_eq!(set_code, EXIT_OK);
+    assert_eq!(set_env["data"]["snapshot"]["selected_model"], "oled");
+    assert_eq!(set_env["data"]["snapshot"]["hardmod"], "yes");
+    let new_rev = set_env["data"]["revision"].as_u64().unwrap();
+    assert!(new_rev > rev);
+
+    // Stale revision must be rejected with EXIT_CONFLICT (5).
+    let (conf_code, conf_env, _) = invoke_json(&[
+        "switch-ios-installer",
+        "session",
+        "set",
+        "--session",
+        &sid,
+        "--expected-revision",
+        "0",
+        "--mode",
+        "install",
+        "--json",
+    ]);
+    assert_eq!(conf_code, EXIT_CONFLICT);
+    assert_eq!(conf_env["error"]["code"], "revision_conflict");
+    assert_eq!(conf_env["error"]["retryable"], true);
+    assert!(conf_env["error"]["context"]["current_revision"].as_u64().unwrap() >= new_rev);
+
+    // Dry-run session start validates plan hash without starting.
+    let (drift_code, drift_env, _) = invoke_json(&[
+        "switch-ios-installer",
+        "session",
+        "start",
+        "--session",
+        &sid,
+        "--confirm-device",
+        "disk4",
+        "--plan-hash",
+        "000000000000",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(drift_code, EXIT_CONFLICT);
+    assert_eq!(drift_env["error"]["code"], "plan_drift");
+
+    let (ds_code, ds_env, _) = invoke_json(&[
+        "switch-ios-installer",
+        "session",
+        "start",
+        "--session",
+        &sid,
+        "--confirm-device",
+        "disk4",
+        "--plan-hash",
+        &plan_hash,
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(ds_code, EXIT_OK);
+    assert_eq!(ds_env["data"]["dry_run"], true);
+    assert_eq!(ds_env["data"]["started"], false);
+
+    // Real session start completes through TestBackend; watch --until-done and wait return EXIT_OK.
+    let (start_code, start_env, _) = invoke_json(&[
+        "switch-ios-installer",
+        "session",
+        "start",
+        "--session",
+        &sid,
+        "--confirm-device",
+        "disk4",
+        "--plan-hash",
+        &plan_hash,
+        "--json",
+    ]);
+    assert_eq!(start_code, EXIT_OK);
+    assert_eq!(start_env["data"]["started"], true);
+
+    let (w_code, w_out, w_err) = invoke(&[
+        "switch-ios-installer",
+        "session",
+        "watch",
+        "--session",
+        &sid,
+        "--until-done",
+    ]);
+    assert_eq!(w_code, EXIT_OK);
+    assert!(w_err.is_empty());
+    let first_line = w_out.lines().next().expect("at least one NDJSON event");
+    let first_ev: Value = serde_json::from_str(first_line).expect("valid NDJSON line");
+    assert_eq!(first_ev["event"], "snapshot");
+
+    let (wait_code, wait_env, _) = invoke_json(&["switch-ios-installer", "wait", "--session", &sid, "--json"]);
+    assert_eq!(wait_code, EXIT_OK);
+    assert_eq!(wait_env["data"]["is_terminal"], true);
+    assert_eq!(wait_env["data"]["final_state"], "done");
+
+    drop(server);
+    unsafe {
+        std::env::remove_var("SWITCH_INSTALLER_RUNTIME_DIR");
+    }
 }
 
 fn write_minimal_gpt_image(path: &Path, total_sectors: u64) {

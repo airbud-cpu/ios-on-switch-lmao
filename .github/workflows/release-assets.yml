@@ -20,6 +20,8 @@ jobs:
   build:
     runs-on: xcode-27
     timeout-minutes: 360
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: ./.github/actions/bazel
@@ -42,20 +44,22 @@ jobs:
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
-      - name: Build release, desktop installer, seed smoke, and catalog targets
+      - name: Build release, desktop installer, AppImage support, seed smoke, and catalog targets
         run: |
           bazel build --config=release \
             //:boot //:gpu //release:assets \
             //release:installer_binaries //release:seed_smoke_binaries \
+            //release:linux_appimage_support_x86_64 //release:linux_appimage_support_arm64 \
             //install/catalog:switch_catalog_tool //release:installer_kind_assets
-      - name: Name the assets for the release
+      - name: Stage release assets and universal macOS app bundle
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           dist="$RUNNER_TEMP/dist"
           catalogs="$RUNNER_TEMP/catalogs"
           seed_smoke="$RUNNER_TEMP/seed-smoke"
-          mkdir -p "$dist" "$catalogs" "$seed_smoke"
+          appimage_support="$RUNNER_TEMP/appimage-support"
+          mkdir -p "$dist" "$catalogs" "$seed_smoke" "$appimage_support"
           files="$(bazel cquery --config=release --output=files //release:assets)"
           for f in $files; do
             cp -L "$f" "$dist/ios-on-switch-lmao-$VERSION-$(basename "$f")"
@@ -121,7 +125,7 @@ jobs:
             case "$f" in
               *.exe) ext=".exe" ;;
             esac
-            out="$dist/ios-on-switch-lmao-$VERSION-installer-$os-$cpu$ext"
+            out="$dist/switch-ios-installer-$os-$cpu$ext"
             cp -L "$f" "$out"
             chmod +x "$out"
             bin_count=$((bin_count + 1))
@@ -130,8 +134,24 @@ jobs:
             echo "::error::Expected 6 desktop installer binaries, got $bin_count."
             exit 1
           fi
-          mac_installer="$dist/ios-on-switch-lmao-$VERSION-installer-macos-arm64"
-          "$mac_installer" --catalog "$seed_smoke/synthetic-ios18-catalog.json" --list-builds | grep -q '22H124'
+          ./release/package_macos_app.sh \
+            --arm64 "$dist/switch-ios-installer-macos-arm64" \
+            --x86_64 "$dist/switch-ios-installer-macos-x86_64" \
+            --icon .github/logo.svg \
+            --version "$VERSION" \
+            --out-app "$RUNNER_TEMP/Switch iPadOS Installer.app" \
+            --out-zip "$dist/Switch-iPadOS-Installer-macos-universal.app.zip"
+          for arch in x86_64 arm64; do
+            tar_f="$(bazel cquery --config=release --output=files "//release:linux_appimage_support_$arch")"
+            cp -L "$tar_f" "$appimage_support/linux-appimage-support-$arch.tar"
+          done
+          mac_installer="$dist/switch-ios-installer-macos-arm64"
+          app_installer="$RUNNER_TEMP/Switch iPadOS Installer.app/Contents/MacOS/switch-ios-installer"
+          for bin in "$mac_installer" "$app_installer"; do
+            "$bin" version --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'] and d['data']['version']"
+            "$bin" describe --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'] and d['data']['commands']"
+            "$bin" --catalog "$seed_smoke/synthetic-ios18-catalog.json" --list-builds | grep -q '22H124'
+          done
           smoke_img="$RUNNER_TEMP/smoke-mac.img"
           truncate -s 64M "$smoke_img"
           "$mac_installer" --mode partition+install --build 22H124 --image "$smoke_img" --dry-run \
@@ -153,13 +173,15 @@ jobs:
               > "$seed_smoke/repro-$b.txt"
             cat "$seed_smoke/repro-$b.txt"
           done
-          cd "$dist"
-          shasum -a 256 -- * > SHA256SUMS
-          cat SHA256SUMS
       - uses: actions/upload-artifact@v7.0.2
         with:
-          name: release-assets
+          name: release-assets-stage
           path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: appimage-support
+          path: ${{ runner.temp }}/appimage-support
           if-no-files-found: error
       - uses: actions/upload-artifact@v7.0.2
         with:
@@ -170,8 +192,49 @@ jobs:
         uses: ./.github/actions/bazel-save
         with:
           cache: release
-  bazelisk-only:
+  package-release:
     needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: release-assets-stage
+          path: ${{ runner.temp }}/dist
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: appimage-support
+          path: ${{ runner.temp }}/appimage-support
+      - name: Build Linux AppImages, release manifest, and SHA256SUMS
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq squashfs-tools
+          dist="$RUNNER_TEMP/dist"
+          support="$RUNNER_TEMP/appimage-support"
+          for arch in x86_64 arm64; do
+            ./release/package_linux_appimage.sh \
+              --arch "$arch" \
+              --binary "$dist/switch-ios-installer-linux-$arch" \
+              --support-tar "$support/linux-appimage-support-$arch.tar" \
+              --out "$dist/Switch-iPadOS-Installer-linux-$arch.AppImage"
+          done
+          python3 ./release/write_release_manifest.py \
+            --version "$VERSION" \
+            --dist "$dist" \
+            --out "$dist/release-manifest.json"
+          cd "$dist"
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+  bazelisk-only:
+    needs: package-release
     runs-on: xcode-27
     timeout-minutes: 45
     steps:
@@ -227,7 +290,7 @@ jobs:
       - name: Dry-run the image builder on this build's assets
         run: bazel run --repo_env=SWITCH_RELEASE_DIR="$RUNNER_TEMP/assets" --//install:prebuilt=release //:image_dry_run
   smoke-linux:
-    needs: build
+    needs: package-release
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -239,22 +302,40 @@ jobs:
         with:
           name: seed-smoke
           path: ${{ runner.temp }}/seed-smoke
-      - name: Smoke-test Linux x86_64 installer, synthetic iOS 18, and shader seed reproducibility
+      - name: Smoke-test Linux x86_64 standalone + AppImage, glibc floor, and shader seed reproducibility
         run: |
           assets="$RUNNER_TEMP/assets"
           smoke="$RUNNER_TEMP/seed-smoke"
-          bin="$(ls "$assets"/ios-on-switch-lmao-*-installer-linux-x86_64)"
-          chmod +x "$bin" "$smoke/switch_seed-linux-x86_64"
-          "$bin" --catalog "$assets/catalog.json" --list-builds
+          bin="$assets/switch-ios-installer-linux-x86_64"
+          appimage="$assets/Switch-iPadOS-Installer-linux-x86_64.AppImage"
+          chmod +x "$bin" "$appimage" "$smoke/switch_seed-linux-x86_64"
+          python3 - "$bin" <<'PY'
+          import re, subprocess, sys
+          out = subprocess.check_output(["readelf", "-d", "-V", sys.argv[1]], text=True)
+          if "libstdc++.so" in out or "GLIBCXX_" in out:
+              raise SystemExit("unexpected dynamic libstdc++ / GLIBCXX dependency")
+          if "libfontconfig.so" in out:
+              raise SystemExit("unexpected link-time libfontconfig dependency")
+          vers = [tuple(map(int, m.split("."))) for m in re.findall(r"GLIBC_(\d+\.\d+(?:\.\d+)?)", out)]
+          if not vers or max(vers) > (2, 31):
+              raise SystemExit(f"GLIBC floor exceeded 2.31: max={max(vers) if vers else None}")
+          print("Linux ELF glibc check OK, max GLIBC:", ".".join(map(str, max(vers))))
+          PY
           img="$RUNNER_TEMP/smoke.img"
           truncate -s 64M "$img"
-          for b in 21H461 24B119; do
-            "$bin" --mode partition+install --build "$b" --image "$img" --dry-run \
-              --catalog "$assets/catalog.json" --assets-dir "$assets" --no-tui
+          for runner in "$bin" "$appimage --appimage-extract-and-run"; do
+            $runner version --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'] and d['data']['version']"
+            $runner describe --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'] and d['data']['commands']"
+            $runner update --check --manifest "$assets/release-manifest.json" --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok']"
+            $runner --catalog "$assets/catalog.json" --list-builds
+            for b in 21H461 24B119; do
+              $runner --mode partition+install --build "$b" --image "$img" --dry-run \
+                --catalog "$assets/catalog.json" --assets-dir "$assets" --no-tui
+            done
+            $runner --catalog "$smoke/synthetic-ios18-catalog.json" --list-builds | grep -q '22H124'
+            $runner --mode partition+install --build 22H124 --image "$img" --dry-run \
+              --catalog "$smoke/synthetic-ios18-catalog.json" --assets-dir "$assets" --no-tui
           done
-          "$bin" --catalog "$smoke/synthetic-ios18-catalog.json" --list-builds | grep -q '22H124'
-          "$bin" --mode partition+install --build 22H124 --image "$img" --dry-run \
-            --catalog "$smoke/synthetic-ios18-catalog.json" --assets-dir "$assets" --no-tui
           for b in 21H461 24B119; do
             tar_file="$(ls "$assets"/ios-on-switch-lmao-*-seed-"$b".tar)"
             "$smoke/switch_seed-linux-x86_64" \
@@ -264,7 +345,7 @@ jobs:
             diff -u "$smoke/repro-$b.txt" "$RUNNER_TEMP/linux-repro-$b.txt"
           done
   smoke-windows:
-    needs: build
+    needs: package-release
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -276,14 +357,26 @@ jobs:
         with:
           name: seed-smoke
           path: ${{ runner.temp }}/seed-smoke
-      - name: Smoke-test Windows x86_64 installer, synthetic iOS 18, and shader seed reproducibility
+      - name: Smoke-test Windows x86_64 installer (SUBSYSTEM:WINDOWS pipes), CLI contract, and shader seed reproducibility
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
           $assets = Join-Path $env:RUNNER_TEMP 'assets'
           $smoke = Join-Path $env:RUNNER_TEMP 'seed-smoke'
-          $bin = (Get-Item (Join-Path $assets 'ios-on-switch-lmao-*-installer-windows-x86_64.exe')).FullName
+          $bin = Join-Path $assets 'switch-ios-installer-windows-x86_64.exe'
+          $verJson = (& $bin version --json) -join "`n"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $verObj = $verJson | ConvertFrom-Json
+          if (-not $verObj.ok -or -not $verObj.data.version) { throw "Unexpected version JSON: $verJson" }
+          $descJson = (& $bin describe --json) -join "`n"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $descObj = $descJson | ConvertFrom-Json
+          if (-not $descObj.ok -or -not $descObj.data.commands) { throw "Unexpected describe JSON" }
+          $updJson = (& $bin update --check --manifest (Join-Path $assets 'release-manifest.json') --json) -join "`n"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $updObj = $updJson | ConvertFrom-Json
+          if (-not $updObj.ok) { throw "Unexpected update check JSON: $updJson" }
           & $bin --catalog (Join-Path $assets 'catalog.json') --list-builds
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $img = Join-Path $env:RUNNER_TEMP 'smoke.img'
