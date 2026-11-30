@@ -429,8 +429,8 @@ TEST(SwitchPrefsPolicy, TogglingSwitchNoBtOffDropsEnabledKeysAndPreservesLaunchd
 {
     Owned<CFMutableDictionaryRef> before(LaunchdDisabledDict(true, true));
     for (Bytes bytes : {Binary(before.ref), AsXml(before.ref)}) {
-        EXPECT_FALSE(switch_prefs_policy_holds(bytes.data(), bytes.size(), kDisabledPolicy,
-                                               sizeof(kDisabledPolicy) - 1, kEnabledJobs, 4));
+        EXPECT_FALSE(switch_prefs_policy_holds(bytes.data(), bytes.size(), kDisabledPolicy, sizeof(kDisabledPolicy) - 1,
+                                               kEnabledJobs, 4));
         size_t len = bytes.size();
         ASSERT_EQ(switch_prefs_drop_keys(bytes.data(), &len, kEnabledJobs, 4), SWITCH_PREFS_DROPPED);
         bytes.resize(len);
@@ -465,8 +465,8 @@ TEST(SwitchPrefsPolicy, MissingRequiredKeyOrBadValueOrUnreadableFails)
     const Bytes junk = {'n', 'o', 't', 'a', 'p', 'l', 'i', 's', 't'};
     EXPECT_FALSE(switch_prefs_policy_holds(junk.data(), junk.size(), kDisabledPolicy, sizeof(kDisabledPolicy) - 1,
                                            kEnabledJobs, 4));
-    EXPECT_FALSE(switch_prefs_policy_holds(junk.data(), junk.size(), kDisabledPolicy, sizeof(kDisabledPolicy) - 1,
-                                           nullptr, 1));
+    EXPECT_FALSE(
+        switch_prefs_policy_holds(junk.data(), junk.size(), kDisabledPolicy, sizeof(kDisabledPolicy) - 1, nullptr, 1));
 }
 
 // The guard: SpringBoard's Auto-Lock is the user's (11-07). No boot-time setup writes SBDisableAutoDim or

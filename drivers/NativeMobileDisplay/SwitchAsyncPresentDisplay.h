@@ -756,10 +756,9 @@ bool dispatchPreparedResult()
                 return true;
             }
             const bool tiled = res.blockLog2 >= 0;
-            const uint32_t watch =
-                (res.slotWatchReady || (planeNextSet && !planeNextAlsoWritten() && directVisible))
-                    ? TEGRA_SCANOUT_COPY_PRODUCER_WATCH
-                    : 0u;
+            const uint32_t watch = (res.slotWatchReady || (planeNextSet && !planeNextAlsoWritten() && directVisible))
+                                       ? TEGRA_SCANOUT_COPY_PRODUCER_WATCH
+                                       : 0u;
             TegraScanoutCopy copy = {};
             copy.version = TEGRA_SCANOUT_COPY_VERSION;
             copy.width = res.width;

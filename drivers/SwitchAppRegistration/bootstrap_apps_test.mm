@@ -473,7 +473,8 @@ int main()
         assert(switch_test_calls == 7);
         assert(!switch_registration_apps(@[ @"--finish-migration" ], &output));
         assert(switch_test_calls == 7);
-        assert([NSFileManager.defaultManager removeItemAtPath:[app stringByAppendingPathComponent:@"PlugIns"] error:nil]);
+        assert([NSFileManager.defaultManager removeItemAtPath:[app stringByAppendingPathComponent:@"PlugIns"]
+                                                        error:nil]);
         assert(!switch_registration_apps(@[ @"--finish-migration" ], &output));
         assert(switch_test_calls == 8);
         // Explicit uicache -a still forces refresh even when unchanged.

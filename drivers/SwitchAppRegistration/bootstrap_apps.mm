@@ -122,14 +122,13 @@ static NSDictionary *switch_bundle_info(NSString *path, int *error, NSString **f
     if (*error)
         return nil;
     if (fingerprint) {
-        *fingerprint = [NSString stringWithFormat:@"%@|%@|%@|%u:%llu:%lld:%ld.%09ld|%u:%llu:%lld:%ld.%09ld", path,
-                                                  identifier, executable, (unsigned)infoMetadata.st_dev,
-                                                  (unsigned long long)infoMetadata.st_ino,
-                                                  (long long)infoMetadata.st_size, infoMetadata.st_mtimespec.tv_sec,
-                                                  infoMetadata.st_mtimespec.tv_nsec, (unsigned)execMetadata.st_dev,
-                                                  (unsigned long long)execMetadata.st_ino,
-                                                  (long long)execMetadata.st_size, execMetadata.st_mtimespec.tv_sec,
-                                                  execMetadata.st_mtimespec.tv_nsec];
+        *fingerprint = [NSString
+            stringWithFormat:@"%@|%@|%@|%u:%llu:%lld:%ld.%09ld|%u:%llu:%lld:%ld.%09ld", path, identifier, executable,
+                             (unsigned)infoMetadata.st_dev, (unsigned long long)infoMetadata.st_ino,
+                             (long long)infoMetadata.st_size, infoMetadata.st_mtimespec.tv_sec,
+                             infoMetadata.st_mtimespec.tv_nsec, (unsigned)execMetadata.st_dev,
+                             (unsigned long long)execMetadata.st_ino, (long long)execMetadata.st_size,
+                             execMetadata.st_mtimespec.tv_sec, execMetadata.st_mtimespec.tv_nsec];
     }
     return @{@"Path" : path, @"CFBundleIdentifier" : identifier, @"CFBundleExecutable" : executable};
 }
@@ -234,8 +233,8 @@ static int switch_apply_app(NSString *path, NSString *oldIdentifier, BOOL remove
     if (registered && ![switch_app_path(registered) isEqual:path])
         return EX_NOPERM;
     if (skipUnchanged && !remove && oldIdentifier && [oldIdentifier isEqual:identifier] && registered &&
-        [switch_app_path(registered) isEqual:path] && fingerprint &&
-        [savedState[path] isEqualToString:fingerprint] && switch_installed_record(path, identifier, nil))
+        [switch_app_path(registered) isEqual:path] && fingerprint && [savedState[path] isEqualToString:fingerprint] &&
+        switch_installed_record(path, identifier, nil))
         return EX_OK;
     if (oldIdentifier && (remove || ![oldIdentifier isEqual:identifier])) {
         if (![switch_app_path(switch_registered_app_path(oldIdentifier)) isEqual:path])

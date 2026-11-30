@@ -238,7 +238,8 @@ IOReturn AGXDeviceUserClient::runJob(const SwitchGpuJobRecord &record, JobScratc
 		if (__atomic_load_n(&submitActive_[slot], __ATOMIC_RELAXED)) {
 			__atomic_store_n(&submitActive_[slot], 0u, __ATOMIC_RELEASE);
 			__atomic_thread_fence(__ATOMIC_SEQ_CST);
-			if (__atomic_load_n(&submitRetireWaitMask_, __ATOMIC_ACQUIRE) & (1u << slot))
+			if (__atomic_load_n(&submitRetireWaitMask_, __ATOMIC_ACQUIRE) &
+			    (1u << slot))
 				scheduleRetirement();
 		}
 		if (set && job.setHeld) {

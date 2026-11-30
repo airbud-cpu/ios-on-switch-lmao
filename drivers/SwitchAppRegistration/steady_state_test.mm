@@ -26,7 +26,8 @@ protected:
             .internalDaemonRoot = [root stringByAppendingPathComponent:@"mobile/Containers/Data/InternalDaemon"],
             .migrationSentinel = [root stringByAppendingPathComponent:@"datamigrator/migrate"],
             .migrationMarker = [root stringByAppendingPathComponent:@"Switch/system-app-migration"],
-            .migrationPrefs = [root stringByAppendingPathComponent:@"mobile/Library/Preferences/com.apple.migration.plist"],
+            .migrationPrefs =
+                [root stringByAppendingPathComponent:@"mobile/Library/Preferences/com.apple.migration.plist"],
             .osBuild = @"24B119",
         };
         for (NSString *dir in @[
@@ -64,8 +65,8 @@ protected:
 
     NSString *addLsStore(NSString *uuid, NSString *fileName, NSString *content)
     {
-        NSString *caches =
-            [[paths.internalDaemonRoot stringByAppendingPathComponent:uuid] stringByAppendingPathComponent:@"Library/Caches"];
+        NSString *caches = [[paths.internalDaemonRoot stringByAppendingPathComponent:uuid]
+            stringByAppendingPathComponent:@"Library/Caches"];
         EXPECT_TRUE([[NSFileManager defaultManager] createDirectoryAtPath:caches
                                               withIntermediateDirectories:YES
                                                                attributes:nil
@@ -104,8 +105,8 @@ TEST_F(SwitchSteadyStateTest, MatchesAfterSaveAndInvalidatesOnOverlayOrInstaller
     EXPECT_TRUE(switch_steady_state_matches(&paths, &pruned));
 
     // Replacing Info.plist invalidates the stamp.
-    NSString *info = [[paths.applications stringByAppendingPathComponent:@"Extra.app"]
-        stringByAppendingPathComponent:@"Info.plist"];
+    NSString *info =
+        [[paths.applications stringByAppendingPathComponent:@"Extra.app"] stringByAppendingPathComponent:@"Info.plist"];
     NSDictionary *updatedInfo = @{@"CFBundleIdentifier" : @"com.brunostjohn.switch.extra", @"CFBundleVersion" : @"2"};
     ASSERT_TRUE([updatedInfo writeToFile:info atomically:YES]);
     EXPECT_FALSE(switch_steady_state_matches(&paths, &pruned));
@@ -166,7 +167,8 @@ TEST_F(SwitchSteadyStateTest, InvalidatesOnLsStoreRebuildMigrationOrBuildChange)
 
     // Updated com.apple.migration.plist invalidates stamp.
     NSDictionary *updatedMigration =
-        @{@"LastSystemVersion" : @"24B119", @"DMUserDataDisposition" : @{@"SyntheticDidUpgrade" : @YES}};
+        @{@"LastSystemVersion" : @"24B119",
+          @"DMUserDataDisposition" : @{@"SyntheticDidUpgrade" : @YES}};
     ASSERT_TRUE([updatedMigration writeToFile:paths.migrationPrefs atomically:YES]);
     EXPECT_FALSE(switch_steady_state_matches(&paths, nullptr));
     ASSERT_TRUE(switch_steady_state_save(&paths, &error));

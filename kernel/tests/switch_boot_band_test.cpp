@@ -86,7 +86,8 @@ TEST(SwitchBootBand, KeepsAsyncBootstrapTasksInWave0OnXnu12377AndWidgetAppexChec
 
     for (const char *tree : kTrees) {
         SCOPED_TRACE(tree);
-        const std::string widget_fn = Body(SourceText(tree), "band_widget_extension(const char *path, const char *name)");
+        const std::string widget_fn =
+            Body(SourceText(tree), "band_widget_extension(const char *path, const char *name)");
         EXPECT_THAT(widget_fn, HasSubstr("\".appex/\""));
     }
 }
@@ -94,24 +95,51 @@ TEST(SwitchBootBand, KeepsAsyncBootstrapTasksInWave0OnXnu12377AndWidgetAppexChec
 TEST(SwitchBootBand, ClassifiesDaemonsIntoStaggeredReleaseWaves)
 {
     const std::vector<std::string> wave1 = {
-        "geod",           "com.apple.MapKit.SnapshotService", "homed",
-        "healthd",        "remindd",                          "routined",
-        "appstored",      "amsaccountsd",                     "amsengagementd",
-        "itunesstored",   "storekitd",                        "itunescloudd",
-        "SafariBookmarksSyncAgent",                           "webbookmarksd",
-        "gamed",          "tipsd",                            "linkd",
+        "geod",
+        "com.apple.MapKit.SnapshotService",
+        "homed",
+        "healthd",
+        "remindd",
+        "routined",
+        "appstored",
+        "amsaccountsd",
+        "amsengagementd",
+        "itunesstored",
+        "storekitd",
+        "itunescloudd",
+        "SafariBookmarksSyncAgent",
+        "webbookmarksd",
+        "gamed",
+        "tipsd",
+        "linkd",
     };
     const std::vector<std::string> wave2 = {
-        "mobileassetd",   "axassetsd",                        "languageassetd",
-        "biomed",         "cloudd",                           "searchd",
-        "spotlightknowledged",                                "modelcatalogd",
-        "generativeexperiencesd",                             "duetexpertd",
-        "contextstored",  "siriknowledged",                   "siriinferenced",
-        "siriactionsd",   "suggestd",                         "knowledgeconstructiond",
-        "mlhostd",        "triald",                           "analyticsd",
-        "PerfPowerServices",                                  "parsecd",
-        "searchpartyd",   "managedappdistributiond",          "remotemanagementd",
-        "AppPredictionIntentsHelperService",                  "ReportCrash",
+        "mobileassetd",
+        "axassetsd",
+        "languageassetd",
+        "biomed",
+        "cloudd",
+        "searchd",
+        "spotlightknowledged",
+        "modelcatalogd",
+        "generativeexperiencesd",
+        "duetexpertd",
+        "contextstored",
+        "siriknowledged",
+        "siriinferenced",
+        "siriactionsd",
+        "suggestd",
+        "knowledgeconstructiond",
+        "mlhostd",
+        "triald",
+        "analyticsd",
+        "PerfPowerServices",
+        "parsecd",
+        "searchpartyd",
+        "managedappdistributiond",
+        "remotemanagementd",
+        "AppPredictionIntentsHelperService",
+        "ReportCrash",
         "OTAUpdate",
     };
 

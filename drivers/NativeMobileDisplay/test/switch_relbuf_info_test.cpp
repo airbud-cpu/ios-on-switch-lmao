@@ -178,8 +178,8 @@ TEST(SwitchRelbufInfoSource, WiredUnder24B119AndNotifiesLockFreeOffWorkLoop)
     const CodeText retireThrough =
         Block(SourceText("../SwitchRetireDisplay.h"), "void retireThrough(uint64_t seq, uint64_t shownAt)");
     EXPECT_TRUE(retireThrough.has("retireSwap(head, true, retireAt)"));
-    const CodeText retireLatched =
-        Block(SourceText("../SwitchCompletionFlipDisplay.h"), "void retireLatchedThrough(uint64_t seq, uint64_t shownAt = 0)");
+    const CodeText retireLatched = Block(SourceText("../SwitchCompletionFlipDisplay.h"),
+                                         "void retireLatchedThrough(uint64_t seq, uint64_t shownAt = 0)");
     EXPECT_TRUE(retireLatched.has("retireSwap(head, true, shownAt)"));
 }
 

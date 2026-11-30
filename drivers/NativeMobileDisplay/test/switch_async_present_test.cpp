@@ -233,8 +233,9 @@ TEST(AsyncPresentDisplaySource, WarmFastPathAndFailureCancelHoldInvariants)
     const CodeText warm = Block(asyncSrc, "bool tryWarmDirectPresent(");
     EXPECT_TRUE(warm.has("slotWorkerPending"));
     EXPECT_TRUE(warm.has("warmDirectSlot("));
-    EXPECT_TRUE(warm.has("offerDirect(request, surface, memory, stride, allocation, width, height, tiled, kickAt, false, "
-                         "&mapNeeded)"));
+    EXPECT_TRUE(
+        warm.has("offerDirect(request, surface, memory, stride, allocation, width, height, tiled, kickAt, false, "
+                 "&mapNeeded)"));
     const CodeText failed = Block(asyncSrc, "void handleAsyncOfferFailed(");
     EXPECT_TRUE(failed.before("untakeOffer(request);", "cancelAsyncPreparing();"));
     const CodeText dispatch = Block(asyncSrc, "bool dispatchPreparedResult()");

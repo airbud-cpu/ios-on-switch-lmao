@@ -101,8 +101,9 @@ inline Decision decide(uint64_t requestedContinuous, const Clock &c)
         return Decision::Due;
     // A phase base within half a period ahead of nowAbsolute (blanking lead to active scanout, or a frame end stamped
     // after nowAbsolute was read) keeps the current period's grid intact; anything further ahead clamps to nowAbsolute.
-    const uint64_t lastFrameEnd =
-        c.lastFrameEnd > c.nowAbsolute && c.lastFrameEnd - c.nowAbsolute > c.period / 2 ? c.nowAbsolute : c.lastFrameEnd;
+    const uint64_t lastFrameEnd = c.lastFrameEnd > c.nowAbsolute && c.lastFrameEnd - c.nowAbsolute > c.period / 2
+                                      ? c.nowAbsolute
+                                      : c.lastFrameEnd;
     // Unphased (24B119), only a stamp for the next vsync counts as ordinary: a period, and the render thread's wake
     // jitter (250 us, under P/16). A second-ahead stamp waits a frame end for the phase, at no cost to it.
     const uint64_t span = c.period + (c.phasedOrdinary ? c.period / 2 : c.period / 16);

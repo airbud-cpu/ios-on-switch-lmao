@@ -34,8 +34,7 @@
 static NSString *const kJournalPath = @"/private/var/Switch/app-registration.plist";
 static NSString *const kAppliedPath =
     @"/private/var/mobile/Library/com.brunostjohn.switch.app-registration.applied.plist";
-static NSString *const kStatePath =
-    @"/private/var/mobile/Library/com.brunostjohn.switch.app-registration.state.plist";
+static NSString *const kStatePath = @"/private/var/mobile/Library/com.brunostjohn.switch.app-registration.state.plist";
 static NSString *const kOverlayApplications = @"/private/var/Switch/overlay/Applications";
 static NSString *const kRegister = @"Register";
 static NSString *const kUnregister = @"Unregister";

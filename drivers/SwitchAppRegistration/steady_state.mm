@@ -60,8 +60,8 @@ static NSArray<NSString *> *switch_ls_store_anchors(NSString *internalDaemonRoot
         NSString *uuid = @(entry->d_name);
         if (!uuid.length)
             continue;
-        NSString *caches = [[internalDaemonRoot stringByAppendingPathComponent:uuid]
-            stringByAppendingPathComponent:@"Library/Caches"];
+        NSString *caches =
+            [[internalDaemonRoot stringByAppendingPathComponent:uuid] stringByAppendingPathComponent:@"Library/Caches"];
         DIR *dir = opendir(caches.fileSystemRepresentation);
         if (!dir)
             continue;

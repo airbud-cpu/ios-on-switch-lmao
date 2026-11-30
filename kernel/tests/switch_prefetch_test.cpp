@@ -495,11 +495,11 @@ TEST(SwitchPrefetchPace, WarmConvergedBootSkipsRedundantSave)
         .list_loaded = true,
         .replay_stopped_by_pressure = false,
         .list_bytes = 2000u * kMiB,
-        .skipped_bytes = 40u * kMiB,       // 2% skipped
+        .skipped_bytes = 40u * kMiB,  // 2% skipped
         .replayed_bytes = 1800u * kMiB,
-        .used_bytes = 1500u * kMiB,        // 83% of replayed used
-        .reclaimed_bytes = 20u * kMiB,     // 1.1% reclaimed unused
-        .logged_bytes = 1600u * kMiB,      // 100 MiB demand miss = 6.25%
+        .used_bytes = 1500u * kMiB,     // 83% of replayed used
+        .reclaimed_bytes = 20u * kMiB,  // 1.1% reclaimed unused
+        .logged_bytes = 1600u * kMiB,   // 100 MiB demand miss = 6.25%
         .appended = 120000u,
         .log_capacity = 262144u,
     };

@@ -472,9 +472,9 @@ TEST(XnuUiScaleSites24B119, TodayViewRetainsScrolledPastRowsWhileOpen)
 
     EXPECT_EQ(Word(edit.patched) & 0xff00001fu, 0xb400001bu);  // cbz x27, skip
     EXPECT_EQ(BranchTarget(AddressOf(*site, edit, 4), Word(edit.patched)), 0x1c5e5a790u);
-    EXPECT_EQ(Word(edit.patched + 4), 0x8b1b0343u);            // add x3, x26, x27
-    EXPECT_EQ(Word(edit.patched + 8), 0x8b010008u);            // add x8, x0, x1
-    EXPECT_EQ(Word(edit.patched + 12), 0xeb08007fu);           // cmp x3, x8
+    EXPECT_EQ(Word(edit.patched + 4), 0x8b1b0343u);                 // add x3, x26, x27
+    EXPECT_EQ(Word(edit.patched + 8), 0x8b010008u);                 // add x8, x0, x1
+    EXPECT_EQ(Word(edit.patched + 12), 0xeb08007fu);                // cmp x3, x8
     EXPECT_EQ(Word(edit.patched + 16) & 0xff00001fu, 0x54000009u);  // b.ls skip
     EXPECT_EQ(BranchTarget(AddressOf(*site, edit, 20), Word(edit.patched + 16)), 0x1c5e5a790u);
     EXPECT_EQ(Word(edit.patched + 20), 0xf94017e0u);  // ldr x0, [sp, #0x28]
@@ -507,13 +507,13 @@ TEST(XnuUiScaleSites24B119, ControlCenterModuleScaleSkipsEmptyBounds)
     ASSERT_EQ(edit.at, 8u);
     ASSERT_EQ(edit.size, 12u);
 
-    EXPECT_EQ(Word(edit.stock), 0x1e6e2020u);       // fcmp d1, d14
-    EXPECT_EQ(Word(edit.stock + 4), 0x1e6f0400u);   // fccmp d0, d15, #0, eq
+    EXPECT_EQ(Word(edit.stock), 0x1e6e2020u);                     // fcmp d1, d14
+    EXPECT_EQ(Word(edit.stock + 4), 0x1e6f0400u);                 // fccmp d0, d15, #0, eq
     EXPECT_EQ(Word(edit.stock + 16) & 0xff00001fu, 0x54000000u);  // b.eq 0x226c68120
     EXPECT_EQ(BranchTarget(AddressOf(*site, edit, 16), Word(edit.stock + 16)), 0x226c68120u);
 
-    EXPECT_EQ(Word(edit.patched), 0x1e6e1504u);      // fccmp d8, d14, #4, ne
-    EXPECT_EQ(Word(edit.patched + 4), 0x1e6fc564u);  // fccmp d11, d15, #4, gt
+    EXPECT_EQ(Word(edit.patched), 0x1e6e1504u);                    // fccmp d8, d14, #4, ne
+    EXPECT_EQ(Word(edit.patched + 4), 0x1e6fc564u);                // fccmp d11, d15, #4, gt
     EXPECT_EQ(Word(edit.patched + 8) & 0xff00001fu, 0x5400000du);  // b.le 0x226c68120
     EXPECT_EQ(BranchTarget(AddressOf(*site, edit, 16), Word(edit.patched + 8)), 0x226c68120u);
 

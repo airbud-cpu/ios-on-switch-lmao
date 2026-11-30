@@ -175,8 +175,7 @@ TEST(SpareBooks, EveryWarmClassIsReadyFromBootUnderTheCap)
 	Pool p;
 	p.refill();
 	for (const switch_gpu_spare_warm &w : SWITCH_GPU_SPARE_WARM)
-		EXPECT_EQ(p.b.ready[slotOf(w.bytes, w.kind)], w.ready)
-			<< (w.bytes >> 10) << " KiB";
+		EXPECT_EQ(p.b.ready[slotOf(w.bytes, w.kind)], w.ready) << (w.bytes >> 10) << " KiB";
 	EXPECT_EQ(p.b.held, switch_gpu_spare_warm_bytes());
 	EXPECT_EQ(p.readyBytes(SWITCH_GPU_SPARE_WC), 24 * kMiB)
 		<< "the warm table holds one 24 MiB WC spare for system coherent fallbacks";

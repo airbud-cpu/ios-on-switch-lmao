@@ -724,7 +724,8 @@ TEST(KernelStall, PreemptedResidentContextStillMatchesHoldsContextAfterClientKil
 	EXPECT_FALSE(tgm_engine_holds_context(0x00000005u, 5)) << "INVALID context";
 	EXPECT_FALSE(tgm_engine_holds_context(residentIdle | PFIFO_ENG_ID_TSG, 5)) << "TSG";
 	EXPECT_TRUE(tgm_engine_holds_context(engine(5, 4, 5) & ~kBusy, 5)) << "LOAD NEXT_ID";
-	EXPECT_FALSE(tgm_engine_holds_context((engine(5, 4, 5) & ~kBusy) | PFIFO_ENG_NEXT_ID_TSG, 5))
+	EXPECT_FALSE(
+		tgm_engine_holds_context((engine(5, 4, 5) & ~kBusy) | PFIFO_ENG_NEXT_ID_TSG, 5))
 		<< "LOAD TSG";
 }
 }  // namespace

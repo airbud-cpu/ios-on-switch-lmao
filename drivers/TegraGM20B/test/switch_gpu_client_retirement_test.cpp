@@ -764,7 +764,8 @@ TEST_F(ClientRetirement, BoundSharedBoFreeWaitsForTheResolvedJobsDoorbellWithout
 
 	client.retireBatch();
 	EXPECT_EQ(client.submitRetireWaitMask_, 0u)
-		<< "wait mask clears once slot 0's fence is snapshotted, even while GPU work is pending";
+		<< "wait mask clears once slot 0's fence is snapshotted, even while GPU work is "
+		   "pending";
 	ASSERT_NE(client.retired_, nullptr);
 	EXPECT_EQ(client.retired_->snapshots[0].value, submitted);
 	EXPECT_EQ(gpuRead(va), 0x6d);

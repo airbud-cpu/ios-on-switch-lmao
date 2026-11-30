@@ -297,9 +297,8 @@ int switch_gpu_vm_map_volatile(struct tgm_vm *vm, u64 va, u64 range, struct tgm_
 		for (i = 0; i < count; ++i) {
 			switch_gpu_mapping_next(mem->pages, mem->npages, va + at, offset + at,
 						range - at, &run);
-			made->entries[i] = (struct switch_gpu_mapping_entry){va + at, offset + at,
-									     run.bytes, run.shift,
-									     0};
+			made->entries[i] = (struct switch_gpu_mapping_entry){
+				va + at, offset + at, run.bytes, run.shift, 0};
 			at += run.bytes;
 		}
 	}
