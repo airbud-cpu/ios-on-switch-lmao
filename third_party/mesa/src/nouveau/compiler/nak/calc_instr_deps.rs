@@ -961,25 +961,29 @@ fn maxwell_pipe(op: &Op) -> MaxwellPipe {
         | Op::F2I(_)
         | Op::I2F(_)
         | Op::I2I(_) => MaxwellPipe::SfuCvt,
-        Op::Ld(_)
-        | Op::St(_)
-        | Op::Ldc(_)
-        | Op::SuLd(_)
-        | Op::SuSt(_)
-        | Op::ALd(_)
-        | Op::ASt(_)
-        | Op::Ipa(_)
-        | Op::S2R(_)
-        | Op::Shfl(_) => MaxwellPipe::LdSt,
-        Op::Tex(_)
-        | Op::Tld(_)
-        | Op::Tld4(_)
-        | Op::Tmml(_)
-        | Op::Txd(_)
-        | Op::Txq(_) => MaxwellPipe::Tex,
+        Op::Ld(_) | Op::St(_) | Op::Ldc(_) => MaxwellPipe::LdSt,
+        Op::Tex(_) => MaxwellPipe::Tex,
         // RRO is fixed-latency half-rate ALU on GM20B (dual-issuing it with ALU
         // traps ILLEGAL_INSTR_ENCODING); POPC/FLO/IMUL are variable-latency MIO.
+        // Unverified MIO/TEX ops (IPA, TXQ, TLD*, SHFL, S2R, SuLd/SuSt, ALd/ASt)
+        // stay single-issued.
         _ => MaxwellPipe::None,
+    }
+}
+
+fn is_maxwell_alu_32i(op: &Op) -> bool {
+    match op {
+        Op::FAdd(o) => o.srcs[1].as_imm_not_f20().is_some(),
+        Op::FMul(o) => o.srcs[1].as_imm_not_f20().is_some(),
+        Op::FFma(o) => matches!(
+            o.srcs[1].src_ref,
+            SrcRef::Imm32(imm) if (imm & 0xfff) != 0
+        ),
+        Op::IAdd2(o) => o.srcs[1].as_imm_not_i20().is_some(),
+        Op::IAdd2X(o) => o.srcs[1].as_imm_not_i20().is_some(),
+        Op::Lop2(o) => o.srcs[1].as_imm_not_i20().is_some(),
+        Op::Lop3(o) => o.srcs[1].as_imm_not_i20().is_some(),
+        _ => false,
     }
 }
 
@@ -1054,7 +1058,13 @@ pub(crate) fn can_dual_issue_shape(
     a: &Instr,
     b: &Instr,
 ) -> bool {
-    if a.needs_yield() || b.needs_yield() {
+    if a.needs_yield()
+        || b.needs_yield()
+        || !a.pred.is_true()
+        || !b.pred.is_true()
+        || is_maxwell_alu_32i(&a.op)
+        || is_maxwell_alu_32i(&b.op)
+    {
         return false;
     }
     if sm.exec_latency(&a.op) != 1 || sm.exec_latency(&b.op) != 1 {
@@ -1116,7 +1126,10 @@ fn can_dual_issue_maxwell(
     if slot == 2 {
         return false;
     }
-    if a.deps.delay != 1 || b.deps.wt_bar_mask != 0 {
+    if a.deps.delay != 1
+        || a.deps.wt_bar_mask != 0
+        || b.deps.wt_bar_mask != 0
+    {
         return false;
     }
     if (a.deps.rd_bar().is_some() && b.deps.rd_bar().is_some())
