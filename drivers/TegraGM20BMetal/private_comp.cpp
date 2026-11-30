@@ -30,7 +30,8 @@ void copyImages(BlitEncoder &b, const Texture &from, const Texture &to)
 bool Device::takeCompressed(uint64_t bytes, uint32_t kind, Bo &bo)
 {
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
-    if (probePlainPrivate.load(std::memory_order_relaxed) || probePlainMemory.load(std::memory_order_relaxed))
+    if (probePlainPrivate.load(std::memory_order_relaxed) || probePlainMemory.load(std::memory_order_relaxed) ||
+        k_.probeDirect.load(std::memory_order_relaxed))
         return false;
 #endif
     // its own whole comptag lines: a private texture's memory is its alone and never grows, as a backing's class does
@@ -230,7 +231,8 @@ bool Device::wantCompressed(const Texture &t, uint32_t kind, void *owner)
     if (!kind || t.comptags || t.chain || !t.blockLinear || t.lease)
         return false;
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
-    if (probePlainPrivate.load(std::memory_order_relaxed) || probePlainMemory.load(std::memory_order_relaxed))
+    if (probePlainPrivate.load(std::memory_order_relaxed) || probePlainMemory.load(std::memory_order_relaxed) ||
+        k_.probeDirect.load(std::memory_order_relaxed))
         return false;
 #endif
     std::lock_guard<gm20b::Mutex> l(lock_);
