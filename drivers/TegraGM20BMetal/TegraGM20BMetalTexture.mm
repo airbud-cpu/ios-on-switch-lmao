@@ -230,12 +230,12 @@ void traceSurfaceImage(SwitchMetalTexture *t, const char *what, uint32_t seed)
 
 - (NSUInteger)parentRelativeLevel
 {
-    return 0;
+    return _viewPart ? _viewLevels.location : 0;
 }
 
 - (NSUInteger)parentRelativeSlice
 {
-    return 0;
+    return _viewPart ? _viewSlices.location : 0;
 }
 
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state
