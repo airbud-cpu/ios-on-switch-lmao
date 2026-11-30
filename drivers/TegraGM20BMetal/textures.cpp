@@ -8,15 +8,114 @@
 #include "fx/fx_mip_probe.h"
 #include "multisample.h"
 #include "texel_rows.h"
+#include "xr_pools.h"
 #include "TegraGM20BLayout.h"
 
 #include <mach/mach.h>
 #include <algorithm>
+#include <atomic>
 #include <cstring>
+#include <map>
+#include <utility>
 
 #include "gm20b_gpu_internal.h"
 
 namespace gm20b {
+
+namespace {
+
+struct XrPadEntry {
+    Buffer buf;
+    uint64_t alphaOffset = 0;
+    uint64_t wordBytes = 0;
+    uint64_t alphaBytes = 0;
+    bool zeroed = false;
+};
+
+using XrPadKey = std::pair<const Device *, uint64_t>;
+
+gm20b::Mutex &xrPadMutex()
+{
+    static gm20b::Mutex *m = new gm20b::Mutex;
+    return *m;
+}
+
+std::map<XrPadKey, XrPadEntry> &xrPadMap()
+{
+    static auto *entries = new std::map<XrPadKey, XrPadEntry>;
+    return *entries;
+}
+
+std::atomic<size_t> gXrPadCount{0};
+
+}  // namespace
+
+bool findXrPad(const Device &dev, uint64_t va, XrPadView &out)
+{
+    if (!va || !gXrPadCount.load(std::memory_order_relaxed))
+        return false;
+    std::lock_guard<gm20b::Mutex> l(xrPadMutex());
+    const auto it = xrPadMap().find({&dev, va});
+    if (it == xrPadMap().end())
+        return false;
+    out = {it->second.buf, it->second.alphaOffset, it->second.wordBytes, it->second.alphaBytes, false};
+    return true;
+}
+
+bool acquireXrPad(Device &dev, uint64_t va, uint64_t wordBytes, uint64_t alphaBytes, XrPadView &out)
+{
+    if (!va || wordBytes > UINT64_MAX - alphaBytes || !(wordBytes + alphaBytes))
+        return false;
+    {
+        std::lock_guard<gm20b::Mutex> l(xrPadMutex());
+        const auto it = xrPadMap().find({&dev, va});
+        if (it != xrPadMap().end()) {
+            const bool needsZero = !it->second.zeroed;
+            it->second.zeroed = true;
+            out = {it->second.buf, it->second.alphaOffset, it->second.wordBytes, it->second.alphaBytes, needsZero};
+            return true;
+        }
+    }
+    Buffer buf;
+    if (!dev.createBuffer(wordBytes + alphaBytes, buf, false, false))
+        return false;
+    Buffer drop;
+    {
+        std::lock_guard<gm20b::Mutex> l(xrPadMutex());
+        auto [it, inserted] =
+            xrPadMap().emplace(XrPadKey{&dev, va}, XrPadEntry{buf, wordBytes, wordBytes, alphaBytes, true});
+        if (inserted) {
+            gXrPadCount.fetch_add(1, std::memory_order_relaxed);
+            out = {buf, wordBytes, wordBytes, alphaBytes, true};
+        } else {
+            drop = buf;
+            const bool needsZero = !it->second.zeroed;
+            it->second.zeroed = true;
+            out = {it->second.buf, it->second.alphaOffset, it->second.wordBytes, it->second.alphaBytes, needsZero};
+        }
+    }
+    if (drop.va)
+        dev.destroyBuffer(drop);
+    return true;
+}
+
+void destroyXrPad(Device &dev, uint64_t va)
+{
+    if (!va || !gXrPadCount.load(std::memory_order_relaxed))
+        return;
+    Buffer drop;
+    {
+        std::lock_guard<gm20b::Mutex> l(xrPadMutex());
+        const auto it = xrPadMap().find({&dev, va});
+        if (it == xrPadMap().end())
+            return;
+        drop = it->second.buf;
+        xrPadMap().erase(it);
+        gXrPadCount.fetch_sub(1, std::memory_order_relaxed);
+    }
+    if (drop.va)
+        dev.destroyBuffer(drop);
+}
 
 bool shape(uint32_t width, uint32_t height, uint32_t format, Texture &t)
 {
@@ -386,6 +485,8 @@ void Device::destroyTexture(Texture &t)
         t = {};
         return;
     }
+    if (t.va)
+        destroyXrPad(*this, t.va);
     closeSparseWindow(t);
     if (t.xrPlanes && t.chroma && t.chroma->memoryless)
         t.chroma->tic = 0;  // its header is the pair's second, freed with the pair

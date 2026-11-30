@@ -105,7 +105,7 @@ bool makeXrWords(SwitchMetalTexture *t, IOSurfaceRef s)
         t->_cpuRows = static_cast<uint8_t *>(IOSurfaceGetBaseAddress(s)) + offset;
         t->_cpuPitch = pitch;
     }
-    if (!keepExtendedRange(d, t->_raw, false) || !t->_raw.standIn) {
+    if (!keepExtendedRange(d, t->_raw, true) || !t->_raw.standIn) {
         gm20b::surfaceRefusal = "no memory or texture header for the stand-in it is sampled through";
         gRM->raw->destroyTexture(t->_raw);
         return false;
@@ -321,7 +321,7 @@ const char *ycbcrPlan(MTLTextureDescriptor *d, IOSurfaceRef s, NSUInteger plane,
             IOSurfaceGetID(s), base, IOSurfaceGetAllocSize(s), s, offset & ~15ull, uint32_t(d.width),
             uint32_t(d.height), uint32_t(gpuPitch), uint32_t(d.pixelFormat), t->_raw, producesTexture(d));
         keepCpuRows(t, static_cast<uint8_t *>(base) + offset, pitch);
-        if (t->_gm20bOk && !keepExtendedRange(d, t->_raw, false)) {
+        if (t->_gm20bOk && !keepExtendedRange(d, t->_raw, true)) {
             gm20b::surfaceRefusal = "no memory or texture header for the stand-in it is sampled through";
             gRM->raw->destroyTexture(t->_raw);
             t->_gm20bOk = false;
@@ -335,7 +335,7 @@ const char *ycbcrPlan(MTLTextureDescriptor *d, IOSurfaceRef s, NSUInteger plane,
         keepCpuRows(t, static_cast<uint8_t *>(base) + offset, pitch);
         if (t->_gm20bOk && gm20b::nativePictureFormat(IOSurfaceGetPixelFormat(s)))
             t->_raw.nativePlane = uint32_t(plane);
-        if (t->_gm20bOk && !keepExtendedRange(d, t->_raw, false)) {
+        if (t->_gm20bOk && !keepExtendedRange(d, t->_raw, true)) {
             gm20b::surfaceRefusal = "no memory or texture header for the stand-in it is sampled through";
             gRM->raw->destroyTexture(t->_raw);
             t->_gm20bOk = false;
