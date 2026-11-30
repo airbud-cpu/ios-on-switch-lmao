@@ -605,11 +605,30 @@ fn sm53_storage_rop_tracks_native_target_and_half_channels() {
     let rgba8 = form(&blended(PixelFormat::RGBA8Unorm), false, WRITES, &sm53).expect("rgba8");
     assert_eq!(rgba8.native_target, NativeShaderTarget::Sm53);
     assert!(modelled_blend(&rgba8).is_some_and(|b| b.gm20b_unorm8));
+    assert_eq!(rop_half_rules(&rgba8), None);
 
     let rgba16f = form(&blended(PixelFormat::RGBA16Float), false, WRITES, &sm53).expect("rgba16f");
     assert_eq!(rgba16f.native_target, NativeShaderTarget::Sm53);
     assert!(modelled_blend(&rgba16f).is_some_and(|b| !b.gm20b_unorm8));
     assert_eq!(rop_half_channels(rgba16f.format), Some(4));
+    assert_eq!(
+        rop_half_rules(&rgba16f),
+        Some([Some(crate::pipeline::color_writes::HALF_NEAREST); 4])
+    );
+    let rg16f = form(&blended(PixelFormat::RG16Float), false, WRITES, &sm53).expect("rg16f");
+    assert_eq!(
+        rop_half_rules(&rg16f),
+        Some([
+            Some(crate::pipeline::color_writes::HALF_NEAREST),
+            Some(crate::pipeline::color_writes::HALF_NEAREST),
+            None,
+            None,
+        ])
+    );
+    let non_sm53 = profile("nvidia-rtx5080-laptop", &[]);
+    let rgba16f_generic =
+        form(&blended(PixelFormat::RGBA16Float), false, WRITES, &non_sm53).expect("rgba16f");
+    assert_eq!(rop_half_rules(&rgba16f_generic), None);
     assert_eq!(rop_half_channels(vk::Format::R16_SFLOAT), Some(1));
     assert_eq!(rop_half_channels(vk::Format::R16G16_SFLOAT), Some(2));
     assert_eq!(rop_half_channels(vk::Format::R8G8B8A8_UNORM), None);
