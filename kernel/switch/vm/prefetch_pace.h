@@ -90,7 +90,7 @@ static inline uint32_t switch_pace_replay_stop_reason(const struct switch_prefet
 
 static inline uint32_t switch_pace_boot_stop_reason(const struct switch_prefetch_pace *p)
 {
-    return __atomic_load_n(&p->boot_stop, __ATOMIC_RELAXED);
+    return __atomic_load_n(&p->boot_stop, __ATOMIC_ACQUIRE);
 }
 
 static inline bool switch_pace_can_issue(const struct switch_prefetch_pace *p)

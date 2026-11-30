@@ -274,7 +274,6 @@ uint32_t switch_vm_prefetch_wait_stop(void)
         /* Do not publish g_pace.waiting: switch_vm_prefetch_stop() wakes unconditionally, and leaving waiting 0 avoids
          * page-use wakeups while waiting for Boot Complete. */
         assert_wait((event_t)&g_pace_event, THREAD_UNINT);
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
         if (switch_pace_boot_stop_reason(&g_pace) != SWITCH_PREFETCH_STOP_NONE) {
             clear_wait(current_thread(), THREAD_AWAKENED);
             continue;
