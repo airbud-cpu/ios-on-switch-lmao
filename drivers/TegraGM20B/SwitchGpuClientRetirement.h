@@ -127,6 +127,7 @@ void AGXDeviceUserClient::snapshotBindingSlotLocked(RetiredBinding *record, uint
 
 void AGXDeviceUserClient::sealRetiredLocked(uint64_t publishedGen)
 {
+	uint32_t newlyWaiting = 0;
 	for (auto *record = retired_; record; record = record->next) {
 		if (!record->unsealed)
 			continue;
@@ -138,6 +139,7 @@ void AGXDeviceUserClient::sealRetiredLocked(uint64_t publishedGen)
 				__atomic_load_n(&submitActive_[slot], __ATOMIC_ACQUIRE);
 			if ((active & 1u) && (active >> 1) < publishedGen) {
 				record->submitWaitMask |= (1u << slot);
+				newlyWaiting |= (1u << slot);
 				continue;
 			}
 			if (chans_[slot]) {
@@ -154,6 +156,27 @@ void AGXDeviceUserClient::sealRetiredLocked(uint64_t publishedGen)
 				snapshotBindingSlotLocked(record, slot);
 			}
 		}
+	}
+	if (newlyWaiting) {
+		// Dekker pair with SubmitJob exit: publish wait bits before re-checking submitActive_.
+		__atomic_fetch_or(&submitRetireWaitMask_, newlyWaiting, __ATOMIC_RELEASE);
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+		uint32_t waitMask = 0;
+		for (auto *record = retired_; record; record = record->next) {
+			uint32_t pending = record->submitWaitMask & newlyWaiting;
+			while (pending) {
+				const uint32_t slot = uint32_t(__builtin_ctz(pending));
+				pending &= pending - 1;
+				const uint64_t active =
+					__atomic_load_n(&submitActive_[slot], __ATOMIC_ACQUIRE);
+				if (!((active & 1u) && (active >> 1) < record->submitWaitGen)) {
+					snapshotBindingSlotLocked(record, slot);
+					record->submitWaitMask &= ~(1u << slot);
+				}
+			}
+			waitMask |= record->submitWaitMask;
+		}
+		__atomic_store_n(&submitRetireWaitMask_, waitMask, __ATOMIC_RELEASE);
 	}
 }
 
@@ -350,6 +373,10 @@ void AGXDeviceUserClient::retireBatch()
 	BoIndex::Table *retiredTokens = tokenIndex_.takeRetired();
 #endif
 	const bool mutation = submitGate_.mutating();
+	uint32_t waitMask = 0;
+	for (auto *record = retired_; record; record = record->next)
+		waitMask |= record->submitWaitMask;
+	__atomic_store_n(&submitRetireWaitMask_, waitMask, __ATOMIC_RELEASE);
 	__atomic_store_n(&retirementPending_, unsigned(retired_ || readyBos_), __ATOMIC_RELEASE);
 	const bool again = readyBos_ || retireRemaining_ ||
 			   retireScanEpoch_ != __atomic_load_n(&retirementEpoch_, __ATOMIC_ACQUIRE);
@@ -549,6 +576,7 @@ void AGXDeviceUserClient::reap(bool force)
 		readyBos_ = bo->next;
 		releaseBo(bo);
 	}
+	__atomic_store_n(&submitRetireWaitMask_, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&retirementPending_, 0u, __ATOMIC_RELEASE);
 }
 

@@ -138,7 +138,7 @@ void AGXDeviceUserClient::leaveSubmitGateForWait(uint32_t slot, JobScratch &job,
 	if (__atomic_load_n(&submitActive_[slot], __ATOMIC_RELAXED)) {
 		__atomic_store_n(&submitActive_[slot], 0u, __ATOMIC_RELEASE);
 		__atomic_thread_fence(__ATOMIC_SEQ_CST);
-		if (__atomic_load_n(&retirementPending_, __ATOMIC_ACQUIRE))
+		if (__atomic_load_n(&submitRetireWaitMask_, __ATOMIC_ACQUIRE) & (1u << slot))
 			scheduleRetirement();
 	}
 	if (set)
@@ -238,7 +238,7 @@ IOReturn AGXDeviceUserClient::runJob(const SwitchGpuJobRecord &record, JobScratc
 		if (__atomic_load_n(&submitActive_[slot], __ATOMIC_RELAXED)) {
 			__atomic_store_n(&submitActive_[slot], 0u, __ATOMIC_RELEASE);
 			__atomic_thread_fence(__ATOMIC_SEQ_CST);
-			if (__atomic_load_n(&retirementPending_, __ATOMIC_ACQUIRE))
+			if (__atomic_load_n(&submitRetireWaitMask_, __ATOMIC_ACQUIRE) & (1u << slot))
 				scheduleRetirement();
 		}
 		if (set && job.setHeld) {
@@ -490,9 +490,10 @@ IOReturn AGXDeviceUserClient::runJobUses(const SwitchGpuJobRecord &record, JobSc
 	const uint32_t sharedNamed = 0;
 	(void)sharedNamed;
 #endif
-	const bool needViews = tgm_views_job_writes_needed(job.written, writtenCount) != 0;
+	const bool needViews =
+		writtenCount && tgm_views_job_writes_needed(job.written, writtenCount) != 0;
 	const bool needPreclean =
-		count && switch_gpu_backing_preclean_needed(job.uses, useTotal) != 0;
+		count && useTotal && switch_gpu_backing_preclean_needed(job.uses, useTotal) != 0;
 	if (needViews || needPreclean) {
 		if (needViews) {
 			for (uint32_t i = 0; i < writtenCount; ++i)

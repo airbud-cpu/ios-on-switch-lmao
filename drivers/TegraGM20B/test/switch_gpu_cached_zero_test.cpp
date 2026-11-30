@@ -546,7 +546,7 @@ TEST_F(CachedZero, ChangedAllocationCannotReuseAnOldPageMapping)
 
 TEST_F(CachedZero, MappedByteBudgetIsBoundedAndReleasedMappingsRestoreCapacity)
 {
-	Allocation a(16384), b(16384), c(1);
+	Allocation a(32768), b(32768), c(1);
 	ASSERT_EQ(a.submit(), 0);
 	ASSERT_EQ(b.submit(), 0);
 	EXPECT_EQ(c.submit(), -28);

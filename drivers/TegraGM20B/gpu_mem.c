@@ -394,6 +394,7 @@ static int mem_hold_ram(const uint64_t *pas, uint32_t from, uint32_t npages, u64
 	u64 *ram = NULL;
 	u32 count = 0;
 	u32 i = 0;
+	int all_ram = 0;
 	int ret = 0;
 	if (!switch_gpu_smmu_ram_ready())
 		return 0;
@@ -401,28 +402,38 @@ static int mem_hold_ram(const uint64_t *pas, uint32_t from, uint32_t npages, u64
 		count += !mem_pool_page(pas[i]);
 	if (!count)
 		return 0;
-	ram = kmalloc_array(count, sizeof(*ram), GFP_KERNEL);
+	all_ram = count == npages - from;
 	if (!*pages) {
 		*pages = kmalloc_array(npages, sizeof(**pages), GFP_KERNEL);
-		if (*pages)
+		if (!*pages)
+			return -ENOMEM;
+		if (!all_ram || from)
 			memcpy(*pages, pas, (size_t)npages * sizeof(**pages));
 	}
-	if (!ram || !*pages) {
+	if (all_ram) {
+		ret = switch_gpu_smmu_hold(pas + from, count);
+	} else {
+		ram = kmalloc_array(count, sizeof(*ram), GFP_KERNEL);
+		if (!ram)
+			return -ENOMEM;
+		count = 0;
+		for (i = from; i < npages; ++i) {
+			if (!mem_pool_page(pas[i]))
+				ram[count++] = pas[i];
+		}
+		ret = switch_gpu_smmu_hold(ram, count);
 		kfree(ram);
-		return -ENOMEM;
 	}
-	count = 0;
-	for (i = from; i < npages; ++i) {
-		if (!mem_pool_page(pas[i]))
-			ram[count++] = pas[i];
-	}
-	ret = switch_gpu_smmu_hold(ram, count);
-	kfree(ram);
 	if (ret)
 		return ret;
-	for (i = from; i < npages; ++i) {
-		if (!mem_pool_page(pas[i]))
+	if (all_ram) {
+		for (i = from; i < npages; ++i)
 			(*pages)[i] = switch_gpu_smmu_ram_pa(pas[i]);
+	} else {
+		for (i = from; i < npages; ++i) {
+			if (!mem_pool_page(pas[i]))
+				(*pages)[i] = switch_gpu_smmu_ram_pa(pas[i]);
+		}
 	}
 	return 0;
 }

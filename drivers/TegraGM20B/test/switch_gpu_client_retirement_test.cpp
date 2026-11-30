@@ -749,9 +749,12 @@ TEST_F(ClientRetirement, BoundSharedBoFreeWaitsForTheResolvedJobsDoorbellWithout
 	EXPECT_EQ(client.boFree(&request), kIOReturnSuccess);
 	EXPECT_EQ(client.submitGate_.mutations, 0u) << "boFree must not stall on submitGate_";
 	EXPECT_EQ(client.nbinds_, 0u);
+	EXPECT_EQ(client.submitRetireWaitMask_, 1u)
+		<< "only slot 0 has an active pre-free submitter waiting for retirement";
 	IOLockUnlock(client.lock_);
 
 	client.retireBatch();
+	EXPECT_EQ(client.submitRetireWaitMask_, 1u);
 	EXPECT_EQ(gpuRead(va), 0x6d)
 		<< "PTEs must stay mapped while the pre-free submitter is still active";
 	const uint32_t submitted = ++chan.submitted;
@@ -760,6 +763,8 @@ TEST_F(ClientRetirement, BoundSharedBoFreeWaitsForTheResolvedJobsDoorbellWithout
 	IOLockUnlock(client.submitLocks_[0]);
 
 	client.retireBatch();
+	EXPECT_EQ(client.submitRetireWaitMask_, 0u)
+		<< "wait mask clears once slot 0's fence is snapshotted, even while GPU work is pending";
 	ASSERT_NE(client.retired_, nullptr);
 	EXPECT_EQ(client.retired_->snapshots[0].value, submitted);
 	EXPECT_EQ(gpuRead(va), 0x6d);

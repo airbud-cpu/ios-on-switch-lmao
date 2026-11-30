@@ -25,7 +25,7 @@ namespace
 {
 constexpr uint32_t kJobs = 8;
 constexpr uint64_t kPage = 4096, kPushVa = 1ULL << 20, kWindow = 256ULL << 20;
-constexpr uint64_t kMappedLimit = 128ULL << 20;
+constexpr uint64_t kMappedLimit = 256ULL << 20;
 
 struct Job {
 	switch_gpu_cached_mapping *mapping;

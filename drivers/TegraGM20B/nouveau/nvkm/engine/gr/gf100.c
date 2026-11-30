@@ -1188,9 +1188,11 @@ gf100_gr_zbc_init(struct gf100_gr *gr)
 			      0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff };
 	const u32 f32_1[] = { 0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000,
 			      0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000 };
-	/* nvgpu's opaque black (gr_gk20a_load_zbc_default_table), Metal's default clear colour, for RGBA8 and BGRA8 */
+	/* nvgpu's opaque black (gr_gk20a_load_zbc_default_table), Metal's default clear colour, for RGBA8, BGRA8 and RGBA16F */
 	const u32 black[] = { 0x00000000, 0x00000000, 0x00000000, 0x3f800000,
 			      0xff000000, 0x00000000, 0x00000000, 0x00000000 };
+	const u32 black_f16[] = { 0x00000000, 0x00000000, 0x00000000, 0x3f800000,
+				  0x00000000, 0x3c000000, 0x00000000, 0x00000000 };
 	struct nvkm_ltc *ltc = gr->base.engine.subdev.device->ltc;
 	int index;
 
@@ -1200,6 +1202,8 @@ gf100_gr_zbc_init(struct gf100_gr *gr)
 		gf100_gr_zbc_color_get(gr, 4,  &f32_1[0],  &f32_1[4]);
 		gf100_gr_zbc_color_get(gr, FERMI_A_ZBC_COLOR_V0_FMT_A8B8G8R8, &black[0], &black[4]);
 		gf100_gr_zbc_color_get(gr, FERMI_A_ZBC_COLOR_V0_FMT_A8R8G8B8, &black[0], &black[4]);
+		gf100_gr_zbc_color_get(gr, FERMI_A_ZBC_COLOR_V0_FMT_RF16_GF16_BF16_AF16,
+				       &black_f16[0], &black_f16[4]);
 		gf100_gr_zbc_depth_get(gr, 1, 0x00000000, 0x00000000);
 		gf100_gr_zbc_depth_get(gr, 1, 0x3f800000, 0x3f800000);
 		if (gr->func->zbc->stencil_get) {

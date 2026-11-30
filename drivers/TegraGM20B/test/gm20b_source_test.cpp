@@ -254,6 +254,17 @@ TEST(GM20BPoolPolicySource, SmmuCompressibleLimitsStayBounded)
 {
 	EXPECT_TRUE(clientCode().has("constexpr tgm_pool::SmmuCompLimits kSmmuCompLimits = {256ULL "
 				     "<< 20, 96ULL << 20, 64ULL << 20};"));
+	const CodeText alloc = Block(client(), "IOReturn AGXDeviceUserClient::boAlloc(");
+	const CodeText chunks = alloc.between("if (!ret && compressible) {",
+					      "if (!ret && (in->flags & TegraGM20BBoCoherent)) {");
+	EXPECT_TRUE(chunks.has("spareTake(in->bytes, SWITCH_GPU_SPARE_CACHED, charge.critical)"))
+		<< "SMMU compressible fallback must draw from cached spares before CPU zero-fill";
+	EXPECT_TRUE(alloc.has("switch_gpu_pin_cached(bo->pas, bo->backing_pages, bo->npages, "
+			      "smmuBuf, SWITCH_GPU_SPARE_CACHED, smmuMap)"))
+		<< "SMMU compressible buffers recycle through the cached spare pool";
+	const CodeText submit = Block(client(), "IOReturn AGXDeviceUserClient::runJob(");
+	EXPECT_TRUE(submit.has("__atomic_load_n(&submitRetireWaitMask_, __ATOMIC_ACQUIRE)"))
+		<< "SubmitJob exit only wakes retirement when a retired binding waits on this slot";
 }
 
 TEST(GM20BPoolScrubSource, NoCpuClearOfTheReservedPool)
@@ -1652,6 +1663,9 @@ TEST(GM20BPresentSource, TheCopyResetHookCutsTwiceThroughTheKernelStallRuleAndNe
 	EXPECT_FALSE(CodeText(hook).has("nvxnu_panic("));
 	EXPECT_TRUE(Block(SourceText("../recover_held.c"), "int tgm_recover_resident(")
 			    .has("tgm_engine_contexts_held("));
+	const std::string recover = SourceText("../recover.c");
+	EXPECT_TRUE(Block(recover, "int tgm_recover_copy_reset(").has("tgm_engine_holds_context("));
+	EXPECT_TRUE(Block(recover, "static void ctxsw_work(").has("tgm_engine_holds_context("));
 	const CodeText redo = Block(gpu(), "void tgm_present_redo_work(");
 	EXPECT_TRUE(
 		redo.before("#if TGM_DEBUG_PROBES again = (u32)tgm_copy_reset_again_take(); #endif",

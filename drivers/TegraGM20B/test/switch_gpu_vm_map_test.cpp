@@ -696,3 +696,54 @@ TEST_F(VmMap, HybridSmmuPrefixAndDirectPaTailMapsBigLptPlusSmallSptAndUnmapsClea
 		EXPECT_EQ(calls[6].bytes, uint64_t(tail) * PAGE_SIZE);
 	}
 }
+
+TEST_F(VmMap, WholeBigFastPathRequiresViewAlignment)
+{
+	pages.resize(33);
+	pages[0] = 0x80001000;
+	for (unsigned i = 1; i < pages.size(); ++i)
+		pages[i] = 0x80010000 + (i - 1) * PAGE_SIZE;
+	memory = {{12, pages.size() * PAGE_SIZE},
+		  pages.size() * PAGE_SIZE,
+		  12,
+		  pages.data(),
+		  u32(pages.size()),
+		  nullptr,
+		  false};
+	mem_prepare_big_views(&memory);
+	ASSERT_NE(memory.big_views, nullptr);
+	ASSERT_EQ(memory.big_views->offset, PAGE_SIZE);
+	ASSERT_EQ(memory.big_views->bytes, 2u * SWITCH_GPU_BIG_BYTES);
+
+	switch_gpu_mapping *mapping = nullptr;
+	ASSERT_EQ(switch_gpu_vm_map_volatile(&a, 0x40000000, SWITCH_GPU_BIG_BYTES, &memory,
+					     SWITCH_GPU_BIG_BYTES, 0, 0, 1, &mapping),
+		  0);
+	ASSERT_EQ(mapping->count, 1u);
+	EXPECT_EQ(mapping->entries[0].shift, 12u);
+	switch_gpu_vm_unmap(&a, &mapping);
+
+	pages.resize(32);
+	for (unsigned i = 0; i < pages.size(); ++i)
+		pages[i] = 0x80010000 + i * PAGE_SIZE;
+	while (memory.big_views) {
+		auto *view = memory.big_views;
+		memory.big_views = view->next;
+		free(view);
+	}
+	memory = {{12, pages.size() * PAGE_SIZE},
+		  pages.size() * PAGE_SIZE,
+		  12,
+		  pages.data(),
+		  u32(pages.size()),
+		  nullptr,
+		  false};
+	mem_prepare_big_views(&memory);
+	ASSERT_EQ(switch_gpu_vm_map_volatile(&a, 0x40000000, 2u * SWITCH_GPU_BIG_BYTES, &memory, 0,
+					     0, 0, 1, &mapping),
+		  0);
+	ASSERT_EQ(mapping->count, 1u);
+	EXPECT_EQ(mapping->entries[0].shift, 16u);
+	EXPECT_EQ(mapping->entries[0].bytes, 2u * SWITCH_GPU_BIG_BYTES);
+	switch_gpu_vm_unmap(&a, &mapping);
+}

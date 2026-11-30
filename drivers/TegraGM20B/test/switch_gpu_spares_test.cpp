@@ -175,9 +175,9 @@ TEST(Spares, ARefilledSpareIsWhole128KiBUnits)
 // (17.3 ms). From boot, before any miss, a warm class serves it.
 TEST(Spares, ALaunchSizedTargetFindsAWarmSpareFromBoot)
 {
-	const auto warm = [](uint32_t asked) {
+	const auto warm = [](uint32_t asked, switch_gpu_spare_kind kind) {
 		for (const switch_gpu_spare_warm &w : SWITCH_GPU_SPARE_WARM)
-			if (w.ready &&
+			if (w.kind == kind && w.ready &&
 			    switch_gpu_spare_serves(asked, switch_gpu_spare_class_up(w.bytes)))
 				return true;
 		return false;
@@ -185,9 +185,11 @@ TEST(Spares, ALaunchSizedTargetFindsAWarmSpareFromBoot)
 	constexpr uint64_t kPitch = 1792 * 8, kRows = 1472;
 	for (const uint64_t bytes : {kPitch * kRows, kPitch * ((kRows + 127) / 128 * 128)}) {
 		const uint32_t asked = switch_gpu_spare_class_up(bytes);
-		EXPECT_TRUE(warm(asked))
+		EXPECT_TRUE(warm(asked, SWITCH_GPU_SPARE_CACHED))
 			<< bytes << " bytes, class of " << switch_gpu_spare_class_bytes(asked);
 	}
+	EXPECT_TRUE(warm(switch_gpu_spare_class_up(24ULL << 20), SWITCH_GPU_SPARE_WC));
+	EXPECT_TRUE(warm(switch_gpu_spare_class_up(16ULL << 20), SWITCH_GPU_SPARE_WC));
 }
 
 TEST(Spares, NoSpareIsGivenBackForAClassThatStillWouldNotFit)

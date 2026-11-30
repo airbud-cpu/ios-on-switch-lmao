@@ -211,7 +211,7 @@ static void map_volatile_stats(const struct tgm_mem *mem, const struct switch_gp
 			big += entry->bytes;
 		else
 			small += entry->bytes;
-		if (made->compressed)
+		if (made->compressed || entry->shift != PAGE_SHIFT)
 			planned += entry->bytes;
 		else if (switch_gpu_mapping_next(mem->pages, mem->npages, entry->va, entry->offset,
 						 entry->bytes, &run) &&
@@ -243,7 +243,7 @@ int switch_gpu_vm_map_volatile(struct tgm_vm *vm, u64 va, u64 range, struct tgm_
 	u64 at = 0;
 	u32 count = 0, got = 0, i, ordered_scope;
 	int ret = 0, failed_get = 0;
-	bool compressed;
+	bool compressed, whole_big = false;
 	if (!mapping || !vm || !mem || !vm->owner || !range ||
 	    ((va | range | offset) & (PAGE_SIZE - 1)) || va < TGM_USER_VA_START ||
 	    range > TGM_KERNEL_VA || va > TGM_KERNEL_VA - range || offset > mem->bytes ||
@@ -254,14 +254,34 @@ int switch_gpu_vm_map_volatile(struct tgm_vm *vm, u64 va, u64 range, struct tgm_
 	if (!switch_gpu_vm_volatile_kind_ok(kind, vol) ||
 	    (compressed && !tgm_comp_bind_ok(va, offset, range, mem->page)))
 		return -EINVAL;
-	while (at < range) {
-		if (compressed)
-			run = (struct switch_gpu_mapping_run){range, SWITCH_GPU_BIG_SHIFT};
-		else if (!switch_gpu_mapping_next(mem->pages, mem->npages, va + at, offset + at,
-						  range - at, &run))
-			return -EINVAL;
-		++count;
-		at += run.bytes;
+	if (compressed) {
+		whole_big = true;
+	} else if (!((va | offset | range) & (SWITCH_GPU_BIG_BYTES - 1))) {
+		if (mem->page >= SWITCH_GPU_BIG_SHIFT) {
+			whole_big = true;
+		} else {
+			const struct switch_gpu_memory_view *view;
+			for (view = mem->big_views; view; view = view->next) {
+				if (offset >= view->offset &&
+				    !((offset - view->offset) & (SWITCH_GPU_BIG_BYTES - 1)) &&
+				    offset - view->offset <= view->bytes &&
+				    range <= view->bytes - (offset - view->offset)) {
+					whole_big = true;
+					break;
+				}
+			}
+		}
+	}
+	if (whole_big) {
+		count = 1;
+	} else {
+		while (at < range) {
+			if (!switch_gpu_mapping_next(mem->pages, mem->npages, va + at, offset + at,
+						     range - at, &run))
+				return -EINVAL;
+			++count;
+			at += run.bytes;
+		}
 	}
 	made = kzalloc(sizeof(*made) + count * sizeof(made->entries[0]), GFP_KERNEL);
 	if (!made)
@@ -269,16 +289,19 @@ int switch_gpu_vm_map_volatile(struct tgm_vm *vm, u64 va, u64 range, struct tgm_
 	made->count = count;
 	made->compressed = compressed ? 1 : 0;
 	made->l2_writable = (!read_only && !args.vol) ? 1 : 0;
-	at = 0;
-	for (i = 0; i < count; ++i) {
-		if (compressed)
-			run = (struct switch_gpu_mapping_run){range, SWITCH_GPU_BIG_SHIFT};
-		else
+	if (whole_big) {
+		made->entries[0] = (struct switch_gpu_mapping_entry){va, offset, range,
+								     SWITCH_GPU_BIG_SHIFT, 0};
+	} else {
+		at = 0;
+		for (i = 0; i < count; ++i) {
 			switch_gpu_mapping_next(mem->pages, mem->npages, va + at, offset + at,
 						range - at, &run);
-		made->entries[i] = (struct switch_gpu_mapping_entry){va + at, offset + at,
-								     run.bytes, run.shift, 0};
-		at += run.bytes;
+			made->entries[i] = (struct switch_gpu_mapping_entry){va + at, offset + at,
+									     run.bytes, run.shift,
+									     0};
+			at += run.bytes;
+		}
 	}
 	tgm_gate_enter();
 	mutex_lock(&vm->map_lock);

@@ -560,7 +560,7 @@ public:
 	thread_call_t wakeCall_ = &wakeStorage;
 	uint32_t promisesKept_ = 0;
 	uint32_t retiredCount_ = 0, retireRemaining_ = 0, retirementPending_ = 0,
-		 retirementStopped_ = 0;
+		 submitRetireWaitMask_ = 0, retirementStopped_ = 0;
 	uint64_t retirementEpoch_ = 0, retireScanEpoch_ = 0, pool_bytes_ = 0, control_bytes_ = 0,
 		 smmu_compressible_bytes_ = 0;
 	uint64_t bindGen_ = 1, boGen_ = 1;

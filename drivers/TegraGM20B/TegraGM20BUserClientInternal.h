@@ -561,7 +561,7 @@ class AGXDeviceUserClient : public IOUserClient
 
 	uint32_t pendingL2Flushes_ = 0;
 	uint32_t retiredCount_ = 0, retireRemaining_ = 0, retirementPending_ = 0,
-		 retirementStopped_ = 0;
+		 submitRetireWaitMask_ = 0, retirementStopped_ = 0;
 	uint64_t retirementEpoch_ = 0, retireScanEpoch_ = 0;
 	Mapping *maps_ = nullptr;  // under lock_
 	Binding *binds_ = nullptr;
