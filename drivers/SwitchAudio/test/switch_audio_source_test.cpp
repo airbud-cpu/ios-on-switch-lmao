@@ -625,3 +625,17 @@ TEST(SwitchAudioSource, RatesAscendingLinkPrefillAndIdleSiblingNotifications)
     ASSERT_NE(startCall, std::string::npos);
     EXPECT_LT(seedBump, startCall);
 }
+
+TEST(SwitchAudioSource, BuiltInInputMatchesSupportedRatesAndClockDomain)
+{
+    const std::string plugin = SourceText("../hal/SwitchAudioPlugIn.c");
+    const std::string rates = Between(plugin, "static UInt32 ratesOf(", "\n}\n");
+    EXPECT_THAT(rates, Not(HasSubstr("kMic")));
+    EXPECT_THAT(plugin, HasSubstr("REPLY(UInt32, o == kMic ? kMicClockDomain : kClockDomain);"));
+    EXPECT_THAT(plugin, Not(HasSubstr("o == kMic ? 0 : kClockDomain")));
+    const std::string perf = Between(plugin, "static OSStatus PerformDeviceConfigurationChange(", "\n}\n");
+    EXPECT_THAT(perf, HasSubstr("return performMicRateChange(a);"));
+    const std::string zts = Between(plugin, "static OSStatus GetZeroTimeStamp(", "\n}\n");
+    EXPECT_THAT(zts, HasSubstr("atomic_load_explicit(&gMicTicksPerFrame, memory_order_acquire)"));
+    EXPECT_THAT(plugin, Not(HasSubstr("gHostTicksPerFrame")));
+}
