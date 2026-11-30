@@ -39,6 +39,8 @@ static struct {
     uint32_t thread_active;
     uint32_t thread_done;
     int done_event;
+    uint64_t replay_list_bytes;
+    uint64_t replay_skipped_bytes;
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
     thread_call_t diag_call;
     uint32_t diag_stop;
@@ -310,6 +312,8 @@ static uint32_t switch_prefetch_replay_runs(const struct switch_prefetch_run *ru
     for (uint32_t i = 0; i < run_count; ++i) {
         list_bytes += (uint64_t)runs[i].pages * SWITCH_PREFETCH_LIST_PAGE;
     }
+    g_prefetch.replay_list_bytes = list_bytes;
+    g_prefetch.replay_skipped_bytes = 0;
     const uint64_t list_vm_pages = (list_bytes + PAGE_SIZE - 1u) >> PAGE_SHIFT;
     const uint64_t bound = switch_vm_prefetch_begin(list_vm_pages, current_thread());
     if (bound == 0u) {
@@ -326,6 +330,7 @@ static uint32_t switch_prefetch_replay_runs(const struct switch_prefetch_run *ru
     struct switch_prefetch_file_meta vp_meta = {0};
     bool vp_valid = false;
     uint32_t file_count = 0;
+    uint64_t skipped_bytes = 0;
     uint64_t second_abs = 0;
     nanoseconds_to_absolutetime(NSEC_PER_SEC, &second_abs);
     const uint64_t start_abs = mach_absolute_time();
@@ -357,8 +362,10 @@ static uint32_t switch_prefetch_replay_runs(const struct switch_prefetch_run *ru
             }
         }
         const struct switch_prefetch_run *run = &runs[i];
+        const uint64_t run_bytes = (uint64_t)run->pages * SWITCH_PREFETCH_LIST_PAGE;
         mount_t mp = switch_prefetch_mount_at(run->volume);
         if (mp == NULL) {
+            skipped_bytes += run_bytes;
             continue;
         }
         if (run->file_id != vp_file_id || run->volume != vp_volume) {
@@ -390,10 +397,12 @@ static uint32_t switch_prefetch_replay_runs(const struct switch_prefetch_run *ru
         }
         if (!vp_valid ||
             !switch_prefetch_run_matches_file(run, vp_meta.file_size, vp_meta.mtime_sec, vp_meta.mtime_nsec)) {
+            skipped_bytes += run_bytes;
             continue;
         }
         struct switch_prefetch_pagein in;
         if (!switch_prefetch_run_pagein(run, SWITCH_PREFETCH_LIST_PAGE, PAGE_SIZE, vp_meta.file_size, &in)) {
+            skipped_bytes += run_bytes;
             continue;
         }
         int err = 0;
@@ -402,6 +411,7 @@ static uint32_t switch_prefetch_replay_runs(const struct switch_prefetch_run *ru
     if (vp != NULLVP) {
         vnode_put(vp);
     }
+    g_prefetch.replay_skipped_bytes = skipped_bytes;
     switch_cluster_record_set_skip_thread(NULL);
     switch_vm_prefetch_end_replay();
     switch_vm_prefetch_wait_inflight_drain();
@@ -425,6 +435,7 @@ static void switch_prefetch_thread(void *parameter, wait_result_t w __unused)
     size_t runs_bytes = 0;
     uint32_t file_count = 0;
     bool have_key = false;
+    bool list_loaded = false;
 
     if (switch_vm_prefetch_boot_stop_reason() == SWITCH_PREFETCH_STOP_NONE) {
         have_key = switch_prefetch_expected_key(&key);
@@ -436,6 +447,7 @@ static void switch_prefetch_thread(void *parameter, wait_result_t w __unused)
             if (runs == NULL) {
                 os_log(OS_LOG_DEFAULT, "SwitchBootPrefetch: no list to replay (%s); this boot records one", why);
             } else if (run_count != 0u) {
+                list_loaded = true;
                 files_bytes = (size_t)run_count * sizeof(*files);
                 files = (struct switch_named_file *)kalloc_data(files_bytes, Z_WAITOK);
             }
@@ -479,12 +491,41 @@ static void switch_prefetch_thread(void *parameter, wait_result_t w __unused)
 
     const uint32_t appended = switch_cluster_record_stop();
     if (stop_reason == SWITCH_PREFETCH_STOP_BOOT_COMPLETE && have_key && log != NULL) {
-        mount_t mounts[SWITCH_PREFETCH_VOLUME_COUNT];
-        for (unsigned v = 0; v < SWITCH_PREFETCH_VOLUME_COUNT; ++v) {
-            mounts[v] = switch_prefetch_mount_at(v);
+        uint64_t replayed_pages = 0;
+        uint64_t used_pages = 0;
+        uint64_t reclaimed_pages = 0;
+        switch_vm_prefetch_counts(&replayed_pages, &used_pages, &reclaimed_pages);
+        const uint32_t entries = appended < SWITCH_PREFETCH_LOG_ENTRIES ? appended : SWITCH_PREFETCH_LOG_ENTRIES;
+        const struct switch_prefetch_coverage coverage = {
+            .list_loaded = list_loaded,
+            .replay_stopped_by_pressure = switch_vm_prefetch_replay_stop_reason() == SWITCH_PREFETCH_STOP_PRESSURE,
+            .list_bytes = g_prefetch.replay_list_bytes,
+            .skipped_bytes = g_prefetch.replay_skipped_bytes,
+            .replayed_bytes = replayed_pages << PAGE_SHIFT,
+            .used_bytes = used_pages << PAGE_SHIFT,
+            .reclaimed_bytes = reclaimed_pages << PAGE_SHIFT,
+            .logged_bytes = switch_prefetch_logged_bytes(log, entries),
+            .appended = appended,
+            .log_capacity = SWITCH_PREFETCH_LOG_ENTRIES,
+        };
+        if (switch_prefetch_should_save(&coverage)) {
+            mount_t mounts[SWITCH_PREFETCH_VOLUME_COUNT];
+            for (unsigned v = 0; v < SWITCH_PREFETCH_VOLUME_COUNT; ++v) {
+                mounts[v] = switch_prefetch_mount_at(v);
+            }
+            switch_prefetch_save_next(&log, log_bytes, appended, files, file_count, &key, mounts, g_prefetch.fsids,
+                                      SWITCH_PREFETCH_VOLUME_COUNT);
         }
-        switch_prefetch_save_next(&log, log_bytes, appended, files, file_count, &key, mounts, g_prefetch.fsids,
-                                  SWITCH_PREFETCH_VOLUME_COUNT);
+#if DEVELOPMENT || DEBUG
+        else {
+            const uint64_t miss_bytes =
+                coverage.logged_bytes > coverage.used_bytes ? coverage.logged_bytes - coverage.used_bytes : 0u;
+            os_log(OS_LOG_DEFAULT,
+                   "SwitchBootPrefetch: list kept (warm: %llu MiB replayed, %llu used, %llu miss, %llu skipped)",
+                   coverage.replayed_bytes >> 20, coverage.used_bytes >> 20, miss_bytes >> 20,
+                   coverage.skipped_bytes >> 20);
+        }
+#endif
     }
 
     if (log != NULL) {

@@ -176,6 +176,21 @@ TEST(SwitchPrefetchRecord, DataFilesAreNamedByTheirVnodeFirst)
     EXPECT_EQ(groups[0].file_id, kFileB);
 }
 
+TEST(SwitchPrefetchRecord, LoggedBytesCountsOnlyValidVolumeEntries)
+{
+    const File root = {(void *)0xa200, 1, SWITCH_PREFETCH_VOL_ROOT, kFileA};
+    const File data = {(void *)0xb200, 2, SWITCH_PREFETCH_VOL_DATA, kFileB};
+    const File invalidVol = {(void *)0xc200, 3, SWITCH_PREFETCH_VOLUME_COUNT, 0x303};
+    const switch_record_entry log[] = {
+        entry(root, 0, kVmPage, 1),
+        entry(data, 0, 2 * kVmPage, 2),
+        entry(root, kVmPage, kVmPage, 0),       // incomplete (when == 0)
+        entry(root, 2 * kVmPage, 0, 3),         // zero length
+        entry(invalidVol, 0, kVmPage, 4),       // out-of-range volume
+    };
+    EXPECT_EQ(switch_prefetch_logged_bytes(log, 5), 3 * kVmPage);
+}
+
 namespace {
 
 std::string between(const std::string &text, const std::string &from, const std::string &to)

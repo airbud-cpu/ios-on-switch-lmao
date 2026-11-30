@@ -102,6 +102,7 @@ extern uint32_t switch_vm_prefetch_wait_stop(void);
 extern uint32_t switch_vm_prefetch_stop(uint32_t reason);
 extern uint32_t switch_vm_prefetch_replay_stop_reason(void);
 extern uint32_t switch_vm_prefetch_boot_stop_reason(void);
+extern void switch_vm_prefetch_counts(uint64_t *replayed_pages, uint64_t *used_pages, uint64_t *reclaimed_pages);
 
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
 struct switch_cluster_io_snapshot {

@@ -136,9 +136,8 @@ uint64_t switch_vm_prefetch_begin(uint64_t list_vm_pages, void *replay_thread)
 
 void switch_vm_prefetch_end_replay(void)
 {
-#if !((DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO)
-    switch_pace_deactivate(&g_pace);
-#endif
+    /* Keep pacing counters active until switch_vm_prefetch_finish() at Boot Complete so first-use and reclaim
+     * coverage counts include pages consumed after the replay loop drains. */
 }
 
 /* Called only after the in-flight drain: XNU's busy-page raise (switch_upl_below_waiter) and the SD queue's replay
@@ -272,17 +271,23 @@ uint32_t switch_vm_prefetch_wait_stop(void)
         if (reason != SWITCH_PREFETCH_STOP_NONE) {
             return reason;
         }
+        /* Do not publish g_pace.waiting: switch_vm_prefetch_stop() wakes unconditionally, and leaving waiting 0 avoids
+         * page-use wakeups while waiting for Boot Complete. */
         assert_wait((event_t)&g_pace_event, THREAD_UNINT);
-        __atomic_store_n(&g_pace.waiting, 1u, __ATOMIC_RELAXED);
-        __atomic_thread_fence(__ATOMIC_ACQ_REL);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
         if (switch_pace_boot_stop_reason(&g_pace) != SWITCH_PREFETCH_STOP_NONE) {
-            __atomic_store_n(&g_pace.waiting, 0u, __ATOMIC_RELAXED);
             clear_wait(current_thread(), THREAD_AWAKENED);
             continue;
         }
         thread_block(THREAD_CONTINUE_NULL);
-        __atomic_store_n(&g_pace.waiting, 0u, __ATOMIC_RELAXED);
     }
+}
+
+void switch_vm_prefetch_counts(uint64_t *replayed_pages, uint64_t *used_pages, uint64_t *reclaimed_pages)
+{
+    *replayed_pages = __atomic_load_n(&g_pace.replayed_pages, __ATOMIC_RELAXED);
+    *used_pages = __atomic_load_n(&g_pace.used_pages, __ATOMIC_RELAXED);
+    *reclaimed_pages = __atomic_load_n(&g_pace.reclaimed_pages, __ATOMIC_RELAXED);
 }
 
 uint32_t switch_vm_prefetch_stop(uint32_t reason)

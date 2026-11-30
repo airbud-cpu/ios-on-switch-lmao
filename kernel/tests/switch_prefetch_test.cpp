@@ -488,6 +488,80 @@ TEST(SwitchPrefetchPace, SaveDelayWaitsForMinimumAndQuietWindowOrCeiling)
     EXPECT_TRUE(switch_pace_save_ready(45u, 15u, 45u, 0u, 2u));
 }
 
+TEST(SwitchPrefetchPace, WarmConvergedBootSkipsRedundantSave)
+{
+    constexpr uint64_t kMiB = 1ULL << 20;
+    const struct switch_prefetch_coverage warm = {
+        .list_loaded = true,
+        .replay_stopped_by_pressure = false,
+        .list_bytes = 2000u * kMiB,
+        .skipped_bytes = 40u * kMiB,       // 2% skipped
+        .replayed_bytes = 1800u * kMiB,
+        .used_bytes = 1500u * kMiB,        // 83% of replayed used
+        .reclaimed_bytes = 20u * kMiB,     // 1.1% reclaimed unused
+        .logged_bytes = 1600u * kMiB,      // 100 MiB demand miss = 6.25%
+        .appended = 120000u,
+        .log_capacity = 262144u,
+    };
+    EXPECT_FALSE(switch_prefetch_should_save(&warm));
+
+    // Boundary: exact 10% skipped, 10% reclaimed, 50% used, 10% miss still skips.
+    struct switch_prefetch_coverage edge = {
+        .list_loaded = true,
+        .replay_stopped_by_pressure = false,
+        .list_bytes = 1000u * kMiB,
+        .skipped_bytes = 100u * kMiB,
+        .replayed_bytes = 1000u * kMiB,
+        .used_bytes = 500u * kMiB,
+        .reclaimed_bytes = 100u * kMiB,
+        .logged_bytes = 550u * kMiB,
+        .appended = 262144u,
+        .log_capacity = 262144u,
+    };
+    EXPECT_FALSE(switch_prefetch_should_save(&edge));
+
+    // Cold boot (no saved list) or deploy invalidation always saves.
+    auto cold = warm;
+    cold.list_loaded = false;
+    EXPECT_TRUE(switch_prefetch_should_save(&cold));
+
+    // Memory pressure during replay always saves so the oversized list gets trimmed.
+    auto pressure = warm;
+    pressure.replay_stopped_by_pressure = true;
+    EXPECT_TRUE(switch_prefetch_should_save(&pressure));
+
+    // Zero replayed bytes always saves.
+    auto none = warm;
+    none.replayed_bytes = 0u;
+    EXPECT_TRUE(switch_prefetch_should_save(&none));
+
+    // >10% demand misses triggers save.
+    auto missed = warm;
+    missed.logged_bytes = 1700u * kMiB;  // 200 MiB miss / 1700 MiB = 11.8%
+    EXPECT_TRUE(switch_prefetch_should_save(&missed));
+
+    // >10% stale skipped list bytes triggers save.
+    auto stale = warm;
+    stale.skipped_bytes = 201u * kMiB;
+    EXPECT_TRUE(switch_prefetch_should_save(&stale));
+
+    // >10% reclaimed unused bytes triggers save.
+    auto reclaimed = warm;
+    reclaimed.reclaimed_bytes = 181u * kMiB;
+    EXPECT_TRUE(switch_prefetch_should_save(&reclaimed));
+
+    // <50% of replayed bytes used (bloated list from deploy/migration boot) triggers save.
+    auto bloated = warm;
+    bloated.used_bytes = 899u * kMiB;
+    bloated.logged_bytes = 899u * kMiB;
+    EXPECT_TRUE(switch_prefetch_should_save(&bloated));
+
+    // Log overflow triggers save.
+    auto overflow = warm;
+    overflow.appended = 262145u;
+    EXPECT_TRUE(switch_prefetch_should_save(&overflow));
+}
+
 // The replay waits for each run's due time before it reads it, releasing its vnode first, and a stop ends the wait. Its
 // I/O is passive, so it opens no throttle window for lower tiers.
 TEST(SwitchPrefetchSource, ReplayWaitsForEachRunsDueTime)
@@ -1112,4 +1186,23 @@ TEST(SwitchPrefetchSource, TheReplayThreadIsForgottenOnlyAfterItsReadsDrain)
     EXPECT_LT(drain, forget);
     const std::string end = bodyOf(SourceText("../switch/vm/prefetch_vm.c"), "switch_vm_prefetch_end_replay(void)");
     EXPECT_THAT(end, Not(HasSubstr("g_replay_thread")));
+}
+
+TEST(SwitchPrefetchSource, ConvergedSaveGateRunsBeforePostBootSaveAndWaitStopDoesNotPublishWaiting)
+{
+    const std::string prefetch = SourceText("../switch/vm/prefetch.c");
+    const std::string threadBody = bodyOf(prefetch, "switch_prefetch_thread(");
+    const size_t counts = threadBody.find("switch_vm_prefetch_counts(");
+    const size_t gate = threadBody.find("switch_prefetch_should_save(&coverage)");
+    const size_t save = threadBody.find("switch_prefetch_save_next(");
+    ASSERT_NE(counts, std::string::npos);
+    ASSERT_NE(gate, std::string::npos);
+    ASSERT_NE(save, std::string::npos);
+    EXPECT_LT(counts, gate);
+    EXPECT_LT(gate, save);
+
+    const std::string vm = SourceText("../switch/vm/prefetch_vm.c");
+    const std::string waitStop = bodyOf(vm, "uint32_t switch_vm_prefetch_wait_stop(void)");
+    ASSERT_FALSE(waitStop.empty());
+    EXPECT_THAT(waitStop, Not(HasSubstr("__atomic_store_n(&g_pace.waiting")));
 }

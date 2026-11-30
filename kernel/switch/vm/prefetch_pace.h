@@ -188,6 +188,44 @@ static inline bool switch_pace_save_ready(uint32_t elapsed_s, uint32_t min_delay
     return quiet_streak >= quiet_needed || elapsed_s >= max_delay_s;
 }
 
+struct switch_prefetch_coverage {
+    bool list_loaded;
+    bool replay_stopped_by_pressure;
+    uint64_t list_bytes;
+    uint64_t skipped_bytes;
+    uint64_t replayed_bytes;
+    uint64_t used_bytes;
+    uint64_t reclaimed_bytes;
+    uint64_t logged_bytes;
+    uint32_t appended;
+    uint32_t log_capacity;
+};
+
+/* Skip post-boot list rebuild/write when the loaded list matched volume identity and covered this boot cleanly. */
+static inline bool switch_prefetch_should_save(const struct switch_prefetch_coverage *c)
+{
+    if (!c->list_loaded || c->list_bytes == 0u || c->replay_stopped_by_pressure || c->replayed_bytes == 0u) {
+        return true;
+    }
+    if (c->appended > c->log_capacity) {
+        return true;
+    }
+    if (c->skipped_bytes > c->list_bytes / 10u) {
+        return true;
+    }
+    if (c->reclaimed_bytes > c->replayed_bytes / 10u) {
+        return true;
+    }
+    if (c->used_bytes < c->replayed_bytes / 2u) {
+        return true;
+    }
+    const uint64_t demand_bytes = c->logged_bytes > c->used_bytes ? c->logged_bytes - c->used_bytes : 0u;
+    if (demand_bytes > c->logged_bytes / 10u) {
+        return true;
+    }
+    return false;
+}
+
 static inline bool switch_pace_stop_boot(struct switch_prefetch_pace *p, uint32_t reason, uint32_t *first_out)
 {
     uint32_t replay_expected = 0u;
