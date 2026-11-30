@@ -276,20 +276,21 @@ static void presentDoneFired(OSObject *owner, IOInterruptEventSource *, int)
 void scheduleIdleDirectReadRelease()
 {
     publishDirectSlotPins();
-    if (!asyncPresent || !asyncPresent->workerLoop || __atomic_load_n(&asyncPresent->stopping, __ATOMIC_ACQUIRE) ||
+    if (!asyncPresent || !asyncPresent->workerLoop || !asyncPresent->workerSource ||
+        __atomic_load_n(&asyncPresent->stopping, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&asyncPresent->slotWorkerPending, __ATOMIC_ACQUIRE) == 0u) {
         releaseIdleDirectReadsWorker();
         return;
     }
+    AsyncPresentWork wake = {};
+    wake.kind = AsyncPresentWork::kReleaseIdle;
+    __atomic_fetch_add(&asyncPresent->slotWorkerPending, 1u, __ATOMIC_ACQ_REL);
     __atomic_store_n(&asyncPresent->directSlotReleaseWanted, true, __ATOMIC_RELEASE);
-    if (asyncPresent->workerSource) {
-        AsyncPresentWork wake = {};
-        wake.kind = AsyncPresentWork::kReleaseIdle;
-        __atomic_fetch_add(&asyncPresent->slotWorkerPending, 1u, __ATOMIC_RELEASE);
-        if (asyncPresent->toWorker.push(wake))
-            asyncPresent->workerSource->interruptOccurred(nullptr, nullptr, 0);
-        else
-            __atomic_fetch_sub(&asyncPresent->slotWorkerPending, 1u, __ATOMIC_RELEASE);
+    if (asyncPresent->toWorker.push(wake)) {
+        asyncPresent->workerSource->interruptOccurred(nullptr, nullptr, 0);
+    } else if (__atomic_sub_fetch(&asyncPresent->slotWorkerPending, 1u, __ATOMIC_ACQ_REL) == 0u) {
+        __atomic_store_n(&asyncPresent->directSlotReleaseWanted, false, __ATOMIC_RELEASE);
+        releaseIdleDirectReadsWorker();
     }
 }
 
@@ -297,28 +298,13 @@ void presentWorkerRun()
 {
     if (!asyncPresent)
         return;
-    if (__atomic_exchange_n(&asyncPresent->directSlotReleaseWanted, false, __ATOMIC_ACQ_REL))
-        releaseIdleDirectReadsWorker();
     AsyncPresentWork work = {};
     while (asyncPresent->toWorker.pop(work)) {
-        if (__atomic_load_n(&asyncPresent->directSlotReleaseWanted, __ATOMIC_ACQUIRE) &&
-            __atomic_exchange_n(&asyncPresent->directSlotReleaseWanted, false, __ATOMIC_ACQ_REL))
-            releaseIdleDirectReadsWorker();
-        if (work.kind == AsyncPresentWork::kReleaseIdle) {
-            __atomic_fetch_sub(&asyncPresent->slotWorkerPending, 1u, __ATOMIC_RELEASE);
-            continue;
-        }
-        if (__atomic_load_n(&asyncPresent->stopping, __ATOMIC_ACQUIRE)) {
-            if (work.kind == AsyncPresentWork::kPrepare) {
-                OSSafeReleaseNULL(work.surface);
-                OSSafeReleaseNULL(work.memory);
-                __atomic_fetch_sub(&asyncPresent->slotWorkerPending, 1u, __ATOMIC_RELEASE);
-            } else if (work.kind == AsyncPresentWork::kOffer) {
-                OSSafeReleaseNULL(work.memory);
-            }
-            continue;
-        }
         if (work.kind == AsyncPresentWork::kOffer) {
+            if (__atomic_load_n(&asyncPresent->stopping, __ATOMIC_ACQUIRE)) {
+                OSSafeReleaseNULL(work.memory);
+                continue;
+            }
             work.copy.dependencies = work.copy.dependencyCount ? work.tokens : nullptr;
             const int offered = tegra_gm20b_scanout_copy(&work.copy);
             OSSafeReleaseNULL(work.memory);
@@ -339,6 +325,21 @@ void presentWorkerRun()
             }
             continue;
         }
+        if (work.kind == AsyncPresentWork::kReleaseIdle) {
+            if (__atomic_exchange_n(&asyncPresent->directSlotReleaseWanted, false, __ATOMIC_ACQ_REL))
+                releaseIdleDirectReadsWorker();
+            __atomic_fetch_sub(&asyncPresent->slotWorkerPending, 1u, __ATOMIC_RELEASE);
+            continue;
+        }
+        if (__atomic_load_n(&asyncPresent->stopping, __ATOMIC_ACQUIRE)) {
+            OSSafeReleaseNULL(work.surface);
+            OSSafeReleaseNULL(work.memory);
+            __atomic_fetch_sub(&asyncPresent->slotWorkerPending, 1u, __ATOMIC_RELEASE);
+            continue;
+        }
+        if (__atomic_load_n(&asyncPresent->directSlotReleaseWanted, __ATOMIC_ACQUIRE) &&
+            __atomic_exchange_n(&asyncPresent->directSlotReleaseWanted, false, __ATOMIC_ACQ_REL))
+            releaseIdleDirectReadsWorker();
         AsyncPresentResult res = {};
         res.kind = AsyncPresentResult::kPrepared;
         res.generation = work.generation;
@@ -488,6 +489,7 @@ bool queueAsyncPrepare(const OriginalLegacySwapRequest *request, OSObject *surfa
     work.directAllowed = directAllowed;
     work.gpuCopyAllowed = gpuCopyAllowed;
     work.gpuBypass = bypass;
+    publishDirectSlotPins();
     surface->retain();
     memory->retain();
     __atomic_fetch_add(&asyncPresent->slotWorkerPending, 1u, __ATOMIC_RELEASE);

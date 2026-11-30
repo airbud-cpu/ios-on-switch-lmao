@@ -246,6 +246,8 @@ TEST(AsyncPresentDisplaySource, WarmFastPathAndFailureCancelHoldInvariants)
     const CodeText idleRelease = Block(asyncSrc, "void scheduleIdleDirectReadRelease()");
     EXPECT_TRUE(idleRelease.before("publishDirectSlotPins();", "releaseIdleDirectReadsWorker();"));
     EXPECT_TRUE(idleRelease.has("slotWorkerPending"));
+    const CodeText workerRun = Block(asyncSrc, "void presentWorkerRun()");
+    EXPECT_TRUE(workerRun.before("work.kind == AsyncPresentWork::kOffer", "releaseIdleDirectReadsWorker();"));
 }
 
 }  // namespace
