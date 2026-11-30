@@ -283,7 +283,7 @@ void noteTextureCpuWrite(SwitchMetalTexture *t)
                 freshOwner == self && _gm20bOk && !level && !slice && !r.origin.x && !r.origin.y && !r.origin.z &&
                 r.size.width == _raw.width && r.size.height == _raw.height &&
                 r.size.depth == std::max(_raw.depth, 1u) && !_raw.chain && _raw.layers <= 1 && _raw.samples <= 1 &&
-                !_raw.ycbcr && _raw.blockW == 1 && _raw.blockH == 1 &&
+                !_raw.ycbcr && !_raw.xrPlanes && _raw.blockW == 1 && _raw.blockH == 1 &&
                 !gm20b::decodedFormat(uint32_t(_descriptor.pixelFormat)) && !packedPlaneMovesNothing(self);
             if (fullOverwrite)
                 discardFresh(self);

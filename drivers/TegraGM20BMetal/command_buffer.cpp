@@ -57,7 +57,7 @@ void Device::shrinkIdleRings()
     if (role_ != Role::Client)
         return;
     auto shrink = [&](Ring &r, uint64_t baseline, uint32_t access) {
-        if (!r.bo.handle || r.bo.bytes <= baseline || !r.outgrown.empty())
+        if (!r.bo.handle || r.bo.bytes <= baseline || !r.outgrown.empty() || r.head != r.since)
             return;
         while (!r.inflight.empty() && r.inflight.front().submitted && done(r.inflight.front().seqno))
             r.inflight.pop_front();
