@@ -503,6 +503,7 @@ rust_test(
 rust_test(
     name = "fragment_read_inputs_test",
     args = [
+        "pipeline::color_writes::tests::unorm_min_blend_rounds_while_max_stays_device",
         "pipeline::compile::tests::read_inputs::",
         "pipeline::link::tests::render::color_writes_are_the_pipelines",
     ],

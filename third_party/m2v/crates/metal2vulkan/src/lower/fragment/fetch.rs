@@ -304,6 +304,7 @@ pub struct StorageView {
     /// which a read unpacks and decodes and a write encodes and packs, by Metal's measured
     /// conversions. `None` for another format.
     pub uint_view: Option<vk::Format>,
+    pub native_target: crate::device::NativeShaderTarget,
 }
 
 impl StorageView {
@@ -624,6 +625,7 @@ pub(crate) fn storage_form(
             blend,
             rop,
             uint_view,
+            native_target: f.native_target,
         })),
         _ => Ok(Err(Unsupported::needs_any_of(
             Feature::FramebufferFetch,
@@ -1284,6 +1286,13 @@ pub(super) fn words(cx: &SelectCx<'_>, uses: u64, rets: u64) -> u64 {
     let at_draw = fetch.values().filter(|sc| sc.view.kept_at_draw).count() as u64;
     // The device's blend by its model: the texel read, decoded, and the blend's lanes.
     let modelled = fetch.values().filter(|sc| sc.view.rop).count() as u64;
+    let rop_half_rounds = match cx.profile.fields().native_target.stores_half_toward_zero() {
+        true => fetch
+            .values()
+            .filter(|sc| sc.view.rop && rop_half_channels(sc.view.format).is_some())
+            .count() as u64,
+        false => 0,
+    };
     // An sRGB attachment's read reorders its bytes and decodes three channels' steps and four
     // quotients.
     let read = match fetch.values().any(|sc| sc.view.uint_view.is_some()) {
@@ -1297,11 +1306,14 @@ pub(super) fn words(cx: &SelectCx<'_>, uses: u64, rets: u64) -> u64 {
         .filter(|sc| sc.writes && sc.view.uint_view.is_some())
         .count() as u64;
     let srgb_write = READ.saturating_add(u64::from(3 * srgb::SEARCH_WORDS) + 400);
+    let rop_half_words =
+        crate::lower::arith::color_write::words(&[Some(crate::pipeline::color_writes::HALF); 4]);
     let write = WRITE
         .saturating_mul(written)
         .saturating_add(READ.saturating_mul(merged))
         .saturating_add(KEPT_AT_DRAW.saturating_mul(at_draw))
         .saturating_add((READ + rop::WORDS).saturating_mul(modelled))
+        .saturating_add(rop_half_words.saturating_mul(rop_half_rounds))
         .saturating_add(srgb_write.saturating_mul(srgb_writes))
         .saturating_add(40);
     OBJECT
@@ -1617,9 +1629,22 @@ pub(super) fn emit_return(
                 } else {
                     part
                 };
-                // The device's blend stores through the image's conversion, as its blender's.
+                // The device's blend stores through the image's conversion, as its blender's;
+                // on targets whose ROP truncates f32 -> f16 toward zero while OpImageWrite
+                // rounds to nearest even, match the ROP's toward-zero conversion before store.
                 let part = match sc.view.rop {
-                    true => part,
+                    true => match rop_half_channels(sc.view.format)
+                        .filter(|_| sc.view.native_target.stores_half_toward_zero())
+                    {
+                        Some(channels) => {
+                            let mut rules = [None; 4];
+                            for slot in rules.iter_mut().take(channels) {
+                                *slot = Some(crate::pipeline::color_writes::HALF);
+                            }
+                            crate::lower::arith::color_write::round(fb, form, part, &rules, None)?
+                        }
+                        None => part,
+                    },
                     false => stage_io::color_write::round(cx, fb, color, form, part)?,
                 };
                 texel_of(fb, part, form, sc.view.numeric)?
@@ -1881,6 +1906,15 @@ fn srgb_texel(
     let zero = fb.u32_const(0)?;
     let zero = fb.module().const_value(zero)?;
     fb.composite_construct(uvec4, &[word, zero, zero, zero])
+}
+
+fn rop_half_channels(format: vk::Format) -> Option<usize> {
+    match format {
+        vk::Format::R16_SFLOAT => Some(1),
+        vk::Format::R16G16_SFLOAT => Some(2),
+        vk::Format::R16G16B16A16_SFLOAT => Some(4),
+        _ => None,
+    }
 }
 
 /// The blend math of the function `cx` selects ([`extended_range::blend::BlendMath`]).

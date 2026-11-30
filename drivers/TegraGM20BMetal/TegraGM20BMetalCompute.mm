@@ -110,10 +110,17 @@ static MTLPixelFormat kernelFormat(SwitchMetalTexture *t, SwitchMetalComputeStat
     if (heldInPlanes(t))
         return t->_descriptor.pixelFormat;
     const bool storable = t->_descriptor.usage & MTLTextureUsageShaderWrite;
-    const bool codes = !xrStandIn(t) ? storable
-                       : !state      ? true
-                                     : gm20b::kernelReadsCodes(slot, storable, gm20bComputeTexturesWritten(state),
-                                                               gm20bComputeTexturesFloat(state), fetched);
+    const gm20b::XrForm form = gm20b::xrForm(uint32_t(t->_descriptor.pixelFormat));
+    const bool xrSrgbImage = (form == gm20b::XrForm::Bgra10Srgb || form == gm20b::XrForm::Bgr10Srgb) &&
+                             t->_raw.type != gm20b::fx::kTexOneDBuffer;
+    bool codes = storable;
+    if (xrStandIn(t)) {
+        if (!state)
+            codes = !xrSrgbImage;
+        else
+            codes = gm20b::kernelReadsCodes(slot, storable, gm20bComputeTexturesWritten(state),
+                                            xrSrgbImage ? 0u : gm20bComputeTexturesFloat(state), fetched);
+    }
     return MTLPixelFormat(gm20b::kernelTextureFormat(t->_raw, uint32_t(t->_descriptor.pixelFormat), codes));
 }
 

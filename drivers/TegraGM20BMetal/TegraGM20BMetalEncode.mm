@@ -391,6 +391,7 @@ bool SwitchMetalRangeEncode::resources(size_t from, size_t to)
     if (!singlePass) {
         buffers(visitBuffer);
         textures(visitTexture);
+        cb_->_plan.forEachResource(from, to, SwitchMetalResourceKind::Heap, visitHeap);
     }
     if (hasNativePlane) {
         if (hasNativePlaneWrite) {
