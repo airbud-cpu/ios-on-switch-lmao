@@ -119,6 +119,7 @@ NSDictionary *stateJson(const gm20b::RuntimeRecord &r)
         @"vertex_streams" : numbers(p.vertexStreams, sizeof p.vertexStreams),
         @"pulled_stride" : pulled,
         @"amplification" : @[ @(p.amplificationMax), @(p.amplificationIdWord), @(p.amplificationCountWord) ],
+        @"amplification_instanced" : @((p.flags & gm20b::PipelineAmplificationInstanced) != 0),
         @"amplification_offsets" : @[ @(p.amplificationLayerWord), @(p.amplificationViewportWord) ],
         @"pass_words" : @[ @(p.arrayLengthWord), @(p.viewportCountWord) ],
         @"storage" : @[ @(p.storageMask), @(p.storageWriteMask), @(p.storageTic[0]) ],
