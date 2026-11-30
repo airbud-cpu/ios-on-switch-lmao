@@ -396,6 +396,8 @@ def entries_of(
                 entry['stage'] = 'v'
             if pad & packfile.ENTRY_ARRAY_VIEW:
                 entry['array_view'] = True
+            if pad & packfile.ENTRY_RAW_UNORM:
+                entry['raw_unorm'] = True
             if sampler_kind == SAMPLER_SLOT:
                 entry['smp'] = ('slot', sampler)
                 entry['compare'] = bool(pad & packfile.ENTRY_COMPARES)

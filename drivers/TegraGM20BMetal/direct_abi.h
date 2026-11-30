@@ -80,6 +80,7 @@ typedef struct NmbDirectWrite {
     uint32_t format;  // a fragment texture's: the MTLPixelFormat of the texture the probe bound at its slot, 0 for none
     uint32_t
         compare;  // 1: a sampler slot the state samples by comparison (m2v's compare-enabled VkSampler for this use)
+    uint32_t rawUnorm;  // 1: an sRGB texture read through its linear UNORM raw view (m2v RawTexture / sampler.raw)
 } NmbDirectWrite;
 
 // A sampler's state as vk_sampler_state_init makes it of the VkSamplerCreateInfo metal2vulkan creates (Vulkan values;

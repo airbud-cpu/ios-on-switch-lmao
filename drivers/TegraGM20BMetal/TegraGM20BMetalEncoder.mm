@@ -50,6 +50,8 @@ static void resetRenderEncoder(__unsafe_unretained SwitchMetalRenderEncoder *e)
     e->_formSamplers[0] = e->_formSamplers[1] = 0;
     e->_cubicTextures[0] = {};
     e->_cubicTextures[1] = {};
+    e->_rawSrgbTextures[0] = {};
+    e->_rawSrgbTextures[1] = {};
     e->_sampledSlots = {};
     e->_eligibility = e->_checkedEligibility = 0;
     e->_checkedEpoch = 0;

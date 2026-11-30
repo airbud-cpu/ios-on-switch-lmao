@@ -232,6 +232,7 @@ mod tests {
                 view_type: 0,
                 format: 0,
                 compare: 0,
+                raw_unorm: 0,
             },
             view_format,
             components,

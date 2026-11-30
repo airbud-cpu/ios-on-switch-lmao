@@ -39,6 +39,16 @@ fragment float4 stages_fetch_discard_fragment(StagesOut in [[stage_in]], float4 
     return fract(fetched + float4(in.uv, 0.25f, 0.5f));
 }
 
+fragment float4 stages_texel_read_fragment(StagesOut in [[stage_in]], texture2d<float, access::read> t [[texture(0)]])
+{
+    return t.read(uint2(in.position.xy));
+}
+
+fragment float4 stages_ms_read_fragment(StagesOut in [[stage_in]], texture2d_ms<float> t [[texture(0)]])
+{
+    return t.read(uint2(in.position.xy), 0);
+}
+
 kernel void stages_kernel(texture2d<float, access::read> t [[texture(0)]], device float4 *out [[buffer(0)]],
                           uint2 id [[thread_position_in_grid]])
 {

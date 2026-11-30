@@ -247,8 +247,19 @@ __attribute__((always_inline)) inline bool RenderEncoder::writeSetEntry(Pipeline
         }
         const Texture *bound = !t ? nullptr : image ? image : pair ? t : t->standIn && !written ? t->standIn : t;
         tic = bound ? bound->tic : 0;
-        if (bound && !image && !pair && entryArrayView(e) &&
-            (bound->type == fx::kTexCube || bound->type == fx::kTexCubeArray)) {
+        const bool cubeAsArray = bound && !image && !pair && entryArrayView(e) &&
+                                 (bound->type == fx::kTexCube || bound->type == fx::kTexCubeArray);
+        if (const FormatInfo *rawFormat =
+                bound && !image && !pair && entryRawUnorm(e) ? formatInfo(bound->format) : nullptr;
+            rawFormat && rawFormat->srgb) {
+            tic =
+                dev_->viewTic(*bound, swizzledWord0(rawFormat->tic0, bound->swizzle), ViewAccess::Texture, cubeAsArray);
+            if (!tic) {
+                *why = "no texture header left for a raw UNORM view of an sRGB texture";
+                cb_->refusal = {RefViewHeader, e.slot, bound->format, bound->width};
+                return false;
+            }
+        } else if (cubeAsArray) {
             tic = dev_->arrayViewTic(*bound);
             if (!tic) {
                 *why = "no texture header left for a cube's 2D array view";
@@ -301,7 +312,17 @@ __attribute__((always_inline)) inline bool RenderEncoder::writeSetEntry(Pipeline
             if (!written && src.storageRange().gpuVolatile)
                 cb_->noteVolatileTexInput();
         }
-        tic = t ? (t->standIn && !written ? t->standIn->tic : t->tic) : 0;
+        const Texture *sampled = t ? (t->standIn && !written ? t->standIn : t) : nullptr;
+        tic = sampled ? sampled->tic : 0;
+        if (const FormatInfo *rawFormat = sampled && entryRawUnorm(e) ? formatInfo(sampled->format) : nullptr;
+            rawFormat && rawFormat->srgb) {
+            tic = dev_->viewTic(*sampled, swizzledWord0(rawFormat->tic0, sampled->swizzle), ViewAccess::Texture, false);
+            if (!tic) {
+                *why = "no texture header left for a raw UNORM view of an sRGB texture";
+                cb_->refusal = {RefViewHeader, e.slot, sampled->format, sampled->width};
+                return false;
+            }
+        }
     }
     const Texture *mapped = e.kind == EntryTexture ? boundTexture(e) : nullptr;
     const uint8_t map = !mapped ? 0 : mapped->levelZero ? kLevelZeroMap : mapped->addressMap;

@@ -46,6 +46,37 @@ static void cubicBinds(__unsafe_unretained SwitchMetalRenderEncoder *encoder, co
     });
 }
 
+static void rawSrgbBinds(__unsafe_unretained SwitchMetalRenderEncoder *encoder, const gm20b::Pipeline &pl,
+                         gm20b::CubicBinds &b)
+{
+    SwitchMetalRenderSlots &slots = encoder->_cb->_renderSlots;
+    bool added = false;
+    for (uint32_t i = 0; i < pl.entries.size(); i++) {
+        const gm20b::PackEntry &e = pl.entries[i];
+        if ((e.kind != gm20b::EntryTexture && e.kind != gm20b::EntryTexture3d) || (e.stage != 1 && e.stage != 2) ||
+            e.slot >= gm20b::kStageTextures)
+            continue;
+        if (e.stage == 2 && gm20b::writtenSlot(pl.writtenSlots, e.slot))
+            continue;
+        if (!gm20b::hasSlot(encoder->_rawSrgbTextures[e.stage - 1], e.slot))
+            continue;
+        __unsafe_unretained SwitchMetalTexture *t = slots.tex[e.stage - 1][e.slot];
+        if (!t || !gm20b::rawSrgbVariantFormat(t->_raw.format))
+            continue;
+        if (std::none_of(b.textures.begin(), b.textures.end(), [&](const auto &c) {
+                return c.slot == e.slot && c.stage == e.stage;
+            })) {
+            b.textures.push_back({e.slot, t->_raw.format, e.stage});
+            added = true;
+        }
+    }
+    if (added) {
+        std::sort(b.textures.begin(), b.textures.end(), [](const auto &x, const auto &y) {
+            return x.stage != y.stage ? x.stage > y.stage : x.slot < y.slot;
+        });
+    }
+}
+
 void packedVariants(SwitchMetalPipeline *p, const gm20b::PackRun &run)
 {
     // p is unshared until gm20bPipelineShell returns it; a variant is placed when a draw first selects its name.
@@ -193,6 +224,8 @@ static gm20b::Variant<gm20b::Pipeline> *preparedVariant(__unsafe_unretained Swit
     } else {
         cubicBinds(self, *base, forms.cubic);
     }
+    if (base && (gm20b::anySlot(_rawSrgbTextures[0]) || gm20b::anySlot(_rawSrgbTextures[1])))
+        rawSrgbBinds(self, *base, forms.cubic);
     forms.written.clear();
     forms.fragmentTests = 0;
     forms.xrSlots = 0;

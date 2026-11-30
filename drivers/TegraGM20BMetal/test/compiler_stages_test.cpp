@@ -578,6 +578,53 @@ TEST_F(CompilerStages, Argb8SrgbSampleAndWriteCompileDirect)
     }
 }
 
+TEST_F(CompilerStages, RenderRawSrgbVariantsEmitRawUnormEntries)
+{
+    nmb_keep_translations(0);
+    Compiler compiler(false);
+    compiler_test::Requests requests(root(), {{kLibrary, library()}});
+    for (const char *fragment : {"stages_texel_read_fragment", "stages_ms_read_fragment"}) {
+        const std::string line = state("samples=1 topo=3 ds=0/0", "c0=125:15:0:1:0:0:1:0:0", kAttributes,
+                                       " | f " + std::string(fragment) + " lib=" + std::string(kLibrary));
+        gm20b::CompileRequest baseReq;
+        std::string why;
+        ASSERT_TRUE(requests.render(line, baseReq, why)) << fragment << ": " << why;
+        const Made baseMade = compiler.compile(baseReq);
+        ASSERT_EQ(baseMade.result, TegraGM20BCompileMade) << fragment << ": " << baseMade.why;
+        gm20b::RuntimeRecord baseRec;
+        ASSERT_EQ(gm20b::decodeEntry(baseMade.entry, baseMade.key, baseRec, why), gm20b::RecordCache::Found::Record)
+            << why;
+        const gm20b::SetEntries baseEntries = gm20b::entriesOf(baseRec);
+        bool foundBaseSlot0 = false;
+        for (uint32_t i = 0; i < baseEntries.size(); i++) {
+            const gm20b::PackEntry &e = baseEntries[i];
+            if (e.kind == gm20b::EntryTexture && e.stage == 2 && e.slot == 0) {
+                foundBaseSlot0 = true;
+                EXPECT_FALSE(gm20b::entryRawUnorm(e)) << fragment;
+            }
+        }
+        EXPECT_TRUE(foundBaseSlot0) << fragment;
+
+        for (uint32_t format : {11u, 85u}) {
+            gm20b::CompileRequest variantReq;
+            ASSERT_TRUE(requests.render(line + " | cubic t0:" + std::to_string(format), variantReq, why))
+                << fragment << " f" << format << ": " << why;
+            const Made made = compiler.compile(variantReq);
+            ASSERT_EQ(made.result, TegraGM20BCompileMade) << fragment << " f" << format << ": " << made.why;
+            gm20b::RuntimeRecord rec;
+            ASSERT_EQ(gm20b::decodeEntry(made.entry, made.key, rec, why), gm20b::RecordCache::Found::Record) << why;
+            const gm20b::SetEntries entries = gm20b::entriesOf(rec);
+            bool foundRaw = false;
+            for (uint32_t i = 0; i < entries.size(); i++) {
+                const gm20b::PackEntry &e = entries[i];
+                if (e.kind == gm20b::EntryTexture && e.stage == 2 && e.slot == 0 && gm20b::entryRawUnorm(e))
+                    foundRaw = true;
+            }
+            EXPECT_TRUE(foundRaw) << fragment << " f" << format;
+        }
+    }
+}
+
 TEST_F(CompilerStages, WideIntegerShiftKernelCompilesDirect)
 {
     const std::string bytes = fileBytes(library());

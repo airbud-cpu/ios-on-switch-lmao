@@ -313,6 +313,7 @@ bool layout(const NmbDirectDraw &d, std::vector<LayoutEntry> &out, std::string &
                 e.tex = w.viewType == kViewType3D ? Tex::Texture3D : Tex::Slot;
                 e.texSlot = uint8_t(w.slot);
                 e.texArrayView = w.viewType == kViewType2DArray;
+                e.texRawUnorm = w.rawUnorm != 0;
                 if ((w.type == StorageImage || w.type == StorageTexelBuffer) && w.stage == 2) {
                     if (!w.format) {
                         why = "a storage texture at fragment slot " + std::to_string(w.slot) + " of no format";

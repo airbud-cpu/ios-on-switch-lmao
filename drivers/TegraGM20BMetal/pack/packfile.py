@@ -38,6 +38,7 @@ VERSION = 37
 SECTIONS = 17  # runtime/pack.h PackSectionCount
 ENTRY_COMPARES = 1  # runtime/pack.h kEntryCompares: a handle's sampler slot the state samples by comparison
 ENTRY_ARRAY_VIEW = 2  # runtime/pack.h kEntryArrayView: a handle bound as a 2D-array view (m2v cube_as_array)
+ENTRY_RAW_UNORM = 4  # runtime/pack.h kEntryRawUnorm: a handle bound as a raw UNORM view of an sRGB texture
 # PackIteratedBlend: count, enable, constants, uniformSlot, uniformOffset, uniformWords, reserved, alphaSource,
 # alphaDest, name, reservedName, constant[8][3], program[128]
 ITERATED = struct.Struct('<BBBBHBBIIQQ24H128I')
@@ -170,7 +171,11 @@ def entry_bytes(entries: list[dict]) -> bytearray:
             tkind = 0 if tk is None else TEX_KINDS[tk[0]]
             skind = 0 if sk is None else (1 if sk[0] == 'slot' else 2)
             stage = 1 if e.get('stage') == 'v' else 2
-            pad = (ENTRY_COMPARES if e.get('compare') else 0) | (ENTRY_ARRAY_VIEW if e.get('array_view') else 0)
+            pad = (
+                (ENTRY_COMPARES if e.get('compare') else 0)
+                | (ENTRY_ARRAY_VIEW if e.get('array_view') else 0)
+                | (ENTRY_RAW_UNORM if e.get('raw_unorm') else 0)
+            )
             pack_handle(
                 ents,
                 off,

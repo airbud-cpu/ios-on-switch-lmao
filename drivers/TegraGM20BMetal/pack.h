@@ -326,9 +326,11 @@ inline uint32_t handleStage(const PackEntry &e)
     return e.stage == 1 ? 0 : 1;
 }
 
-// PackEntry::pad of a handle: bit 0 samples by comparison; bit 1 binds a 2D-array view (m2v cube_as_array).
+// PackEntry::pad of a handle: bit 0 samples by comparison; bit 1 binds a 2D-array view (m2v cube_as_array);
+// bit 2 binds a linear UNORM raw view of an sRGB texture (m2v RawTexture / CombinedSampler::raw).
 constexpr uint8_t kEntryCompares = 1;
 constexpr uint8_t kEntryArrayView = 2;
+constexpr uint8_t kEntryRawUnorm = 4;
 
 inline bool entryCompares(const PackEntry &e)
 {
@@ -338,6 +340,11 @@ inline bool entryCompares(const PackEntry &e)
 inline bool entryArrayView(const PackEntry &e)
 {
     return e.kind == EntryTexture && (e.pad & kEntryArrayView);
+}
+
+inline bool entryRawUnorm(const PackEntry &e)
+{
+    return (e.kind == EntryTexture || e.kind == EntryTexture3d) && (e.pad & kEntryRawUnorm);
 }
 
 // A buffer entry: storage, else uniform (NVK rounds its range up to the 256-byte cbuf alignment)

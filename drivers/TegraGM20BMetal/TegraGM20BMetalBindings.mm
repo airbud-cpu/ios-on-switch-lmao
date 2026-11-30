@@ -242,7 +242,14 @@ bool gm20bBindTexture(__unsafe_unretained SwitchMetalRenderEncoder *e, int stage
         __unsafe_unretained SwitchMetalTexture *old = slots.tex[stage - 1][index];
         const bool oldPlanes = old && old->_raw.xrPlanes && !old->_raw.memoryless;
         const bool nextPlanes = x && x->_raw.xrPlanes && !x->_raw.memoryless;
-        formsChanged = oldPlanes != nextPlanes;
+        const bool oldRawSrgb = old && gm20b::rawSrgbVariantFormat(old->_raw.format);
+        const bool nextRawSrgb = x && gm20b::rawSrgbVariantFormat(x->_raw.format);
+        formsChanged = oldPlanes != nextPlanes || oldRawSrgb != nextRawSrgb ||
+                       (oldRawSrgb && nextRawSrgb && old->_raw.format != x->_raw.format);
+        if (nextRawSrgb)
+            gm20b::addSlot(e->_rawSrgbTextures[stage - 1], uint32_t(index));
+        else if (oldRawSrgb)
+            gm20b::clearSlot(e->_rawSrgbTextures[stage - 1], uint32_t(index));
         if (old != x && (gm20b::hasSlot(e->_cubicTextures[stage - 1], uint32_t(index)) ||
                          (stage == 2 && pl && gm20b::writtenSlot(pl->writtenSlots, uint32_t(index)))))
             formsChanged |= (old ? old->_descriptor.pixelFormat : 0) != (x ? x->_descriptor.pixelFormat : 0);
@@ -266,7 +273,8 @@ bool gm20bBindTexture(__unsafe_unretained SwitchMetalRenderEncoder *e, int stage
         cb->_standIns = true;
         cb->_directIneligible = true;
     }
-    if (x && (x->_raw.nativePlane != ~0u || x->_raw.xrPlanes || x->_raw.converted() || x->_raw.rotation))
+    if (x && (x->_raw.nativePlane != ~0u || x->_raw.xrPlanes || x->_raw.converted() || x->_raw.rotation ||
+              gm20b::rawSrgbVariantFormat(x->_raw.format)))
         cb->_directIneligible = true;
     if (x && x->_raw.xrPlanes)
         cb->_passes.own(e->_passAt).xrPlaneBinds = true;

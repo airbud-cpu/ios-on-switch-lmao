@@ -923,6 +923,7 @@ uint64_t nextTraceId();
     gm20b::Variant<gm20b::Pipeline> *_formVariant, *_sampledVariant;
     uint16_t _formSamplers[2];  // populated when a cubic binding first needs this pipeline's sampler slots
     gm20b::StageTextureMask _cubicTextures[2];
+    gm20b::StageTextureMask _rawSrgbTextures[2];
     std::array<gm20b::StageTextureMask, 2> _sampledSlots;
     // moves with each bind that can change what checkDraw decides (setBytes and a plain texture's or sampler's cannot);
     // checkDraw's last full check was at `_checkedEligibility`, `_checkedEpoch` and `_checkedPipeline`
