@@ -2695,3 +2695,12 @@ host_test(
     ],
     includes = ["."],
 )
+
+host_test(
+    name = "switch_boot_band_test",
+    srcs = ["switch_boot_band_test.cpp"],
+    data = [
+        "//kernel/xnu-10063.141.1/osfmk:kern/switch_boot_band.c",
+        "//kernel/xnu-12377.121.6/osfmk:kern/switch_boot_band.c",
+    ],
+)

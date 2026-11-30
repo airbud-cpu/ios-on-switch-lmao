@@ -369,12 +369,12 @@ unsigned UbfmLsl32Shift(uint32_t insn)
 TEST(XnuUiScaleSites24B119, FolderPrefetchBudgetMatchesStockCellCountOnThreeByFiveGrid)
 {
     const switch_us_site *grid = Named("SpringBoardHome home screen grid 3x5");
-    const switch_us_site *site = Named("SpringBoardHome folder prefetch budget for the 3x5 grid");
+    const switch_us_site *site = Named("SpringBoardHome folder prefetch budget and Today View row retention");
     ASSERT_NE(grid, nullptr);
     ASSERT_NE(site, nullptr);
     EXPECT_TRUE(site->every_scale);
     EXPECT_EQ(site->slot, 1u);
-    ASSERT_EQ(site->edits, 1u);
+    ASSERT_EQ(site->edits, 2u);
 
     const switch_us_edit &edit = site->edit[0];
     EXPECT_EQ(edit.kind, SWITCH_US_FIXED);
@@ -417,6 +417,139 @@ TEST(XnuUiScaleSites24B119, FolderPrefetchBudgetMatchesStockCellCountOnThreeByFi
             }
         }
     }
+}
+
+namespace {
+struct RowRange {
+    uint64_t location, length;
+    bool operator==(const RowRange &other) const = default;
+};
+
+// Monotonic row retention installed at -[SBHTodayViewController _updateVisibleRowRangeForListView:] + 0x248:
+// keeps [0, max_end) while open so scrolling back up never evicts and recreates widget stacks.
+bool TodayViewNextRowRange(RowRange current, RowRange requested, RowRange *out)
+{
+    if (requested.length == 0) {
+        return false;
+    }
+    const uint64_t new_end = requested.location + requested.length;
+    const uint64_t old_end = current.location + current.length;
+    if (new_end <= old_end) {
+        return false;
+    }
+    *out = {0, new_end};
+    return true;
+}
+
+// ARM64 fcmp/fccmp/b.le sequence at -[CCUIContentModuleContainerViewController viewWillLayoutSubviews] + 0x124.
+bool ShouldSkipMinResizeScaling(double min_w, double min_h, double bounds_w, double bounds_h)
+{
+    if (min_w == 0.0 && min_h == 0.0) {
+        return true;
+    }
+    if (bounds_w > 0.0 && bounds_h > 0.0) {
+        return false;
+    }
+    return true;
+}
+}  // namespace
+
+TEST(XnuUiScaleSites24B119, TodayViewRetainsScrolledPastRowsWhileOpen)
+{
+    const switch_us_site *site = Named("SpringBoardHome folder prefetch budget and Today View row retention");
+    ASSERT_NE(site, nullptr);
+    ASSERT_EQ(site->edits, 2u);
+    const switch_us_edit &edit = site->edit[1];
+    EXPECT_EQ(edit.kind, SWITCH_US_FIXED);
+    EXPECT_EQ(AddressOf(*site, edit, 0), 0x1c5e5a75cu);
+    ASSERT_EQ(edit.length, 32u);
+    ASSERT_EQ(edit.at, 4u);
+    ASSERT_EQ(edit.size, 28u);
+
+    EXPECT_EQ(Word(edit.stock) >> 26, 0x25u);  // bl visibleRowRange
+    EXPECT_EQ(BranchTarget(AddressOf(*site, edit, 16), Word(edit.stock + 16)), 0x1c5e5a790u);
+    EXPECT_EQ(Word(edit.stock + 20), 0xf94017e0u);  // ldr x0, [sp, #0x28]
+
+    EXPECT_EQ(Word(edit.patched) & 0xff00001fu, 0xb400001bu);  // cbz x27, skip
+    EXPECT_EQ(BranchTarget(AddressOf(*site, edit, 4), Word(edit.patched)), 0x1c5e5a790u);
+    EXPECT_EQ(Word(edit.patched + 4), 0x8b1b0343u);            // add x3, x26, x27
+    EXPECT_EQ(Word(edit.patched + 8), 0x8b010008u);            // add x8, x0, x1
+    EXPECT_EQ(Word(edit.patched + 12), 0xeb08007fu);           // cmp x3, x8
+    EXPECT_EQ(Word(edit.patched + 16) & 0xff00001fu, 0x54000009u);  // b.ls skip
+    EXPECT_EQ(BranchTarget(AddressOf(*site, edit, 20), Word(edit.patched + 16)), 0x1c5e5a790u);
+    EXPECT_EQ(Word(edit.patched + 20), 0xf94017e0u);  // ldr x0, [sp, #0x28]
+    EXPECT_EQ(Word(edit.patched + 24), 0xd2800002u);  // mov x2, #0
+
+    RowRange state = {0, 0};  // hideAllIcons state before open
+    RowRange next = {};
+    ASSERT_TRUE(TodayViewNextRowRange(state, {0, 4}, &next));
+    EXPECT_EQ(next, (RowRange{0, 4}));
+    state = next;
+    ASSERT_TRUE(TodayViewNextRowRange(state, {3, 4}, &next));
+    EXPECT_EQ(next, (RowRange{0, 7}));
+    state = next;
+    // Reversing back to the top or overscrolling empty leaves rows 0..6 live with zero recreations.
+    EXPECT_FALSE(TodayViewNextRowRange(state, {0, 4}, &next));
+    EXPECT_FALSE(TodayViewNextRowRange(state, {UINT64_MAX >> 1, 0}, &next));
+}
+
+TEST(XnuUiScaleSites24B119, ControlCenterModuleScaleSkipsEmptyBounds)
+{
+    const switch_us_site *site = Named("ControlCenterUI non-singular module container scale");
+    ASSERT_NE(site, nullptr);
+    EXPECT_TRUE(site->every_scale);
+    EXPECT_EQ(site->slot, 3u);
+    ASSERT_EQ(site->edits, 1u);
+    const switch_us_edit &edit = site->edit[0];
+    EXPECT_EQ(edit.kind, SWITCH_US_FIXED);
+    EXPECT_EQ(AddressOf(*site, edit, 0), 0x226c680d4u);
+    ASSERT_EQ(edit.length, 20u);
+    ASSERT_EQ(edit.at, 8u);
+    ASSERT_EQ(edit.size, 12u);
+
+    EXPECT_EQ(Word(edit.stock), 0x1e6e2020u);       // fcmp d1, d14
+    EXPECT_EQ(Word(edit.stock + 4), 0x1e6f0400u);   // fccmp d0, d15, #0, eq
+    EXPECT_EQ(Word(edit.stock + 16) & 0xff00001fu, 0x54000000u);  // b.eq 0x226c68120
+    EXPECT_EQ(BranchTarget(AddressOf(*site, edit, 16), Word(edit.stock + 16)), 0x226c68120u);
+
+    EXPECT_EQ(Word(edit.patched), 0x1e6e1504u);      // fccmp d8, d14, #4, ne
+    EXPECT_EQ(Word(edit.patched + 4), 0x1e6fc564u);  // fccmp d11, d15, #4, gt
+    EXPECT_EQ(Word(edit.patched + 8) & 0xff00001fu, 0x5400000du);  // b.le 0x226c68120
+    EXPECT_EQ(BranchTarget(AddressOf(*site, edit, 16), Word(edit.patched + 8)), 0x226c68120u);
+
+    EXPECT_TRUE(ShouldSkipMinResizeScaling(0.0, 0.0, 142.0, 142.0));
+    EXPECT_TRUE(ShouldSkipMinResizeScaling(64.0, 64.0, 0.0, 0.0));
+    EXPECT_TRUE(ShouldSkipMinResizeScaling(64.0, 64.0, 0.0, 142.0));
+    EXPECT_TRUE(ShouldSkipMinResizeScaling(64.0, 64.0, 142.0, 0.0));
+    EXPECT_TRUE(ShouldSkipMinResizeScaling(64.0, 64.0, std::nan(""), 142.0));
+    EXPECT_FALSE(ShouldSkipMinResizeScaling(64.0, 64.0, 48.0, 48.0));
+    EXPECT_FALSE(ShouldSkipMinResizeScaling(64.0, 0.0, 48.0, 48.0));
+}
+
+TEST(XnuUiScaleSites24B119, ControlCenterStatusBarDefersMetricsUntilBoundsAreNonEmpty)
+{
+    const switch_us_site *site = Named("ControlCenterUI defer status bar metrics until bounds are non-empty");
+    ASSERT_NE(site, nullptr);
+    EXPECT_TRUE(site->every_scale);
+    EXPECT_EQ(site->slot, 4u);
+    ASSERT_EQ(site->edits, 1u);
+    const switch_us_edit &edit = site->edit[0];
+    EXPECT_EQ(edit.kind, SWITCH_US_FIXED);
+    EXPECT_EQ(AddressOf(*site, edit, 0), 0x226c6e458u);
+    ASSERT_EQ(edit.length, 28u);
+    ASSERT_EQ(edit.at, 4u);
+    ASSERT_EQ(edit.size, 20u);
+
+    EXPECT_EQ(Word(edit.stock) & 0xfff8001fu, 0x36000000u);  // tbz w0, #0, 0x226c6e484
+    EXPECT_EQ(BranchTarget(AddressOf(*site, edit, 0), Word(edit.stock)), 0x226c6e484u);
+    EXPECT_EQ(Word(edit.stock + 16) >> 26, 0x25u);  // bl os_log_type_enabled
+
+    EXPECT_EQ(Word(edit.patched), 0xd025dac8u);       // adrp x8, 0x2727c8000
+    EXPECT_EQ(Word(edit.patched + 4), 0xb9845108u);   // ldrsw x8, [x8, #0x450] (_maxCompactScaleFactor)
+    EXPECT_EQ(Word(edit.patched + 8), 0x1e6e1000u);   // fmov d0, #1.0
+    EXPECT_EQ(Word(edit.patched + 12), 0xfc286a60u);  // str d0, [x19, x8]
+    EXPECT_EQ(Word(edit.patched + 16) >> 26, 0x5u);   // b epilogue (leaves _needsMetricsUpdate = 1)
+    EXPECT_EQ(BranchTarget(AddressOf(*site, edit, 20), Word(edit.patched + 16)), 0x226c6e7a8u);
 }
 
 TEST(XnuUiScaleSites24B119, SwitcherPageScaleKeepsTheShippedCallsAndExit)
@@ -716,13 +849,15 @@ TEST(XnuUiScaleSites24B119, OnlyHardwareAndCompatibilitySitesApplyAtScaleOne)
     for (size_t i = 0; i < kCache.count; i++) {
         const std::string name = switch_ui_scale_sites::NameOf(kCache.sites[i]);
         const bool every_scale = name == "SpringBoardHome home screen grid 3x5" ||
-                                 name == "SpringBoardHome folder prefetch budget for the 3x5 grid" ||
+                                 name == "SpringBoardHome folder prefetch budget and Today View row retention" ||
                                  name == "MobileGestalt main-screen-scale and screen class" ||
                                  name == "WidgetKit placeholder batch deadline (n + 10) x 5 s" ||
                                  name == "WidgetKit archived image limit of a 2x screen" ||
                                  name == "SampleAnalysis mach timebase of a 19.2 MHz counter" ||
                                  name == "SpringBoard iPad native canvas selection" ||
                                  name == "SpringBoard iPad native canvas eligibility" ||
+                                 name == "ControlCenterUI non-singular module container scale" ||
+                                 name == "ControlCenterUI defer status bar metrics until bounds are non-empty" ||
                                  name == "UIKitCore table reload focus request only when effective focus is allowed" ||
                                  name == "UIKitCore iPad keyboard layout class below 730 points" ||
                                  name == "CoreMotion motion capabilities of J181 without its motion coprocessor";

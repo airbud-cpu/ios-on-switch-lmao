@@ -46,7 +46,7 @@ static const char *const band_names[] = {
 	"OTAUpdate", "SafariBookmarksSyncAgent", "webbookmarksd", "com.apple.MapKit.SnapshotService",
 	"modelcatalogd", "searchpartyd", "gamed", "geod", "appstored", "amsaccountsd", "amsengagementd",
 	"itunesstored", "storekitd", "parsecd", "generativeexperiencesd", "contextstored",
-	"chronod", "switch-bootstrap", "dpkg",
+	"switch-bootstrap", "dpkg",
 };
 
 static LCK_GRP_DECLARE(band_lck_grp, "switch_boot_band");

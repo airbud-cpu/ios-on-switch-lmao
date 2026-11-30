@@ -32,12 +32,20 @@
  *   without a Home button smaller than 768x1024 points then falls through SBDisplayMetrics' sizes to 0x68 (iPad
  *   mini's row) at every scale. Every iPad type's row has the same 5x6 / 6x5 grid and 4x6 for pages with widgets,
  *   so no answer from the ADT or MobileGestalt gives another grid. Applied at every scale, as 21H461's grid is.
- * - SpringBoardHome (.17), -[SBFolderView maximumPrefetchedCellCount]: returns 2 * _SBHIconGridSizeGetArea(listGridSize)
- *   (60 cells on stock 5x6, 30 on our 3x5 grid). On a 4-page 3x5 home screen, +[SBFolderView
- *   updateVisibleCellsPrefetchingNextIconIfPossible:defaultContentVisibility:prefetchingContext:] spends all 30 cells
- *   in the primary swipe direction and evicts page 0's widget stack view controllers on a single-page swipe, recreating
- *   them mid-scroll on reversal. lsl w20, w0, #1 becomes lsl w20, w0, #2 (4 * area = 60 cells), restoring stock's
- *   budget at every scale the 3x5 grid applies.
+ * - SpringBoardHome (.17), -[SBFolderView maximumPrefetchedCellCount] and -[SBHTodayViewController
+ *   _updateVisibleRowRangeForListView:] (same 4 KB chunk): maximumPrefetchedCellCount returns 2 * area (60 cells on
+ *   stock 5x6, 30 on our 3x5 grid), so lsl w20, w0, #1 becomes lsl w20, w0, #2 (60 cells) to keep page 0's widget
+ *   stacks prefetched across swipes. On our 448-pt landscape viewport, Today View buffers at most 1 row ahead and 0
+ *   behind with no prefetched indexes, destroying and recreating SBHWidgetStackViewControllers on every scroll
+ *   reversal; _updateVisibleRowRangeForListView: keeps [0, max_end) while Today View is open (cleanupViews resets it
+ *   via hideAllIcons on disappear). Applied at every scale.
+ * - ControlCenterUI (.36), -[CCUIContentModuleContainerViewController viewWillLayoutSubviews] and -[CCUIStatusBar
+ *   _updateMetricsIfNeeded]: during initial zero-bounds layout before frames are assigned, minResizeDimensions scaling
+ *   divides 0.0 / min and calls CGAffineTransformMakeScale(0, 0) (singular matrix), and _updateMetricsIfNeeded logs
+ *   an error on empty compact bounds (width=0.0, height=80.0) yet still latches horizontal delta and clears
+ *   _needsMetricsUpdate. The module site skips min-resize scaling unless bounds.width > 0 and bounds.height > 0; the
+ *   status bar site sets _maxCompactScaleFactor = 1.0 and returns early while compact bounds are empty so the next
+ *   non-empty layout computes the real anchor point and metrics. Both apply at every scale.
  * - SpringBoard (.36), -[SBGridLayoutSwitcherModifier scale]: 21H461's switcher card scale. The iPad switcher still
  *   has two rows of gridSwitcherPageScale (0.3) cards 63 points apart, too tall for 16:9 in landscape. Across a
  *   wider-than-tall container the scale is the scale's grid_num / grid_den; portrait keeps 0.3. The width is fabs'd
@@ -190,7 +198,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 	},
 	{   /* .17 */
 		{ 0x4a, 0x4b, 0x97, 0x5a, 0xb4, 0x57, 0x33, 0x56, 0x93, 0xa8, 0x4f, 0x80, 0xc9, 0x09, 0x55, 0x7d },
-		0x1c5e58000ULL, 0x5a58000ULL, 0x2000ULL, 1, 1,
+		0x1c5e58000ULL, 0x5a58000ULL, 0x2000ULL, 1, 2,
 		{
 			/* 0x1c5e5a8bc, -[SBFolderView maximumPrefetchedCellCount] + 0x18: mov x19, x0; bl listGridSize;
 			 * mov w0, w0; bl _SBHIconGridSizeGetArea; lsl w20, w0, #1; bl objc_release; mov x0, x20
@@ -199,8 +207,16 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			  { 0xf3, 0x03, 0x00, 0xaa, 0xc4, 0x1a, 0x8a, 0x94, 0xe0, 0x03, 0x00, 0x2a, 0x07, 0x00, 0x00, 0x94,
 			    0x14, 0x78, 0x1f, 0x53, 0x50, 0xfc, 0x8a, 0x94, 0xe0, 0x03, 0x14, 0xaa },
 			  { 0x14, 0x74, 0x1e, 0x53 } },
+			/* 0x1c5e5a75c, -[SBHTodayViewController _updateVisibleRowRangeForListView:] + 0x244:
+			 * bl visibleRowRange -> keep [0, max_end) while open (cbz x27, skip; add x3, x26, x27;
+			 * add x8, x0, x1; cmp x3, x8; b.ls skip; ldr x0, [sp, #0x28]; mov x2, #0) */
+			{ 0x5a5a75cULL, 32, 4, 28, SWITCH_US_FIXED,
+			  { 0x01, 0x5a, 0x8a, 0x94, 0x5f, 0x03, 0x00, 0xeb, 0x61, 0x00, 0x00, 0x54, 0x7f, 0x03, 0x01, 0xeb,
+			    0x20, 0x01, 0x00, 0x54, 0xe0, 0x17, 0x40, 0xf9, 0xe2, 0x03, 0x1a, 0xaa, 0xe3, 0x03, 0x1b, 0xaa },
+			  { 0x9b, 0x01, 0x00, 0xb4, 0x43, 0x03, 0x1b, 0x8b, 0x08, 0x00, 0x01, 0x8b, 0x7f, 0x00, 0x08, 0xeb,
+			    0x09, 0x01, 0x00, 0x54, 0xe0, 0x17, 0x40, 0xf9, 0x02, 0x00, 0x80, 0xd2 } },
 		},
-		"SpringBoardHome", "folder prefetch budget for the 3x5 grid", true,
+		"SpringBoardHome", "folder prefetch budget and Today View row retention", true,
 	},
 	{   /* dyld_shared_cache_arm64e.36 of 24B119 (text 0x220400000, file 0) */
 		{ 0xd8, 0x79, 0x2a, 0xca, 0x66, 0xfc, 0x3c, 0xf6, 0xb5, 0x58, 0xc6, 0xf4, 0x75, 0x99, 0x92, 0x10 },
@@ -338,6 +354,33 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			  { 0x1f, 0x20, 0x03, 0xd5, 0x42, 0x00, 0x80, 0x52 } },
 		},
 		"SpringBoard", "iPad native canvas eligibility", true,
+	},
+	{   /* .36: -[CCUIContentModuleContainerViewController viewWillLayoutSubviews] + 0x124 */
+		{ 0xd8, 0x79, 0x2a, 0xca, 0x66, 0xfc, 0x3c, 0xf6, 0xb5, 0x58, 0xc6, 0xf4, 0x75, 0x99, 0x92, 0x10 },
+		0x226c68000ULL, 0x6868000ULL, 0x0ULL, 3, 1,
+		{
+			/* 0x226c680d4: fcmp d1, d14; fccmp d0, d15, #0, eq; mov v10.16b, v11.16b; mov v9.16b, v8.16b;
+			 * b.eq +0x3c -> fccmp d8, d14, #4, ne; fccmp d11, d15, #4, gt; b.le +0x3c */
+			{ 0x68680d4ULL, 20, 8, 12, SWITCH_US_FIXED,
+			  { 0x20, 0x20, 0x6e, 0x1e, 0x00, 0x04, 0x6f, 0x1e, 0x6a, 0x1d, 0xab, 0x4e, 0x09, 0x1d, 0xa8, 0x4e,
+			    0xe0, 0x01, 0x00, 0x54 },
+			  { 0x04, 0x15, 0x6e, 0x1e, 0x64, 0xc5, 0x6f, 0x1e, 0xed, 0x01, 0x00, 0x54 } },
+		},
+		"ControlCenterUI", "non-singular module container scale", true,
+	},
+	{   /* .36: -[CCUIStatusBar _updateMetricsIfNeeded] + 0x15c */
+		{ 0xd8, 0x79, 0x2a, 0xca, 0x66, 0xfc, 0x3c, 0xf6, 0xb5, 0x58, 0xc6, 0xf4, 0x75, 0x99, 0x92, 0x10 },
+		0x226c6c000ULL, 0x686c000ULL, 0x2000ULL, 4, 1,
+		{
+			/* 0x226c6e458: tbz w0, #0, +0x2c; (empty compactBounds path) -> set _maxCompactScaleFactor = 1.0
+			 * and b 0x226c6e7a8, leaving _needsMetricsUpdate = 1 for the next non-empty layout pass */
+			{ 0x686e458ULL, 28, 4, 20, SWITCH_US_FIXED,
+			  { 0x60, 0x01, 0x00, 0x36, 0xf4, 0x02, 0x40, 0xf9, 0xe0, 0x03, 0x14, 0xaa, 0x01, 0x02, 0x80, 0x52,
+			    0x2a, 0x16, 0x53, 0x94, 0x80, 0x05, 0x00, 0x34, 0x20, 0x1d, 0xa9, 0x4e },
+			  { 0xc8, 0xda, 0x25, 0xd0, 0x08, 0x51, 0x84, 0xb9, 0x00, 0x10, 0x6e, 0x1e, 0x60, 0x6a, 0x28, 0xfc,
+			    0xcf, 0x00, 0x00, 0x14 } },
+		},
+		"ControlCenterUI", "defer status bar metrics until bounds are non-empty", true,
 	},
 	{   /* .11 */
 		{ 0x13, 0xd1, 0x27, 0xbc, 0x9e, 0xd2, 0x36, 0x63, 0xa6, 0x80, 0xfd, 0x90, 0x2f, 0xbb, 0xd2, 0x51 },
