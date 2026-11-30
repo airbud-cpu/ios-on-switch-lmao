@@ -142,11 +142,33 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
             re_->continuePass(stores, discards);
         const size_t scanLimit = whole_ ? to_ : std::min(to_, ended_);
         planSplitPrograms(cb, at, *re_, own, scanLimit);
-        planPassUses(cb, at, planned_, own);
+        planPassUses(cb, at, re_->plannedUses(), own);
         return true;
     }
-    gm20b::PassDesc p;
+    gm20b::PassDesc &p = passDesc_;
+    for (uint32_t j = 0; j < p.count && j < 8; ++j)
+        p.color[j] = {};
+    p.count = 0;
+    p.depthStencil = {};
+    p.separate = {};
+    p.biasDepthBits = 0;
+    p.width = 0;
+    p.height = 0;
+    p.storageMask = 0;
+    p.arrayedStorageMask = 0;
+    p.positions.count = 0;
+    p.hiddenZeta = false;
+    p.layers = 1;
+    p.drawn = false;
+    p.metalDraws = false;
     p.mayFetch = false;
+    if (__builtin_expect(passHadWrittenPlanes_, 0)) {
+        for (auto &w : p.writtenPlanes)
+            w = {};
+        p.morePlanes = nullptr;
+        p.morePlaneCount = 0;
+        passHadWrittenPlanes_ = false;
+    }
     bool shaderTestsDepth = false, testsStencil = false;
     size_t sub = at;
     for (; sub == at || (sub < to_ && gm20bContinuesPass(cb, sub));
@@ -158,15 +180,18 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
             refresh(sub);
         if (standIns_ && !standIns(sub))
             return false;
-        if (subPass.xrPlaneBinds && !imagePlanes(sub, p))
-            return false;
+        if (subPass.xrPlaneBinds) {
+            passHadWrittenPlanes_ = true;
+            if (!imagePlanes(sub, p))
+                return false;
+        }
         passStorageMasks(cb, sub, p, own);
         p.hiddenZeta |= subPass.testsHiddenZeta;
         shaderTestsDepth |= subPass.shaderTestsDepth;
         testsStencil |= subPass.testsStencil;
     }
     const size_t fuseLimit = whole_ ? to_ : std::min(to_, ended_);
-    if (!gm20bGroupedPass(cb, at)) {
+    if (!gm20bGroupedPass(cb, at, fuseLimit)) {
         bool havePrevFusion = false;
         gm20b::FusionPass prevFusion;
         size_t prevBegin = at;
@@ -176,11 +201,14 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
             const auto &nextHeader = own ? cb->_plan.ownBegin(next) : cb->_plan.begin(next);
             if (nextHeader.end <= next || nextHeader.end > fuseLimit)
                 break;
-            const size_t prevEnd = prevHeader.end - 1;
-            if (gm20bGroupedPass(cb, next) || counters_->at(prevEnd) || counters_->at(next))
-                break;
             const SwitchMetalPass &prevPass = own ? cb->_passes.own(prevHeader.pass) : cb->_passes[prevHeader.pass];
             const SwitchMetalPass &nextPass = own ? cb->_passes.own(nextHeader.pass) : cb->_passes[nextHeader.pass];
+            if (prevPass.colorMask != nextPass.colorMask || prevPass.depth != nextPass.depth ||
+                ((prevPass.colorMask & 1u) && prevPass.color[0].texture != nextPass.color[0].texture))
+                break;
+            const size_t prevEnd = prevHeader.end - 1;
+            if (gm20bGroupedPass(cb, next, fuseLimit) || counters_->at(prevEnd) || counters_->at(next))
+                break;
             // Do not coalesce a clear-only pass across the encode-ahead step boundary: keeping re_ closed at `until`
             // lets gm20bPipelineSplit cut cleanly between encoders.
             const bool coalesceClears = !(ahead_ && next >= gm20bAheadStepUntil()) &&
@@ -227,7 +255,38 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
         __unsafe_unretained SwitchMetalTexture *t = (SwitchMetalTexture *)a.texture;
         if (!t)
             continue;
-        hasRotated |= t->_raw.rotation != 0;
+        gm20b::Texture &raw = t->_raw;
+        if (__builtin_expect(!a.level && !a.slice && !a.resolve && !raw.planar && !raw.chain &&
+                                 raw.type == gm20b::fx::kTexTwoD && raw.layers <= 1 && raw.renderable &&
+                                 raw.nativePlane == ~0u && !raw.standIn && !raw.xrPlanes && !raw.texelRows &&
+                                 !raw.rotation && !raw.sampled && !raw.ycbcr && !raw.luma && !raw.chroma &&
+                                 !raw.volatileState && !raw.purged && !t->_levelsOwner && !t->_buffer &&
+                                 !gm20b::formatStandIn(raw.format),
+                             1)) {
+            if (!fresh_.empty())
+                fresh_.erase(t);
+            if (!standInFresh_.empty())
+                standInFresh_.erase(t);
+            p.color[j].texture = &raw;
+            p.color[j].image = nullptr;
+            p.color[j].level = 0;
+            p.color[j].slice = 0;
+            p.color[j].load = a.load == MTLLoadActionClear  ? gm20b::ColorAttachment::Clear
+                              : a.load == MTLLoadActionLoad ? gm20b::ColorAttachment::Load
+                                                            : gm20b::ColorAttachment::DontCare;
+            p.color[j].store = a.store == MTLStoreActionStore || a.store == MTLStoreActionStoreAndMultisampleResolve;
+            p.color[j].discard = !p.color[j].store;
+            if (a.load == MTLLoadActionClear) {
+                const MTLClearColor k = a.clear;
+                const double exact[4] = {k.red, k.green, k.blue, k.alpha};
+                if (!gm20b::integerClearSlots(raw.format, exact, p.color[j].clear))
+                    for (int c = 0; c < 4; c++)
+                        p.color[j].clear[c] = float(exact[c]);
+            }
+            p.count = j + 1;
+            continue;
+        }
+        hasRotated |= raw.rotation != 0;
         mayOverlap |= gm20b::plainRowsPooled(t->_raw) || gm20b::xrPlanesOverlap(t->_raw);
         hasTexelRows |= t->_raw.texelRows != nullptr;
         gm20b::Texture *standIn = t->_raw.planarStandIn;
@@ -426,9 +485,10 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
     counters_->started(at, *re_);
     passDraws_ = rc->draws;
     planSplitPrograms(cb, at, *re_, own, fuseLimit);
-    planned_.reset();
-    planned_.known = true;
-    planPassUses(cb, at, planned_, own);
+    gm20b::PassUses &planned = re_->plannedUses();
+    planned.reset();
+    planned.known = true;
+    planPassUses(cb, at, planned, own);
     return true;
 }
 

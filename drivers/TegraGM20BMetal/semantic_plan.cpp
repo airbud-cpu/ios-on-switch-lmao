@@ -90,16 +90,16 @@ void SwitchMetalCommandPlan::appendDedupedUse(gm20b::ResourceUse use, uint32_t b
         uses_.own(*position).access |= use.access;
 }
 
-uint32_t SwitchMetalCommandPlan::saveUses(const std::vector<gm20b::ResourceUse> &uses)
+uint32_t SwitchMetalCommandPlan::saveUses(const gm20b::ResourceUse *uses, size_t count)
 {
-    if (uses.empty())
+    if (!count)
         return 0;
     nextUseStampEpoch();
     const uint32_t begin = static_cast<uint32_t>(uses_.size());
     bool usedMap = false;
     uint32_t unstamped = 0;
-    for (const auto &use : uses)
-        appendDedupedUse(use, begin, usedMap, unstamped);
+    for (size_t i = 0; i < count; ++i)
+        appendDedupedUse(uses[i], begin, usedMap, unstamped);
     if (uses_.size() == begin)
         return 0;
     if (useSpans_.empty())
@@ -107,29 +107,46 @@ uint32_t SwitchMetalCommandPlan::saveUses(const std::vector<gm20b::ResourceUse> 
     return append(useSpans_, {begin, static_cast<uint32_t>(uses_.size()) - begin});
 }
 
+uint32_t SwitchMetalCommandPlan::saveUses(const std::vector<gm20b::ResourceUse> &uses)
+{
+    return saveUses(uses.data(), uses.size());
+}
+
 uint32_t SwitchMetalCommandPlan::captureRender(bool bindingUses)
 {
     if (savedRender_ == renderGeneration_)
         return currentRender_;
-    gm20b::RenderStateRef state;
+    gm20b::RenderStateRef &state = currentRenderRef_;
     state.epoch = stateEpoch_;
     state.resourceRevision = resourceRevision_[0];
-    for (uint32_t stage = 0; stage < 2; ++stage) {
-        state.buffers[stage] = buffers[stage].capture();
-        state.textures[stage] = textures[stage].capture();
-        state.samplers[stage] = samplers[stage].capture();
+    if (const uint8_t dirty = renderDirty_) {
+        if (dirty & kTabBuf0)
+            state.buffers[0] = buffers[0].capture();
+        if (dirty & kTabBuf1)
+            state.buffers[1] = buffers[1].capture();
+        if (dirty & kTabTex0)
+            state.textures[0] = textures[0].capture();
+        if (dirty & kTabTex1)
+            state.textures[1] = textures[1].capture();
+        if (dirty & kTabSamp0)
+            state.samplers[0] = samplers[0].capture();
+        if (dirty & kTabSamp1)
+            state.samplers[1] = samplers[1].capture();
+        if (dirty & kTabRaster)
+            state.raster = raster.capture();
+        renderDirty_ = 0;
     }
-    state.raster = raster.capture();
     state.scissor = currentScissor_;
     state.scissorMode = currentScissorMode_;
     if (bindingUses && savedResources_[0] != resourceRevision_[0]) {
         mergeUses_.clear();
         for (uint32_t stage = 0; stage < 2; ++stage)
             appendBindings(mergeUses_, buffers[stage].current(), textures[stage].current(), gm20b::ResourceUse::Read);
-        resourceUses_[0] = saveUses(mergeUses_);
+        resourceUses_[0] = saveUses(mergeUses_.data(), mergeUses_.size());
         savedResources_[0] = resourceRevision_[0];
     }
     state.uses = bindingUses ? resourceUses_[0] : 0;
+    state.usesFinal = false;
     currentRender_ = append(renderStates, state);
     savedRender_ = renderGeneration_;
     return currentRender_;
@@ -174,20 +191,13 @@ bool SwitchMetalCommandPlan::record(const Cmd &c, const uint64_t *extra, size_t 
         ++resourceRevision_[1];
         if (c.op == OpRender)
             nextEncoderUseEpoch();
-        for (auto &state : buffers)
-            state.resetCurrent();
-        for (auto &state : textures)
-            state.resetCurrent();
-        kernelTextures.resetCurrent();
-        for (auto &state : samplers)
-            state.resetCurrent();
-        raster.resetCurrent();
-        kernel.resetCurrent();
+        resetEncoderTables();
         currentScissor_ = {};
         currentScissorMode_ = 0;
         ++renderGeneration_;
         ++kernelGeneration_;
         operation.payload = append(begins_, {c.obj, uint32_t(c.x), c.a});
+        encoderBeginPayload_ = operation.payload;
         begins_.back().rasterBegin = uint32_t(rasterGroups_.size());
         lastRasterGroup_ = gm20b::kNoSnapshot;
         break;
@@ -247,7 +257,7 @@ bool SwitchMetalCommandPlan::record(const Cmd &c, const uint64_t *extra, size_t 
         }
         operation.uses = renderStates.own(draw.state).uses;
         if (encoder_ == OpRender) {
-            SwitchMetalPlanBegin &enc = begins_.own(operations_.own(encoderBegin_).payload);
+            SwitchMetalPlanBegin &enc = begins_.own(encoderBeginPayload_);
             if (!renderStates.own(draw.state).usesFinal)
                 ++enc.unfinalDraws;
             if (draw.count && draw.instances) {
@@ -322,13 +332,16 @@ bool SwitchMetalCommandPlan::record(const Cmd &c, const uint64_t *extra, size_t 
         const bool writes =
             c.op == OpFillBuffer || c.op == OpFillTexture || c.op == OpMipmaps || c.op == OpResetCommands;
         operation.payload = append(transfers_, {c.obj, c.obj2, c.c, 0, c.x, c.a, uint8_t(c.a)});
-        operation.uses = saveUses({{c.obj, uint8_t(writes ? gm20b::ResourceUse::Write : gm20b::ResourceUse::Read)},
-                                   {c.obj2, gm20b::ResourceUse::Write}});
+        const gm20b::ResourceUse transferUses[2] = {
+            {c.obj, uint8_t(writes ? gm20b::ResourceUse::Write : gm20b::ResourceUse::Read)},
+            {c.obj2, gm20b::ResourceUse::Write},
+        };
+        operation.uses = saveUses(transferUses, c.obj2 ? 2u : 1u);
         break;
     }
     case OpEnd:
         if (encoder_ != OpEnd)
-            begins_.own(operations_.own(encoderBegin_).payload).end = size() + 1;
+            begins_.own(encoderBeginPayload_).end = size() + 1;
         encoder_ = OpEnd;
         break;
     default: {
@@ -340,7 +353,7 @@ bool SwitchMetalCommandPlan::record(const Cmd &c, const uint64_t *extra, size_t 
         }
         operation.payload = append(controls_, control);
         if (encoder_ == OpRender) {
-            SwitchMetalPlanBegin &enc = begins_.own(operations_.own(encoderBegin_).payload);
+            SwitchMetalPlanBegin &enc = begins_.own(encoderBeginPayload_);
             if (c.op == OpWaitFence)
                 enc.hasWaitFence = true;
             if (c.op != OpBarrier)
@@ -348,10 +361,11 @@ bool SwitchMetalCommandPlan::record(const Cmd &c, const uint64_t *extra, size_t 
         }
         if (c.op == OpUse || c.op == OpKernelUse) {
             const uint32_t usage = c.op == OpUse ? c.a : uint32_t(c.c);
-            operation.uses = saveUses(
-                {{c.obj,
-                  uint8_t((usage & 2 ? gm20b::ResourceUse::Write : 0) | (usage & 5 ? gm20b::ResourceUse::Read : 0) |
-                          (usage & 4 ? gm20b::ResourceUse::Sample : 0) | gm20b::ResourceUse::Explicit)}});
+            const gm20b::ResourceUse use = {
+                c.obj,
+                uint8_t((usage & 2 ? gm20b::ResourceUse::Write : 0) | (usage & 5 ? gm20b::ResourceUse::Read : 0) |
+                        (usage & 4 ? gm20b::ResourceUse::Sample : 0) | gm20b::ResourceUse::Explicit)};
+            operation.uses = saveUses(&use, 1u);
         }
         break;
     }
@@ -359,9 +373,11 @@ bool SwitchMetalCommandPlan::record(const Cmd &c, const uint64_t *extra, size_t 
     operations_.push_back(operation);
     if (c.op == OpDispatch) {
         const auto &last = dispatch(size() - 1);
-        if (last.arguments || last.stageInBuffer)
-            addUses(size() - 1,
-                    {{last.arguments, gm20b::ResourceUse::Read}, {last.stageInBuffer, gm20b::ResourceUse::Read}});
+        if (last.arguments || last.stageInBuffer) {
+            const gm20b::ResourceUse extraUses[2] = {{last.arguments, gm20b::ResourceUse::Read},
+                                                     {last.stageInBuffer, gm20b::ResourceUse::Read}};
+            addUses(size() - 1, extraUses, 2u);
+        }
     }
     if (isPlanDraw(c.op)) {
         const SwitchMetalPlanDraw &last = draws_.own(operation.payload);
@@ -369,9 +385,12 @@ bool SwitchMetalCommandPlan::record(const Cmd &c, const uint64_t *extra, size_t 
             resolvesUses && !renderStates.own(last.state).usesFinal && last.patches == gm20b::kNoSnapshot;
         if (!resolvedAfter)
             operations_.back().uses = drawUses(operations_.back().uses, last.indices, last.arguments);
-        if (last.patches != gm20b::kNoSnapshot)
-            addUses(size() - 1, {{patches_.own(last.patches).factors, gm20b::ResourceUse::Read},
-                                 {patches_.own(last.patches).pointIndices, gm20b::ResourceUse::Read}});
+        if (last.patches != gm20b::kNoSnapshot) {
+            const gm20b::ResourceUse patchUses[2] = {
+                {patches_.own(last.patches).factors, gm20b::ResourceUse::Read},
+                {patches_.own(last.patches).pointIndices, gm20b::ResourceUse::Read}};
+            addUses(size() - 1, patchUses, 2u);
+        }
     }
     return true;
 }
@@ -396,12 +415,17 @@ uint32_t SwitchMetalCommandPlan::drawUses(uint32_t base, void *indices, void *ar
     return result;
 }
 
-void SwitchMetalCommandPlan::addUses(size_t at, const std::vector<gm20b::ResourceUse> &uses)
+void SwitchMetalCommandPlan::addUses(size_t at, const gm20b::ResourceUse *uses, size_t count)
 {
     const UseSpan old = ownSpan(operations_.own(at).uses);
     mergeUses_.assign(uses_.ownData() + old.begin, uses_.ownData() + old.begin + old.count);
-    mergeUses_.insert(mergeUses_.end(), uses.begin(), uses.end());
-    operations_.own(at).uses = saveUses(mergeUses_);
+    mergeUses_.insert(mergeUses_.end(), uses, uses + count);
+    operations_.own(at).uses = saveUses(mergeUses_.data(), mergeUses_.size());
+}
+
+void SwitchMetalCommandPlan::addUses(size_t at, const std::vector<gm20b::ResourceUse> &uses)
+{
+    addUses(at, uses.data(), uses.size());
 }
 
 void SwitchMetalCommandPlan::setRenderUses(uint32_t state, const std::vector<gm20b::ResourceUse> &uses)
@@ -423,7 +447,7 @@ void SwitchMetalCommandPlan::recordDraw(uint8_t primitive, uint32_t first, uint3
     operation.op = OpDraw;
     operation.uses = stateRef.uses;
     if (encoder_ == OpRender) {
-        SwitchMetalPlanBegin &enc = begins_.own(operations_.own(encoderBegin_).payload);
+        SwitchMetalPlanBegin &enc = begins_.own(encoderBeginPayload_);
         if (!stateRef.usesFinal)
             ++enc.unfinalDraws;
         if (count && instances) {
@@ -481,7 +505,7 @@ void SwitchMetalCommandPlan::applyRenderUses(uint32_t state, uint32_t span)
     ref.uses = span;
     ref.usesFinal = true;
     if (wasUnfinal && encoder_ == OpRender) {
-        auto &enc = begins_.own(operations_.own(encoderBegin_).payload);
+        auto &enc = begins_.own(encoderBeginPayload_);
         if (enc.unfinalDraws)
             --enc.unfinalDraws;
     }
@@ -623,11 +647,15 @@ void SwitchMetalCommandPlan::clear()
     resourceUses_[0] = resourceUses_[1] = 0;
     forgetRecentRenderUses();
     currentRender_ = currentKernel_ = gm20b::kNoSnapshot;
+    currentRenderRef_ = {};
+    touchedTables_ = 0;
+    renderDirty_ = kRenderAllDirty;
     currentScissor_ = {};
     currentScissorMode_ = 0;
     encoder_ = OpEnd;
     recordingError_ = SwitchMetalPlanError::None;
     encoderBegin_ = 0;
+    encoderBeginPayload_ = 0;
     rangeCount_ = 0;
     rangeIndex_.clear();
     resourceFacts_.clear();

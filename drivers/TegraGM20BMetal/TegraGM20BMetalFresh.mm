@@ -316,6 +316,19 @@ bool freshBeforeTransfer(SwitchMetalTexture *t)
     });
 }
 
+void discardFresh(SwitchMetalTexture *t)
+{
+    t = ownerOf(t);
+    if (!t)
+        return;
+    gFresh.extract([t](const FreshEntry &e) {
+        return e.texture == t;
+    });
+#if SWITCH_METAL_DIAGNOSTICS
+    forgetFreshTrace(t);
+#endif
+}
+
 #if SWITCH_METAL_DIAGNOSTICS
 void forgetFreshTrace(SwitchMetalTexture *t)
 {

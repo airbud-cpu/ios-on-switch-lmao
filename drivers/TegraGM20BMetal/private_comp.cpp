@@ -259,6 +259,18 @@ void Device::keepPlain(const Texture &t)
     privateWants_.erase(&t);
 }
 
+bool Device::keepPlainIfIdle(const Texture &t)
+{
+    std::lock_guard<gm20b::Mutex> l(lock_);
+    const auto it = privateWants_.find(&t);
+    if (it == privateWants_.end())
+        return true;
+    if (it->second.moving)
+        return false;
+    privateWants_.erase(it);
+    return true;
+}
+
 void Device::privateMoves(void (*take)(void *owner))
 {
     SWITCH_METAL_ENCODE_LOCK(l, lock_);
@@ -315,6 +327,7 @@ bool Device::compressedFromPlain(Texture &t)
         }
         if (!takeCompressed(want->second.bytes, want->second.kind, bo))
             return false;
+        want->second.moving = true;
         kind = want->second.kind;
         bytes = want->second.bytes;
         headersOf(t.tic, tics);

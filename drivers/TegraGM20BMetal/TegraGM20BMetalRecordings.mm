@@ -18,11 +18,16 @@ struct SwitchMetalRecording {
     size_t kept = 0;
 };
 
-static constexpr size_t kKeptTotal = 16 << 20, kKeptIdle = 4;
+static constexpr size_t kKeptTotal = 16 << 20, kClientKeptTotal = 4 << 20, kKeptIdle = 4;
 static constexpr uint32_t kKeptMost = 64;
 static gm20b::TakePool<SwitchMetalRecording, kKeptMost> &gRecordings =
     *new gm20b::TakePool<SwitchMetalRecording, kKeptMost>;
 static std::atomic<size_t> gRecordingBytes{0};
+
+static bool recordingRenderServer()
+{
+    return gRM && gRM->raw && gRM->raw->role() == gm20b::Device::Role::RenderServer;
+}
 
 static void swapRecording(SwitchMetalCommandBuffer *b, SwitchMetalRecording &r)
 {
@@ -124,7 +129,7 @@ static void coalesceBytes(SwitchMetalBytes &s)
 // as were in flight at once, up to kChunksKept and kChunkBytesKept bytes, each up to kChunkMost (a command buffer of more
 // setBytes frees its own, as its recording); gRawRelease gives back all but kChunksIdle.
 static constexpr uint32_t kChunksKept = 64, kChunksIdle = 4;
-static constexpr uint64_t kChunkMost = 1 << 20, kChunkBytesKept = 16 << 20;
+static constexpr uint64_t kChunkMost = 1 << 20, kChunkBytesKept = 16 << 20, kClientChunkBytesKept = 8 << 20;
 static gm20b::TakePool<gm20b::Buffer, kChunksKept> &gBytesChunks = *new gm20b::TakePool<gm20b::Buffer, kChunksKept>;
 static std::atomic<uint64_t> gBytesChunkBytes{0};
 
@@ -138,9 +143,9 @@ static std::atomic<uint64_t> gBytesChunkLength{kRMBytesChunk};
 static void keepBytesChunk(const gm20b::Buffer &chunk)
 {
     uint32_t node;
-    const bool fits =
-        chunk.va && chunk.length <= kChunkMost &&
-        gBytesChunkBytes.fetch_add(chunk.length, std::memory_order_relaxed) + chunk.length <= kChunkBytesKept;
+    const uint64_t maxBytes = recordingRenderServer() ? kChunkBytesKept : kClientChunkBytesKept;
+    const bool fits = chunk.va && chunk.length <= kChunkMost &&
+                      gBytesChunkBytes.fetch_add(chunk.length, std::memory_order_relaxed) + chunk.length <= maxBytes;
     gm20b::Buffer *slot = fits ? gBytesChunks.room(node) : nullptr;
     if (!slot) {
         if (chunk.va && chunk.length <= kChunkMost)
@@ -237,7 +242,8 @@ void gm20bRecordingDone(SwitchMetalCommandBuffer *b)
         return;
     }
     uint32_t node;
-    const bool fits = gRecordingBytes.fetch_add(bytes, std::memory_order_relaxed) + bytes <= kKeptTotal;
+    const size_t maxTotal = recordingRenderServer() ? kKeptTotal : kClientKeptTotal;
+    const bool fits = gRecordingBytes.fetch_add(bytes, std::memory_order_relaxed) + bytes <= maxTotal;
     SwitchMetalRecording *r = fits ? gRecordings.room(node) : nullptr;
     if (!r) {
         SWITCH_METAL_RECORDING_COUNT(*(fits ? &gRecordingDropsSlots : &gRecordingDropsTotal));
@@ -268,9 +274,11 @@ void gm20bRecordingDone(SwitchMetalCommandBuffer *b)
     gRecordings.keep(node);
 }
 
-void releaseRecordings()
+void releaseRecordings(bool dropAll)
 {
-    while (gBytesChunks.kept() > kChunksIdle) {
+    const uint32_t keepChunks = dropAll ? 0u : kChunksIdle;
+    const uint32_t keepRecordings = dropAll ? 0u : kKeptIdle;
+    while (gBytesChunks.kept() > keepChunks) {
         uint32_t node;
         gm20b::Buffer *kept = gBytesChunks.take(node);
         if (!kept)
@@ -282,7 +290,9 @@ void releaseRecordings()
         *kept = {};
         gBytesChunks.giveBack(node);
     }
-    while (gRecordings.kept() > kKeptIdle) {
+    if (dropAll)
+        gBytesChunkLength.store(kRMBytesChunk, std::memory_order_relaxed);
+    while (gRecordings.kept() > keepRecordings) {
         uint32_t node;
         SwitchMetalRecording *r = gRecordings.take(node);
         if (!r)

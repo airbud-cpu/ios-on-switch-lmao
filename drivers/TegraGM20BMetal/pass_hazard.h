@@ -285,6 +285,70 @@ constexpr bool passesIndependent(const PassChain &chain, const PassUses &next)
     return true;
 }
 
+enum class PassBarrier : uint8_t {
+    Independent,
+    PixelOrdered,
+    Drain
+};
+
+constexpr PassBarrier passBarrierResult(const PassChain &chain, const PassUses &next)
+{
+    if (!next.known || !chain.valid || chain.unknownDepth)
+        return PassBarrier::Drain;
+    if (next.depthStencil) {
+        if (!next.depth.va || !next.depth.bytes)
+            return PassBarrier::Drain;
+        if (overlapsAny(next.depth, chain.depths, chain.depthCount) ||
+            overlapsAny(next.depth, chain.written, chain.writtenCount) ||
+            overlapsAny(next.depth, chain.sampled, chain.sampledCount) ||
+            overlapsAny(next.depth, chain.scratch, chain.scratchCount))
+            return PassBarrier::Drain;
+    }
+    bool independent = true;
+    for (uint8_t w = 0; w < next.writtenCount; w++) {
+        const HazardImage &target = next.written[w];
+        if (overlapsAny(target, chain.depths, chain.depthCount) ||
+            overlapsAny(target, chain.scratch, chain.scratchCount))
+            return PassBarrier::Drain;
+        for (uint8_t j = 0; j < chain.sampledCount; j++) {
+            if (!overlaps(target, chain.sampled[j]))
+                continue;
+            if (!(heldWrite(target) && heldRead(chain.sampled[j])))
+                return PassBarrier::Drain;
+            independent = false;
+        }
+        for (uint8_t j = 0; j < chain.writtenCount; j++) {
+            if (!overlaps(target, chain.written[j]))
+                continue;
+            if (!(heldWrite(target) && heldWrite(chain.written[j])))
+                return PassBarrier::Drain;
+            independent = false;
+        }
+    }
+    for (uint8_t k = 0; k < next.scratchCount; k++) {
+        const HazardImage &scratch = next.scratch[k];
+        if (overlapsAny(scratch, chain.depths, chain.depthCount) ||
+            overlapsAny(scratch, chain.written, chain.writtenCount) ||
+            overlapsAny(scratch, chain.sampled, chain.sampledCount))
+            return PassBarrier::Drain;
+        if (independent && overlapsAny(scratch, chain.scratch, chain.scratchCount))
+            independent = false;
+    }
+    for (uint8_t s = 0; s < next.sampledCount; s++) {
+        const HazardImage &read = next.sampled[s];
+        if (overlapsAny(read, chain.depths, chain.depthCount) || overlapsAny(read, chain.scratch, chain.scratchCount))
+            return PassBarrier::Drain;
+        for (uint8_t j = 0; j < chain.writtenCount; j++) {
+            if (!overlaps(read, chain.written[j]))
+                continue;
+            if (next.named[s] || next.vertexSamples || !heldRead(read) || !heldRead(chain.written[j]))
+                return PassBarrier::Drain;
+            independent = false;
+        }
+    }
+    return independent ? PassBarrier::Independent : PassBarrier::PixelOrdered;
+}
+
 namespace pass_hazard_detail {
 
 inline bool addOnce(HazardImage *list, uint8_t &count, const HazardImage &image)

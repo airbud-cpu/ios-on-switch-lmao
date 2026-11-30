@@ -42,13 +42,7 @@ uint64_t Device::chunkSize(const std::vector<Chunk> &chunks, uint64_t cap, uint6
         for (const Chunk &ch : chunks)
             if (ch.park == ChunkPark::Live && ch.memory && !ch.dedicated)
                 held += ch.bytes;
-        uint64_t first = cap / kClientFirstShare;
-        if (!held && footprintProbe) {
-            uint64_t footprint = 0, available = 0;
-            if (footprintProbe(footprint, available) && footprint + available >= (64ull << 20) &&
-                clientGrowAhead(footprint, available, cap))
-                first = cap;
-        }
+        const uint64_t first = cap / kClientFirstShare;
         size = std::clamp(held, first, cap);
     }
     size = std::max(size, need);
@@ -524,11 +518,21 @@ Import *Device::makeImport(uint64_t id, void *base, uint64_t bytes, const void *
     return i;
 }
 
-void Device::release(Import *i, DeferredFrees &deferred)
+bool Device::surfaceVolatile(const Import *i)
+{
+    if (!i || !i->id || !i->owner || CFGetTypeID(i->owner) != IOSurfaceGetTypeID())
+        return false;
+    uint32_t state = kIOSurfacePurgeableNonVolatile;
+    return IOSurfaceSetPurgeable(static_cast<IOSurfaceRef>(const_cast<void *>(i->owner)),
+                                 kIOSurfacePurgeableKeepCurrent, &state) == KERN_SUCCESS &&
+           state != kIOSurfacePurgeableNonVolatile;
+}
+
+void Device::release(Import *i, DeferredFrees &deferred, bool dropVolatile)
 {
     if (!i || --i->refs)
         return;
-    if (i->id && i->owner)
+    if (i->id && i->owner && !dropVolatile && !i->noKeep.load(std::memory_order_relaxed))
         keepImport(i, deferred);
     else
         dropImport(i, deferred);
@@ -1339,10 +1343,12 @@ bool Device::createSurfaceBuffer(uint64_t id, void *base, uint64_t length, const
 
 void Device::destroyBuffer(Buffer &b)
 {
+    const bool dropVolatile = role_ == Role::Client && b.import && !b.import->noKeep.load(std::memory_order_relaxed) &&
+                              surfaceVolatile(b.import);
     DeferredFrees deferred(*this);
     std::unique_lock<gm20b::Mutex> l(lock_);
     if (b.import)
-        release(b.import, deferred);
+        release(b.import, deferred, dropVolatile);
     if (!b.arena && !b.import && !b.lease && b.span.valid()) {
         const ChunkVec vec = b.wc ? (b.gpuVolatile ? ChunkVec::VolatileWc : ChunkVec::Wc) : ChunkVec::Pool;
         releaseVolatileSpanLocked(l, vec, 0, b.span, b.volatileState, deferred);

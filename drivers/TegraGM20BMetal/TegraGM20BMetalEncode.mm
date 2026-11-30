@@ -811,7 +811,6 @@ void SwitchMetalRangeEncode::reset()
     namedBytesChunk_ = UINT32_MAX;
     fused_ = {};
     fusedAt_ = renderBegin_ = encoder_ = freshAt_ = SIZE_MAX;
-    planned_.reset();
     standInLoads_.clear();
     planesWritten_.clear();
     planarImagesCurrent_.clear();

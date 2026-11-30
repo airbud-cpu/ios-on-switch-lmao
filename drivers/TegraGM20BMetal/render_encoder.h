@@ -121,6 +121,7 @@ struct RenderEncoderKept {
     std::vector<std::array<uint32_t, 4>> rects_;
     std::vector<Clear> initialClears_;
     std::vector<bool> tiles_;
+    uint32_t prologueScratch_[1024];
 };
 
 // Cold per-pass arrays reset selectively by RenderEncoder::remake() via dirty masks.
@@ -293,7 +294,13 @@ public:
     // Made again where it is for a new pass: resets only RenderEncoderPass and touched/active slots in RenderEncoderKept.
     void remake();
 
-    void setPipeline(Pipeline *p);
+    void setPipeline(Pipeline *p)
+    {
+        alphaWanted_ = 0;
+        if (pipeline_ == p)
+            return;
+        pipeline_ = p;
+    }
 
     // The bound Metal state's alpha to coverage and alpha to one (alpha_control.h alphaControl), after setPipeline
     void setAlphaControl(uint32_t control)
@@ -306,16 +313,22 @@ public:
     void setBytesAt(int stage, uint32_t slot, uint64_t va, uint32_t length, const uint8_t *cpu,
                     const Buffer *allocation = nullptr);
 
-    void setNamedBytesAt(int stage, uint32_t slot, uint64_t va, uint32_t length, const uint8_t *cpu,
-                         uint64_t resourceVa)
+    void setNamedBytesFast(int stage, uint32_t slot, uint64_t va, uint32_t length, const uint8_t *cpu,
+                           uint64_t resourceVa)
     {
-        if (slot >= 31 || stage < 1 || stage > 2)
-            return;
         Bound &old = bufs_[stage - 1][slot];
         if (old.va == va && old.size == length && !old.buffer && old.cpu == cpu && old.resourceVa == resourceVa)
             return;
         old = {va, nullptr, 0, cpu, resourceVa, length, true};
         bufferMoved(stage, slot);
+    }
+
+    void setNamedBytesAt(int stage, uint32_t slot, uint64_t va, uint32_t length, const uint8_t *cpu,
+                         uint64_t resourceVa)
+    {
+        if (slot >= 31 || stage < 1 || stage > 2)
+            return;
+        setNamedBytesFast(stage, slot, va, length, cpu, resourceVa);
     }
 
     void setBuffer(int stage, uint32_t slot, const Buffer *buffer, uint64_t offset);
@@ -338,12 +351,28 @@ public:
                           const uint32_t (&layers)[kAmplificationMaps]);
 
     // stage 1 vertex, 2 fragment; the one-argument forms bind the fragment stage
-    void setTexture(int stage, uint32_t slot, const Texture *t);
+#define SWITCH_GM20B_INLINE_SET_TEXTURE 1
+
+    void setTexture(int stage, uint32_t slot, const Texture *t)
+    {
+        if (__builtin_expect(t && t->import && t->nativePlane != ~0u, 0))
+            t = resolveNativeTexture(t);
+        const uint32_t at = stage == 1 ? 0 : 1;
+        if (slot < kStageTextures && textures_[at][slot] != t) {
+            textures_[at][slot] = t;
+            textureMoved(at, slot);
+        }
+    }
 
     // what TegraGM20BMetalEncode found this pass reads in its recording, before end()
     void plan(const PassUses &uses)
     {
         planned_.copyFrom(uses);
+    }
+
+    PassUses &plannedUses()
+    {
+        return planned_;
     }
 
     bool mayFetch() const
@@ -407,7 +436,23 @@ public:
         rootBufDirty_[0] = rootBufDirty_[1] = ~0u;
     }
 
-    void setScissor(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+    void setScissor(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+    {
+        if (__builtin_expect(reachStep_ != 0, 0))
+            return setScissorReachSlow(x, y, w, h);
+        const uint32_t x0 = std::min(x, areaW_), y0 = std::min(y, areaH_);
+        w = uint32_t(std::min<uint64_t>(uint64_t(x) + w, areaW_)) - x0;
+        h = uint32_t(std::min<uint64_t>(uint64_t(y) + h, areaH_)) - y0;
+        sc_[0] = x0;
+        sc_[1] = y0;
+        sc_[2] = w;
+        sc_[3] = h;
+        scissor_[0] = (x0 + w) << 16 | x0;
+        scissor_[1] = (y0 + h) << 16 | y0;
+        scissorDirty_ = true;
+        views_.scissors = 1;
+    }
+
     void setBlendColor(const float rgba[4]);
     void setDepthStencil(const DepthStencilState *s);  // null: Metal's default state
     void setStencilReference(uint32_t front, uint32_t back);
@@ -553,6 +598,8 @@ private:
 #endif
 
     void clearTouchedBindings();
+    const Texture *resolveNativeTexture(const Texture *texture);
+    void setScissorReachSlow(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
     bool indirect(uint32_t primitive, bool indexed, const Buffer *arguments, uint64_t offset, const char **why);
 
     // A draw under vertex amplification is one amplify macro call (amplification.cpp), but where runs of its

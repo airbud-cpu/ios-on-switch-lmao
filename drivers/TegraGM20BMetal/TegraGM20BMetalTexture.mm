@@ -251,6 +251,8 @@ void traceSurfaceImage(SwitchMetalTexture *t, const char *what, uint32_t seed)
                                  : state == MTLPurgeableStateKeepCurrent ? kIOSurfacePurgeableKeepCurrent
                                                                          : kIOSurfacePurgeableNonVolatile;
         uint32_t oldIo = kIOSurfacePurgeableNonVolatile;
+        if (root->_raw.import && state != MTLPurgeableStateKeepCurrent)
+            root->_raw.import->noKeep.store(state != MTLPurgeableStateNonVolatile, std::memory_order_relaxed);
         if (IOSurfaceSetPurgeable(root->_surface, ioState, &oldIo) == KERN_SUCCESS) {
             if (state != MTLPurgeableStateKeepCurrent)
                 root->_purgeable = _purgeable = state;

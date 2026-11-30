@@ -176,7 +176,7 @@ bool cpuReachesNothing(SwitchMetalTexture *t)
 // device lock, which wantsCompressed takes, or on the worker this waits for: the copy reads them as they then stay.
 void settleMovable(SwitchMetalTexture *t)
 {
-    if (!t->_movableBytes || !gRM->raw->wantsCompressed(t->_raw))
+    if (!t->_movableBytes || gRM->raw->keepPlainIfIdle(t->_raw))
         return;
     gm20bExcludingSubmissions([t] {
         gRM->raw->keepPlain(t->_raw);
@@ -278,8 +278,18 @@ void noteTextureCpuWrite(SwitchMetalTexture *t)
         noteSurfaceWrite(_surfaceWrites);
     if (gm20bHasFreshPending()) {
         SwitchMetalTexture *freshOwner = _levelsOwner ?: self;
-        if (freshFills(freshOwner, freshOwner->_descriptor))
-            freshBeforeTransfer(self);
+        if (freshFills(freshOwner, freshOwner->_descriptor)) {
+            const bool fullOverwrite =
+                freshOwner == self && _gm20bOk && !level && !slice && !r.origin.x && !r.origin.y && !r.origin.z &&
+                r.size.width == _raw.width && r.size.height == _raw.height &&
+                r.size.depth == std::max(_raw.depth, 1u) && !_raw.chain && _raw.layers <= 1 && _raw.samples <= 1 &&
+                !_raw.ycbcr && _raw.blockW == 1 && _raw.blockH == 1 &&
+                !gm20b::decodedFormat(uint32_t(_descriptor.pixelFormat)) && !packedPlaneMovesNothing(self);
+            if (fullOverwrite)
+                discardFresh(self);
+            else
+                freshBeforeTransfer(self);
+        }
     }
     if (xrPlaneWords(self, r, level, slice, (uint8_t *)bytes, row, true)) {
         noteTextureCpuWrite(self);

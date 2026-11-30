@@ -201,7 +201,8 @@ private:
     uint32_t namedBytesChunk_ = UINT32_MAX;
     gm20b::FusionPass fused_;
     size_t fusedAt_ = SIZE_MAX;
-    gm20b::PassUses planned_;
+    gm20b::PassDesc passDesc_;
+    bool passHadWrittenPlanes_ = false;
     size_t renderBegin_ = SIZE_MAX;
     uint32_t passDraws_ = 0;  // the raw command buffer's draws as the open pass began (resolvePasses: whether it drew)
     bool passDrew_ = false;   // the pass closing drew, read before the driver's own draws after it (closeEncoders)

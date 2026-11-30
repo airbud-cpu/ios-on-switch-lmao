@@ -5,6 +5,7 @@
 #include "device_harness.h"
 
 #include <CoreFoundation/CoreFoundation.h>
+#include <IOSurface/IOSurfaceRef.h>
 #include <atomic>
 #include <condition_variable>
 #include <cstdlib>
@@ -123,6 +124,41 @@ TEST_F(KeptImport, MildTrimPreservesHotKeptImportsWhileFullTrimDropsAll)
     const gm20b::Device::Trimmed full = dev.trim(true);
     EXPECT_EQ(full.keptImports, 4u);
     EXPECT_EQ(dev.keptImports().keptImports, 0u);
+}
+
+TEST_F(KeptImport, VolatileIOSurfaceIsDroppedImmediatelyInsteadOfKeptWired)
+{
+    const uint32_t w = 64, h = 64, bpp = 4, bpr = w * bpp, size = bpr * h;
+    const uint32_t fmt = 'BGRA';
+    const void *keys[] = {kIOSurfaceWidth,       kIOSurfaceHeight,    kIOSurfaceBytesPerElement,
+                          kIOSurfaceBytesPerRow, kIOSurfaceAllocSize, kIOSurfacePixelFormat};
+    CFNumberRef vals[6] = {
+        CFNumberCreate(nullptr, kCFNumberSInt32Type, &w),    CFNumberCreate(nullptr, kCFNumberSInt32Type, &h),
+        CFNumberCreate(nullptr, kCFNumberSInt32Type, &bpp),  CFNumberCreate(nullptr, kCFNumberSInt32Type, &bpr),
+        CFNumberCreate(nullptr, kCFNumberSInt32Type, &size), CFNumberCreate(nullptr, kCFNumberSInt32Type, &fmt),
+    };
+    CFDictionaryRef props = CFDictionaryCreate(nullptr, keys, reinterpret_cast<const void **>(vals), 6,
+                                               &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    for (CFNumberRef v : vals)
+        CFRelease(v);
+    IOSurfaceRef surf = IOSurfaceCreate(props);
+    CFRelease(props);
+    ASSERT_NE(surf, nullptr);
+    IOSurfaceLock(surf, 0, nullptr);
+    void *base = IOSurfaceGetBaseAddress(surf);
+    const size_t allocSize = IOSurfaceGetAllocSize(surf);
+    const uint32_t id = IOSurfaceGetID(surf) ? IOSurfaceGetID(surf) : 9001u;
+    gm20b::Texture t;
+    ASSERT_TRUE(dev.createSurfaceTexture(id, base, allocSize, surf, 0, w, h, bpr, kRGBA8, t, true));
+    ASSERT_NE(t.import, nullptr);
+    const uint64_t handle = t.import->bo.handle;
+    uint32_t oldState = 0;
+    ASSERT_EQ(IOSurfaceSetPurgeable(surf, kIOSurfacePurgeableVolatile, &oldState), KERN_SUCCESS);
+    dev.destroyTexture(t);
+    EXPECT_EQ(dev.keptImports().keptImports, 0u);
+    EXPECT_EQ(kernel_model::model.bos.count(handle), 0u);
+    IOSurfaceUnlock(surf, 0, nullptr);
+    CFRelease(surf);
 }
 
 TEST(RenderServerKeptImport, Keeps256SmallSurfacesAndDropsOnTrim)

@@ -178,47 +178,55 @@ bool RenderEncoder::draw(uint32_t primitive, uint32_t first, uint32_t count, uin
             return draw(primitive, first, count, instances, baseInstance, why);
         });
     SWITCH_METAL_ENCODE_SPAN(Draw);
-    DrawFormHint hint;
-    if (pipeline_ && (pipeline_->fetchBits || pipeline_->storageBits) && count && instances) {
-        uint32_t x[2], y[2];
-        viewportPixels(vp_, {sc_[0], sc_[1], sc_[0] + sc_[2], sc_[1] + sc_[3]}, areaW_, areaH_, x, y);
-        const PixelBox limit = {x[0], y[0], x[1], y[1]};
-        hint.ropBox = limit;
-        hint.hasRopBox = true;
-        const bool wantDisjoint = pipeline_->storageBits && instances == 1 && (primitive == 3 || primitive == 4) &&
-                                  count >= (primitive == 3 ? 6u : 4u) && count <= WrittenRegion::kMaxVertices;
-        const bool wantTightBox =
-            pipeline_->caTransform && __atomic_load_n(&pipeline_->fetchFree, __ATOMIC_ACQUIRE) != nullptr;
-        if (wantDisjoint || wantTightBox) {
-            const DrawGeometry g = geometry(*pipeline_, primitive, first, count, limit);
-            if (g.bounded) {
-                WrittenRegion::Analysis analysis =
-                    geometryCache_.analysis(g, bindingRevision_, cb_->geometryBudget_, &cb_->scratch_->geometryPool);
-                hint.ropBox = analysis.cachedBox();
-                if (wantDisjoint)
-                    hint.disjointQuads = WrittenRegion::nonOverlappingQuads(analysis, primitive == 3);
-            }
-        }
-    }
-    Pipeline *pl = nullptr;
-    {
-        const ScopedDrawFormHint scoped(hint);
-        pl = formFor(pipeline_, {primitive, count, instances, false, false});
-    }
+    Pipeline *pl = pipeline_;
     if (!pl)
         return true;  // m2v drops a draw without a pipeline (parity 0006) the same way
-    called_ = true;
-    readBits_ |= pl->fetchBits;
-    if (!count || !instances)
-        return true;
-    const bool ordered = orderedFetch(*pl, {primitive, count, instances, false, false});
-    if (ordered && primitive == icb::kPatchPrimitive) {
-        refuseFetch(*pl, FetchRefusal::Geometry, primitive, count, instances, why);
-        return false;
+    bool ordered = false;
+    if (__builtin_expect((pl->fetchBits | pl->storageBits) != 0, 0)) {
+        DrawFormHint hint;
+        if (count && instances) {
+            uint32_t x[2], y[2];
+            viewportPixels(vp_, {sc_[0], sc_[1], sc_[0] + sc_[2], sc_[1] + sc_[3]}, areaW_, areaH_, x, y);
+            const PixelBox limit = {x[0], y[0], x[1], y[1]};
+            hint.ropBox = limit;
+            hint.hasRopBox = true;
+            const bool wantDisjoint = pl->storageBits && instances == 1 && (primitive == 3 || primitive == 4) &&
+                                      count >= (primitive == 3 ? 6u : 4u) && count <= WrittenRegion::kMaxVertices;
+            const bool wantTightBox = pl->caTransform && __atomic_load_n(&pl->fetchFree, __ATOMIC_ACQUIRE) != nullptr;
+            if (wantDisjoint || wantTightBox) {
+                const DrawGeometry g = geometry(*pl, primitive, first, count, limit);
+                if (g.bounded) {
+                    WrittenRegion::Analysis analysis = geometryCache_.analysis(
+                        g, bindingRevision_, cb_->geometryBudget_, &cb_->scratch_->geometryPool);
+                    hint.ropBox = analysis.cachedBox();
+                    if (wantDisjoint)
+                        hint.disjointQuads = WrittenRegion::nonOverlappingQuads(analysis, primitive == 3);
+                }
+            }
+        }
+        {
+            const ScopedDrawFormHint scoped(hint);
+            pl = formFor(pl, {primitive, count, instances, false, false});
+        }
+        if (!pl)
+            return true;
+        called_ = true;
+        readBits_ |= pl->fetchBits;
+        if (!count || !instances)
+            return true;
+        ordered = orderedFetch(*pl, {primitive, count, instances, false, false});
+        if (ordered && primitive == icb::kPatchPrimitive) {
+            refuseFetch(*pl, FetchRefusal::Geometry, primitive, count, instances, why);
+            return false;
+        }
+    } else {
+        called_ = true;
+        if (!count || !instances)
+            return true;
     }
     if (!prepare(pl, primitive, first, first, count, false, why))
         return skippedDraw();
-    const MixedDraw mixed = mixedForm(*emitted_);
+    const MixedDraw mixed = __builtin_expect(rasterSamples_ <= samples_, 1) ? MixedDraw::Whole : mixedForm(*emitted_);
     const bool split = splitsSamples(mixed);
     const uint32_t drawnInstances = amplifies() ? instances * amplifications_ : instances;
     // samples 1-3 write no colour: no fetch of a colour they wrote to order, so the plain draw
@@ -267,7 +275,12 @@ bool RenderEncoder::draw(uint32_t primitive, uint32_t first, uint32_t count, uin
             return true;
         }
 #endif
-    if (drawnWhole(*pl)) {
+    if (dev_->compositorClass() && !amplifies() && !(pl->viewportIndex && views_.viewports > 1)) {
+        if (p_.room() < kInstanceWords)
+            reserve();
+        mme::draw(p_, params_, false, first, count, instances, first, baseInstance);
+        finishDraw(count, drawnInstances);
+    } else if (drawnWhole(*pl)) {
         wholeDraw(*pl, false, first, count, instances, first, baseInstance);
         finishDraw(count, drawnInstances);
     } else {
@@ -528,19 +541,20 @@ bool RenderEncoder::drawIndexed(uint32_t primitive, uint32_t count, uint32_t ind
     drawIndices_ = at;
     drawIndexSize_ = indexSize;
     drawIndexCount_ = count;
-    DrawFormHint hint;
-    if (pipeline_->fetchBits || pipeline_->storageBits) {
+    Pipeline *pl = pipeline_;
+    bool ordered = false;
+    if (__builtin_expect((pl->fetchBits | pl->storageBits) != 0, 0)) {
+        DrawFormHint hint;
         uint32_t x[2], y[2];
         viewportPixels(vp_, {sc_[0], sc_[1], sc_[0] + sc_[2], sc_[1] + sc_[3]}, areaW_, areaH_, x, y);
         const PixelBox limit = {x[0], y[0], x[1], y[1]};
         hint.ropBox = limit;
         hint.hasRopBox = true;
-        const bool wantDisjoint = pipeline_->storageBits && instances == 1 && (primitive == 3 || primitive == 4) &&
+        const bool wantDisjoint = pl->storageBits && instances == 1 && (primitive == 3 || primitive == 4) &&
                                   count >= (primitive == 3 ? 6u : 4u) && count <= WrittenRegion::kMaxVertices;
-        const bool wantTightBox =
-            pipeline_->caTransform && __atomic_load_n(&pipeline_->fetchFree, __ATOMIC_ACQUIRE) != nullptr;
+        const bool wantTightBox = pl->caTransform && __atomic_load_n(&pl->fetchFree, __ATOMIC_ACQUIRE) != nullptr;
         if (wantDisjoint || wantTightBox) {
-            const DrawGeometry g = geometry(*pipeline_, primitive, baseVertex, count, limit);
+            const DrawGeometry g = geometry(*pl, primitive, baseVertex, count, limit);
             if (g.bounded) {
                 WrittenRegion::Analysis analysis =
                     geometryCache_.analysis(g, bindingRevision_, cb_->geometryBudget_, &cb_->scratch_->geometryPool);
@@ -549,14 +563,13 @@ bool RenderEncoder::drawIndexed(uint32_t primitive, uint32_t count, uint32_t ind
                     hint.disjointQuads = WrittenRegion::nonOverlappingQuads(analysis, primitive == 3);
             }
         }
+        {
+            const ScopedDrawFormHint scoped(hint);
+            pl = formFor(pl, {primitive, count, instances, false, true});
+        }
+        readBits_ |= pl->fetchBits;
+        ordered = orderedFetch(*pl, {primitive, count, instances, false, true});
     }
-    Pipeline *pl = nullptr;
-    {
-        const ScopedDrawFormHint scoped(hint);
-        pl = formFor(pipeline_, {primitive, count, instances, false, true});
-    }
-    readBits_ |= pl->fetchBits;
-    const bool ordered = orderedFetch(*pl, {primitive, count, instances, false, true});
     const bool prepared = prepare(pl, primitive, baseVertex, 0, 0, true, why);
     drawIndices_ = nullptr;
     if (!prepared)

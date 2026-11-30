@@ -8,18 +8,6 @@
 
 @implementation SwitchMetalRenderEncoder
 
-// Core Animation's texture-and-sampler SPI (CA::OGL::MetalContext::draw, every textured draw), as the frontend answers it
-- (void)setFragmentTexture:(__unsafe_unretained id<MTLTexture>)t
-            atTextureIndex:(NSUInteger)ti
-              samplerState:(__unsafe_unretained id<MTLSamplerState>)s
-            atSamplerIndex:(NSUInteger)si
-{
-    const bool textureChanged = gm20bBindTexture(self, 2, t, ti);
-    const bool samplerChanged = gm20bBindSampler(self, 2, s, si);
-    if (textureChanged || samplerChanged)
-        [self prepareDrawnRecord];
-}
-
 // A store action the pass left Unknown, decided by the encoder: the pass's descriptor takes it before either driver encodes it
 - (void)setColorStoreAction:(MTLStoreAction)action atIndex:(NSUInteger)index
 {
@@ -225,7 +213,12 @@ static void forwardCall(SwitchMetalEncoder *e, SEL selector, const void *argumen
     gm20b::Pipeline *drawn = p->_raw;
     _drawn = drawn;
     _drawnVariant = nullptr;
+    _shadowMode = p->_caTransform ? 2 : 1;
+    _caVertexSlot = (p->_caTransform && drawn && drawn->rec && drawn->rec->vertexSlot < 31)
+                        ? uint8_t(drawn->rec->vertexSlot)
+                        : uint8_t(255);
     _eligibility++;
+    _drawReady = false;
     if (!cb->_directIneligible &&
         (!drawn || p->_caTransform || drawn->fetchBits || drawn->storageBits || drawn->writtenSlots ||
          drawn->writesMemory[0] || drawn->writesMemory[1] || drawn->rec->rootSlots[0] || drawn->rec->rootSlots[1] ||
@@ -283,6 +276,7 @@ static void forwardCall(SwitchMetalEncoder *e, SEL selector, const void *argumen
     _checkedEligibility = _eligibility;
     _checkedEpoch = _cb->_plan.stateEpoch();
     _checkedPipeline = _pipe->_raw;
+    _drawReady = true;
     return YES;
 }
 
@@ -335,6 +329,7 @@ static void forwardCall(SwitchMetalEncoder *e, SEL selector, const void *argumen
         return gm20bCallInvalid(_cb, PredStateForeign, 0, 0, "a depth/stencil state not made by this device");
     _ds = ds ? ds->_raw.desc() : gm20b::DepthStencilDesc();
     _eligibility++;
+    _drawReady = false;
     SwitchMetalPass &pass = _cb->_passes.own(_passAt);
     if (gm20b::testsHiddenZeta(_ds)) {
         pass.testsHiddenZeta = true;
@@ -430,8 +425,7 @@ static void recordDraw(__unsafe_unretained SwitchMetalRenderEncoder *e, MTLPrimi
     SWITCH_API(ApiDraw);
     e->_drew = true;
     __unsafe_unretained SwitchMetalCommandBuffer *cb = e->_cb;
-    if (!e->_pipe || cb->_encFailed || e->_checkedEligibility != e->_eligibility ||
-        e->_checkedEpoch != cb->_plan.stateEpoch() || e->_checkedPipeline != e->_pipe->_raw) {
+    if (__builtin_expect(!e->_drawReady || cb->_encFailed || e->_ended, 0)) {
         if (![e checkDraw])
             return;
     } else {
@@ -440,11 +434,10 @@ static void recordDraw(__unsafe_unretained SwitchMetalRenderEncoder *e, MTLPrimi
     }
     if (!cb->_commandLog) {
         const SwitchMetalRenderSlots &slots = cb->_renderSlots;
-        const bool hasResources =
-            (e->_bufBound[0] | e->_bufBound[1] | slots.sampTouched[0] | slots.sampTouched[1]) != 0 ||
-            gm20b::anySlot(slots.texTouched[0]) || gm20b::anySlot(slots.texTouched[1]);
+        const uint32_t bufMask = e->_bufBound[0] | e->_bufBound[1];
+        const bool hasResources = (bufMask | slots.touchedAny) != 0;
         gm20bRecordDraw(cb, uint8_t(type), uint32_t(start), uint32_t(count), uint32_t(instances), uint32_t(base),
-                        e->_drawn, hasResources);
+                        e->_drawn, hasResources, bufMask != 0);
         return;
     }
     Cmd m = cmd(OpDraw, uint8_t(type));

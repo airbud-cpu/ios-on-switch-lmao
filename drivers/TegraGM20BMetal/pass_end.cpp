@@ -63,19 +63,17 @@ static void clearWords(uint32_t format, const float in[4], uint32_t out[4], bool
 static void clearRect(Push &p, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, const uint32_t v[4], uint32_t target,
                       uint32_t zsBits, uint32_t layers)
 {
-    switch_gm20b_clear_state s = {};
-    for (uint32_t i = 0; i < 4; i++)
-        s.value[i] = v[i];
-    s.xmin = uint16_t(x0);
-    s.xmax = uint16_t(x1);
-    s.ymin = uint16_t(y0);
-    s.ymax = uint16_t(y1);
-    s.target = target;
-    s.depth = zsBits & 1;
-    s.stencil = zsBits & 2;
-    s.layers = layers;
-    s.layer_macro = mme::kClearLayers;
-    kit(p, switch_gm20b_clear, &s);
+    p.incArray(COLOR_CLEAR_VALUE, v, 4);
+    p.inc(CLEAR_RECT_H, {uint32_t(uint16_t(x1)) << 16 | uint32_t(uint16_t(x0)),
+                         uint32_t(uint16_t(y1)) << 16 | uint32_t(uint16_t(y0))});
+    p.m(CLEAR_SURFACE_CONTROL, 0x10);
+    p.m(RENDER_ENABLE_OVERRIDE, 1);
+    const uint32_t payload = (zsBits & 3u) | 0x3cu | ((target & 0xfu) << 6);
+    if (layers > 1)
+        mme::clearLayers(p, payload, layers);
+    else
+        p.m(CLEAR_SURFACE, payload);
+    p.m(RENDER_ENABLE_OVERRIDE, 0);
 }
 
 // The depth and stencil of `layers` layers from `first` of [a.x0, a.x1) x [a.y0, a.y1), whatever the render enable says
@@ -96,22 +94,30 @@ static void clearZeta(Push &p, const Rect &a, uint32_t zsBits, uint32_t first, u
 static void colorTarget(Push &p, uint32_t index, const Texture &t, uint32_t layers)
 {
     const uint32_t rows = t.import && t.import->kernelTiled() ? t.import->layout.height : sampleRows(t);
-    ColorTargetDesc d = colorTargetDesc(t, formatInfo(t.format)->rt, rows);
-    d.layers = layers;
-    d.depth = t.type == fx::kTexThreeD;
-    d.blockDepth = t.blockDepth;
-    const switch_gm20b_target k = kitTarget(d);
-    kit(p, switch_gm20b_color_target, index, &k, t.comptags);
+    const bool bl = t.blockLinear;
+    const uint32_t width = bl ? (t.bpp ? t.pitch / t.bpp : 0u) : t.pitch;
+    const uint32_t memory = bl ? ((uint32_t(t.blockHeight & 0xf) << 4) | (uint32_t(t.blockDepth & 0xf) << 8) |
+                                  (t.type == fx::kTexThreeD ? (1u << 16) : 0u))
+                               : (1u << 12);
+    const uint32_t third = bl ? std::max(layers, 1u) : 1u;
+    const uint32_t arrayPitch = bl ? uint32_t(t.layerBytes >> 2) : 0u;
+    p.inc(NVB197_SET_COLOR_TARGET_A(index), {uint32_t(t.va >> 32), uint32_t(t.va), width, rows,
+                                             uint32_t(formatInfo(t.format)->rt), memory, third, arrayPitch, 0u});
+    p.m(NVB197_SET_COLOR_COMPRESSION(index), t.comptags ? 1u : 0u);
 }
 
 // A slot with no target below the pass's last one, as NVK writes it: FORMAT DISABLED, VA 0, compressed. Left as it was,
 // the slot would still name the target of an earlier pass, which CT_SELECT's count makes the hardware render to.
 static void disabledTarget(Push &p, uint32_t index, uint32_t layers)
 {
-    switch_gm20b_target k = {};
-    k.width = 64;
-    k.layers = layers;
-    kit(p, switch_gm20b_color_target, index, &k, true);
+    p.inc(NVB197_SET_COLOR_TARGET_A(index), {0u, 0u, 64u, 0u, 0u, 0u, layers, 0u, 0u});
+    p.m(NVB197_SET_COLOR_COMPRESSION(index), 1u);
+}
+
+static void renderArea(Push &p, uint32_t count, uint32_t width, uint32_t height)
+{
+    p.m(CT_SELECT, targetSelect(count));
+    p.inc(SURFACE_CLIP_H, {width << 16, height << 16});
 }
 
 // NVK's nvk_flush_rs_state for the state m2v makes of Metal's (render_state.rs `fixed`, `vk_depth_bias`): culling on and
@@ -231,7 +237,7 @@ void RenderEncoder::end()
                            totalRoom <= kScratchWords;
     if (bodies_.empty() && inlinePrologueBase_)
         d.push_.head = uint64_t(reinterpret_cast<uint8_t *>(inlinePrologueBase_) - d.push_.bo.cpu);
-    uint32_t scratch[kScratchWords];
+    uint32_t *const scratch = prologueScratch_;
     uint64_t va = 0;
     uint32_t *start = canInline ? scratch : reinterpret_cast<uint32_t *>(d.alloc(d.push_, totalRoom * 4, 256, va));
     Push p{start, start + totalRoom};
@@ -317,7 +323,7 @@ void RenderEncoder::end()
         const Texture *t = pass_.color[c.target].texture;
         const Rect r = planeRect(c.x0, c.y0, c.x1, c.y1);
         colorTarget(p, 0, *t, layers);
-        kit(p, switch_gm20b_render_area, 1u, r.x1, r.y1);
+        renderArea(p, 1u, r.x1, r.y1);
         p.m(ZT_SELECT, 0);
         const uint32_t ownBpp = t->bpp * std::max<uint32_t>(t->samples, 1u);
         const uint32_t ownTileSize = tiledCacheTileSize(ownBpp);
@@ -360,7 +366,7 @@ void RenderEncoder::end()
                 cb_->zcullRegion_ = 1;
             }
             const Rect r = planeRect(0, 0, frame.width, frame.height);
-            kit(p, switch_gm20b_render_area, 0u, r.x1, r.y1);
+            renderArea(p, 0u, r.x1, r.y1);
             zetaTargetWords(p, &t, zetaLayers);
             const uint32_t zetaBpp = t.bpp * std::max<uint32_t>(t.samples, 1u);
             const uint32_t zetaTileSize = tiledCacheTileSize(zetaBpp);
@@ -419,7 +425,8 @@ void RenderEncoder::end()
     }
     // targets map to themselves (NVK writes all eight slots of the map; the hardware reads the first `count`), drawn from
     // (0, 0) over the render area
-    kit(p, switch_gm20b_render_area, count, planeArea().x1, planeArea().y1);
+    const Rect area = planeArea();
+    renderArea(p, count, area.x1, area.y1);
     zetaTargetWords(p, zs.texture, layers);
     uint32_t totalBpp = 0;
     for (uint32_t j = 0; j < count; j++)

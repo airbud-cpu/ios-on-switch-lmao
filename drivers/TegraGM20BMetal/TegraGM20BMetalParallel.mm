@@ -185,15 +185,15 @@ static void splice(SwitchMetalCommandBuffer *cb, SwitchMetalSubRecorder *s)
 
 @end
 
-bool gm20bContinuesPass(SwitchMetalCommandBuffer *cb, size_t at)
+bool gm20bContinuesPass(SwitchMetalCommandBuffer *cb, size_t at, size_t limit)
 {
-    return at < cb->_plan.size() && cb->_plan.operation(at).op == OpRender &&
+    return at < limit && at < cb->_plan.size() && cb->_plan.operation(at).op == OpRender &&
            cb->_passes[cb->_plan.legacy(at).x].continues;
 }
 
-bool gm20bGroupedPass(SwitchMetalCommandBuffer *cb, size_t begin)
+bool gm20bGroupedPass(SwitchMetalCommandBuffer *cb, size_t begin, size_t limit)
 {
-    return gm20bContinuesPass(cb, begin) || gm20bContinuesPass(cb, cb->_plan.encoderEnd(begin));
+    return gm20bContinuesPass(cb, begin, limit) || gm20bContinuesPass(cb, cb->_plan.encoderEnd(begin), limit);
 }
 
 // A draw on a sub-encoder after its parallel encoder ended is Metal's validation error, which an M4 Max with validation

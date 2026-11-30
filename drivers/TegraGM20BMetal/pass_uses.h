@@ -52,9 +52,15 @@ PassForm RenderEncoder::passRule(BarrierEngine before, const PassUses &uses) con
 {
     if (before != BarrierEngine::ThreeD)
         return PassForm::Today;
-    if (passesIndependent(cb_->scratch_->chain, uses))
+    switch (passBarrierResult(cb_->scratch_->chain, uses)) {
+    case PassBarrier::Independent:
         return PassForm::None;
-    return pixelBarrierHolds(cb_->scratch_->chain, uses) ? PassForm::PixelOrdered : PassForm::Today;
+    case PassBarrier::PixelOrdered:
+        return PassForm::PixelOrdered;
+    case PassBarrier::Drain:
+        return PassForm::Today;
+    }
+    return PassForm::Today;
 }
 
 }  // namespace gm20b

@@ -160,14 +160,41 @@ public:
         return at;
     }
 
+    T *prepareBack()
+    {
+        const size_t n = size();
+        if (n == capacity_)
+            grow(n + 1);
+        return mine() + n;
+    }
+
+    void commitBack()
+    {
+        size_.store(size() + 1, std::memory_order_relaxed);
+    }
+
     void appendBytes(const T *first, size_t more)
     {
         if (!more)
             return;
         const size_t n = size();
-        if (n + more > capacity_)
+        if (__builtin_expect(n + more > capacity_, 0))
             grow(n + more);
-        memcpy(static_cast<void *>(mine() + n), first, more * sizeof(T));
+        T *dst = mine() + n;
+        if constexpr (sizeof(T) == 1) {
+            if (__builtin_expect(more == 64, 1)) {
+                for (size_t off = 0; off < 64; off += 16) {
+                    uint64_t lo, hi;
+                    memcpy(&lo, first + off, 8);
+                    memcpy(&hi, first + off + 8, 8);
+                    memcpy(dst + off, &lo, 8);
+                    memcpy(dst + off + 8, &hi, 8);
+                }
+                size_.store(n + 64, std::memory_order_relaxed);
+                return;
+            }
+        }
+        memcpy(static_cast<void *>(dst), first, more * sizeof(T));
         size_.store(n + more, std::memory_order_relaxed);
     }
 

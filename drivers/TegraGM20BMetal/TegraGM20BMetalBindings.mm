@@ -89,16 +89,33 @@ void recordBytes(__unsafe_unretained SwitchMetalCommandBuffer *cb, Cmd m, const 
     [cb recordBinding:m];
 }
 
+static inline void copyBytes16(uint8_t *__restrict dst, const void *__restrict src, uint32_t length)
+{
+    const auto *s = static_cast<const uint8_t *>(src);
+    if (__builtin_expect(length <= 256u && (length & 15u) == 0u && length != 0u, 1)) {
+        for (uint32_t off = 0; off < length; off += 16u) {
+            uint64_t lo, hi;
+            memcpy(&lo, s + off, 8);
+            memcpy(&hi, s + off + 8, 8);
+            memcpy(dst + off, &lo, 8);
+            memcpy(dst + off + 8, &hi, 8);
+        }
+        return;
+    }
+    if (length)
+        memcpy(dst, s, length);
+    const uint32_t rem = length & 15u;
+    if (rem != 0u || !length)
+        memset(dst + length, 0, 16u - rem);
+}
+
 static inline bool needsVertexShadow(__unsafe_unretained SwitchMetalRenderEncoder *e, NSUInteger index)
 {
-    __unsafe_unretained SwitchMetalPipeline *pipe = e->_pipe;
-    if (__builtin_expect(pipe != nil, 1)) {
-        if (__builtin_expect(!pipe->_caTransform, 1))
-            return false;
-        if (index <= 2)
-            return true;
-        return !e->_drew && pipe->_raw && pipe->_raw->rec && pipe->_raw->rec->vertexSlot == index;
-    }
+    const uint8_t mode = e->_shadowMode;
+    if (__builtin_expect(mode == 1, 1))
+        return false;
+    if (mode == 2)
+        return index <= 2 || (!e->_drew && index == e->_caVertexSlot);
     if (e->_drew && index > 2)
         return false;
     return gGm20bAnyCaTransform.load(std::memory_order_relaxed);
@@ -109,11 +126,13 @@ __attribute__((always_inline)) static inline void bindBytes(__unsafe_unretained 
                                                             const void *bytes, NSUInteger length, NSUInteger index)
 {
     SWITCH_API(ApiBind);
-    if (__builtin_expect(index < 31, 1))
-        e->_bufBound[kStage - 1] &= ~(1u << index);
     __unsafe_unretained SwitchMetalCommandBuffer *cb = e->_cb;
     const bool shadow = kStage == 1 ? needsVertexShadow(e, index) : false;
     if (__builtin_expect(!cb->_commandLog && index < 31, 1)) {
+        const uint32_t bit = 1u << index;
+        const bool wasBuffer = (e->_bufBound[kStage - 1] & bit) != 0;
+        if (__builtin_expect(wasBuffer, 0))
+            e->_bufBound[kStage - 1] &= ~bit;
         uint32_t shadowOff = 0;
         if constexpr (kStage == 1) {
             constexpr NSUInteger kShadowed = 1024;
@@ -122,20 +141,19 @@ __attribute__((always_inline)) static inline void bindBytes(__unsafe_unretained 
                 cb->_shadow.appendBytes(static_cast<const uint8_t *>(bytes), length);
             }
         }
-        const uint32_t padded = std::max<uint32_t>((uint32_t(length) + 255) & ~255u, 256);
+        const uint32_t len32 = uint32_t(length);
+        const uint32_t padded = len32 ? ((len32 + 255u) & ~255u) : 256u;
         uint32_t chunk, offset;
         bool ok = false;
         uint8_t *to = bytesRoom(cb->_bytes, padded, chunk, offset, ok);
         if (__builtin_expect(!ok, 0))
             reportBytesOom(cb, length);
-        if (__builtin_expect(length != 0, 1))
-            memcpy(to, bytes, length);
-        const uint32_t rem = uint32_t(length) & 15u;
-        if (__builtin_expect(rem != 0 || !length, 0))
-            memset(to + length, 0, 16u - rem);
-        cb->_plan.bindBytes(uint32_t(kStage - 1), uint32_t(index), chunk, offset, uint32_t(length), shadowOff);
+        copyBytes16(to, bytes, len32);
+        cb->_plan.bindBytesFast<uint32_t(kStage - 1)>(uint32_t(index), chunk, offset, len32, shadowOff, wasBuffer);
         return;
     }
+    if (__builtin_expect(index < 31, 1))
+        e->_bufBound[kStage - 1] &= ~(1u << index);
     recordBytes(cb, cmd(OpBytes, uint8_t(kStage), uint16_t(index)), bytes, length, shadow);
 }
 
@@ -163,6 +181,7 @@ static inline void bindBuffer(__unsafe_unretained SwitchMetalRenderEncoder *e, i
         else
             e->_bufBound[stage - 1] &= ~(1u << index);
         e->_eligibility++;
+        e->_drawReady = false;
     }
     setBinding(e->_cb, OpBuffer, stage, index, b, offset);
 }
@@ -181,8 +200,10 @@ static inline void bindBufferOffset(__unsafe_unretained SwitchMetalRenderEncoder
                                     NSUInteger index)
 {
     SWITCH_API(ApiBind);
-    if (stage >= 1 && stage <= 2 && index < 31 && (e->_bufBound[stage - 1] & (1u << index)))
+    if (stage >= 1 && stage <= 2 && index < 31 && (e->_bufBound[stage - 1] & (1u << index))) {
         e->_eligibility++;
+        e->_drawReady = false;
+    }
     setBinding(e->_cb, OpBufferOffset, stage, index, nil, offset);
 }
 
@@ -215,17 +236,26 @@ static gm20b::CheckedTexture checkedTexture(__unsafe_unretained SwitchMetalTextu
     return t ? gm20b::CheckedTexture{t->_raw.addressMap != 0, t->_raw.xrPlanes} : gm20b::CheckedTexture{};
 }
 
+static inline uint8_t textureBindSpecial(__unsafe_unretained SwitchMetalTexture *x)
+{
+    uint8_t state = x->_bindSpecial.load(std::memory_order_relaxed);
+    if (__builtin_expect(state != 0, 1))
+        return state;
+    const gm20b::Texture &raw = x->_raw;
+    const bool special = raw.rotation != 0 || raw.xrPlanes || gm20b::rawSrgbVariantFormat(raw.format) ||
+                         raw.addressMap != 0 || raw.sampled != nullptr || raw.texelRows != nullptr ||
+                         raw.standIn != nullptr || raw.nativePlane != ~0u || raw.converted();
+    state = special ? 2 : 1;
+    x->_bindSpecial.store(state, std::memory_order_relaxed);
+    return state;
+}
+
 bool gm20bBindTexture(__unsafe_unretained SwitchMetalRenderEncoder *e, int stage, __unsafe_unretained id<MTLTexture> t,
                       NSUInteger index)
 {
     SWITCH_API(ApiBind);
     __unsafe_unretained SwitchMetalTexture *x = gm20bAsTexture(t);
-    if (x && x->_gm20bOk && x->_raw.rotation)
-        SWITCH_REFUSE("gm20b", "tex.turned_bound",
-                      "a %ux%u plane of rotation %u bound as a texture argument, read as it lies (MTLTexture.h "
-                      "framebufferOnly: no texture argument)",
-                      x->_raw.width, x->_raw.height, unsigned(x->_raw.rotation));
-    if (t && !x) {
+    if (__builtin_expect(t && !x, 0)) {
         if (!predLogged(PredTexForeign))
             logPred(PredTexForeign, t.pixelFormat, 0,
                     [NSString stringWithFormat:@"class %s", class_getName(object_getClass(t))]);
@@ -235,6 +265,29 @@ bool gm20bBindTexture(__unsafe_unretained SwitchMetalRenderEncoder *e, int stage
         return false;
     }
     __unsafe_unretained SwitchMetalCommandBuffer *cb = e->_cb;
+    if (__builtin_expect((stage == 1 || stage == 2) && index < gm20b::kStageTextures && !cb->_commandLog &&
+                             !e->_hasTextureMasks && (!x || textureBindSpecial(x) == 1),
+                         1)) {
+        const gm20b::Pipeline *pl = e->_pipe ? e->_pipe->_raw : nullptr;
+        SwitchMetalRenderSlots &slots = cb->_renderSlots;
+        __unsafe_unretained SwitchMetalTexture *old = slots.tex[stage - 1][index];
+        if (__builtin_expect((!old || textureBindSpecial(old) == 1) && !(stage == 2 && pl && pl->writtenSlots), 1)) {
+            if (old == x && gm20b::hasSlot(slots.texTouched[stage - 1], uint32_t(index)))
+                return false;
+            slots.tex[stage - 1][index] = x;
+            gm20b::addSlot(slots.texTouched[stage - 1], uint32_t(index));
+            slots.touchedAny = 1;
+            if (x)
+                gm20bRetainTexture(cb, x);
+            cb->_plan.bindTexture(uint32_t(stage - 1), uint32_t(index), (__bridge void *)t);
+            return false;
+        }
+    }
+    if (x && x->_gm20bOk && x->_raw.rotation)
+        SWITCH_REFUSE("gm20b", "tex.turned_bound",
+                      "a %ux%u plane of rotation %u bound as a texture argument, read as it lies (MTLTexture.h "
+                      "framebufferOnly: no texture argument)",
+                      x->_raw.width, x->_raw.height, unsigned(x->_raw.rotation));
     bool formsChanged = false;
     if ((stage == 1 || stage == 2) && index < gm20b::kStageTextures) {
         const gm20b::Pipeline *pl = e->_pipe ? e->_pipe->_raw : nullptr;
@@ -246,17 +299,22 @@ bool gm20bBindTexture(__unsafe_unretained SwitchMetalRenderEncoder *e, int stage
         const bool nextRawSrgb = x && gm20b::rawSrgbVariantFormat(x->_raw.format);
         formsChanged = oldPlanes != nextPlanes || oldRawSrgb != nextRawSrgb ||
                        (oldRawSrgb && nextRawSrgb && old->_raw.format != x->_raw.format);
-        if (nextRawSrgb)
+        if (nextRawSrgb) {
             gm20b::addSlot(e->_rawSrgbTextures[stage - 1], uint32_t(index));
-        else if (oldRawSrgb)
+            e->_hasTextureMasks = true;
+        } else if (oldRawSrgb) {
             gm20b::clearSlot(e->_rawSrgbTextures[stage - 1], uint32_t(index));
+        }
         if (old != x && (gm20b::hasSlot(e->_cubicTextures[stage - 1], uint32_t(index)) ||
                          (stage == 2 && pl && gm20b::writtenSlot(pl->writtenSlots, uint32_t(index)))))
             formsChanged |= (old ? old->_descriptor.pixelFormat : 0) != (x ? x->_descriptor.pixelFormat : 0);
-        if (formsChanged || gm20b::textureBindChecks(checkedTexture(old), checkedTexture(x), false, false))
+        if (formsChanged || gm20b::textureBindChecks(checkedTexture(old), checkedTexture(x), false, false)) {
             e->_eligibility++;
+            e->_drawReady = false;
+        }
         slots.tex[stage - 1][index] = x;
         gm20b::addSlot(slots.texTouched[stage - 1], uint32_t(index));
+        slots.touchedAny = 1;
     }
     if (x && (x->_raw.sampled || gm20b::xrPlanesPooled(x->_raw) || x->_raw.texelRows)) {
         if (!__atomic_load_n(&x->_shadowCurrent, __ATOMIC_ACQUIRE))
@@ -280,12 +338,31 @@ bool gm20bBindTexture(__unsafe_unretained SwitchMetalRenderEncoder *e, int stage
         cb->_passes.own(e->_passAt).xrPlaneBinds = true;
     if (!cb->_commandLog && (stage == 1 || stage == 2)) {
         if (x)
-            gm20bRetainObject(cb, x);
+            gm20bRetainTexture(cb, x);
         cb->_plan.bindTexture(uint32_t(stage - 1), uint32_t(index), (__bridge void *)t);
         return formsChanged;
     }
     setBinding(cb, OpTexture, stage, index, t, 0);
     return formsChanged;
+}
+
+- (void)setFragmentTexture:(__unsafe_unretained id<MTLTexture>)t
+            atTextureIndex:(NSUInteger)ti
+              samplerState:(__unsafe_unretained id<MTLSamplerState>)s
+            atSamplerIndex:(NSUInteger)si
+{
+    const bool textureChanged = gm20bBindTexture(self, 2, t, ti);
+    bool samplerChanged = false;
+    if (__builtin_expect(!_ended && si < 16 && s != nil &&
+                             (__bridge void *)s == (__bridge void *)_cb->_renderSlots.samp[1][si] &&
+                             (_sampRecorded[1] & (1u << si)) != 0,
+                         1)) {
+        SWITCH_API(ApiBind);
+    } else {
+        samplerChanged = gm20bBindSampler(self, 2, s, si);
+    }
+    if (__builtin_expect(textureChanged || samplerChanged, 0))
+        [self prepareDrawnRecord];
 }
 
 - (void)setFragmentTexture:(__unsafe_unretained id<MTLTexture>)t atIndex:(NSUInteger)index
@@ -366,10 +443,13 @@ bool gm20bBindSampler(__unsafe_unretained SwitchMetalRenderEncoder *e, int stage
         formsChanged = !sameCubicSampler(slots.samp[stage - 1][index], r) &&
                        ((e->_formSamplers[stage - 1] & bit) ||
                         !(e->_cubicMask[0] | e->_cubicMask[1] | e->_formSamplers[0] | e->_formSamplers[1]));
-        if (formsChanged)
+        if (formsChanged) {
             e->_eligibility++;
+            e->_drawReady = false;
+        }
         slots.samp[stage - 1][index] = r;
         slots.sampTouched[stage - 1] |= bit;
+        slots.touchedAny = 1;
         auto &mask = e->_cubicMask[stage - 1];
         mask = uint16_t(r && r->_raw.desc.cubic ? mask | bit : mask & ~bit);
         auto &recorded = e->_sampRecorded[stage - 1];

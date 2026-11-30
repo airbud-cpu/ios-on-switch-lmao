@@ -113,6 +113,8 @@
                                  : state == MTLPurgeableStateKeepCurrent ? kIOSurfacePurgeableKeepCurrent
                                                                          : kIOSurfacePurgeableNonVolatile;
         uint32_t oldIo = kIOSurfacePurgeableNonVolatile;
+        if (state != MTLPurgeableStateKeepCurrent)
+            _raw.import->noKeep.store(state != MTLPurgeableStateNonVolatile, std::memory_order_relaxed);
         if (IOSurfaceSetPurgeable(static_cast<IOSurfaceRef>(const_cast<void *>(_raw.import->owner)), ioState, &oldIo) ==
             KERN_SUCCESS) {
             if (state != MTLPurgeableStateKeepCurrent)

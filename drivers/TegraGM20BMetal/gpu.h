@@ -549,6 +549,7 @@ public:
     };
 
     Trimmed trim(bool dropKept = true);
+    void shrinkIdleRings();
     // The kept surface imports trim would give back now (debug builds' rates line)
     Trimmed keptImports();
 
@@ -593,6 +594,9 @@ public:
     // t's want withdrawn, for a CPU copy: t stays on its plain memory for life, as one with a raw view does. The submit
     // worker's, between its submissions, where no move of t is under way
     void keepPlain(const Texture &t);
+    // Withdraws t's want under lock_ without blocking on the submit worker unless a move of t is currently in flight;
+    // returns false only when a move is in flight and the caller must wait for the submit worker.
+    bool keepPlainIfIdle(const Texture &t);
 
     // t as it is between the submit worker's moves of its memory, which write it under lock_ (a debug probe's read)
     Texture lockedCopy(const Texture &t)
@@ -1985,7 +1989,7 @@ private:
     // trim (idle, memory pressure) gives them all back. Each holds its surface (Import::owner) until then.
     static constexpr size_t kKeptImports = 256;
     static constexpr uint64_t kKeptImportBytes = 64ull << 20;
-    static constexpr size_t kClientKeptImports = 128;
+    static constexpr size_t kClientKeptImports = 16;
     static constexpr uint64_t kClientKeptImportBytes = 16ull << 20;
     std::vector<Import *> keptImports_;
     uint64_t keptImportBytes_ = 0;
@@ -2447,10 +2451,11 @@ private:
                           const LayoutAsk *ask = nullptr);
     Import *makeImport(uint64_t id, void *base, uint64_t bytes, const void *owner, const LayoutAsk *ask);
     // lock_ held: a texture's hold on its import goes. A surface's import no texture holds is kept (keepImport)
-    void release(Import *i, DeferredFrees &deferred);
+    void release(Import *i, DeferredFrees &deferred, bool dropVolatile = false);
     void keepImport(Import *i, DeferredFrees &deferred);
     void dropImport(Import *i, DeferredFrees &deferred, bool wasKept = false);
     Trimmed dropKeptImports(DeferredFrees &deferred);
+    static bool surfaceVolatile(const Import *i);
     // lock_ held (alias.cpp): a hold on a span's lease, made at its first alias; the last drop frees what the lease holds
     Lease *leaseSpan(Lease *&lease, const Span &span, Memory from);
     void dropLocked(std::unique_lock<gm20b::Mutex> &l, Lease *lease, DeferredFrees &deferred);
@@ -2558,6 +2563,7 @@ private:
         uint32_t kind = 0;
         uint64_t bytes = 0;            // its block-linear image's
         void *owner = nullptr;         // wantCompressed's
+        bool moving = false;           // compressedFromPlain is in flight for this texture
         std::vector<Texture *> views;  // raw views of its plain memory (createView, createPartView)
     };
 

@@ -124,7 +124,7 @@ bool SwitchMetalRangeEncode::endEncoder(size_t at)
         const bool coalesceClears = !(ahead_ && at + 1 >= gm20bAheadStepUntil()) && isClearOnlyPassHeader(openHeader) &&
                                     isClearOnlyPassHeader(nextHeader);
         if (!re_->turned() && canFusePassHeaders(openPass, nextPass, coalesceClears) &&
-            !gm20bGroupedPass(cb, renderBegin_) && !gm20bGroupedPass(cb, at + 1) && !counters_->at(at) &&
+            !gm20bGroupedPass(cb, renderBegin_, to_) && !gm20bGroupedPass(cb, at + 1, to_) && !counters_->at(at) &&
             !counters_->at(at + 1)) {
             // the next pass's facts are the next boundary's first pass's
             const gm20b::FusionPass first =
@@ -151,11 +151,9 @@ bool SwitchMetalRangeEncode::endEncoder(size_t at)
     return true;
 }
 
-// The open encoders ended at an encoder's end, the render encoder told what its recording read first
+// The open encoders ended at an encoder's end
 bool SwitchMetalRangeEncode::endEncoders()
 {
-    if (re_)
-        re_->plan(planned_);
     return closeEncoders();
 }
 

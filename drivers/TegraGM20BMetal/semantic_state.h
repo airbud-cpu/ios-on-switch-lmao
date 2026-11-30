@@ -151,20 +151,32 @@ struct BufferBinding {
         Offset,
         ClockAnchors  // offset: the kernel's clock anchor table's GPU address (OpKernelClockAnchors)
     };
-    void *object = nullptr;
     uint64_t offset = 0;
-    uint32_t chunk = 0;
+
+    union {
+        void *object = nullptr;
+
+        struct {
+            uint32_t chunk;
+            uint32_t
+                shadow;  // setBytes: its bytes' cached copy in the recording, + 1 (SwitchMetalCommandBuffer::_shadow); 0: none
+        };
+    };
+
     uint32_t length = 0;
     uint32_t stride =
         kStaticStride;  // the stride forms' attributeStride (setVertexBuffer:offset:attributeStride:atIndex:)
     Source source = Source::Unset;
-    uint32_t shadow =
-        0;  // setBytes: its bytes' cached copy in the recording, + 1 (SwitchMetalCommandBuffer::_shadow); 0: none
 
     bool operator==(const BufferBinding &b) const
     {
-        return object == b.object && offset == b.offset && chunk == b.chunk && length == b.length &&
-               stride == b.stride && source == b.source && shadow == b.shadow;
+        if (offset != b.offset || source != b.source || length != b.length || stride != b.stride)
+            return false;
+        if (source == Source::Bytes)
+            return chunk == b.chunk && shadow == b.shadow;
+        if (source == Source::Buffer)
+            return object == b.object;
+        return true;
     }
 
     bool operator!=(const BufferBinding &b) const
@@ -172,6 +184,8 @@ struct BufferBinding {
         return !(*this == b);
     }
 };
+
+static_assert(sizeof(BufferBinding) == 32, "BufferBinding packs four per 128-byte chunk");
 
 using BufferBindings = std::array<BufferBinding, 31>;
 using BufferSnapshots = SlotSnapshots<BufferBinding, 31>;

@@ -674,4 +674,76 @@ TEST(ClientChunkMemory, ClientBaselineChunkSizesAreBounded)
     dev.destroyBuffer(small);
 }
 
+TEST(ClientChunkMemory, ClientFirstChunkStaysBoundedWithHighFootprintLimit)
+{
+    kernel_model::model = {};
+    gm20b::Device dev;
+    std::string err;
+    ASSERT_TRUE(dev.open(harness::emptyPack().c_str(), 0, err, gm20b::Device::Role::Client)) << err;
+    dev.footprintProbe = [](uint64_t &footprint, uint64_t &available) {
+        footprint = 10ull << 20;
+        available = 990ull << 20;
+        return true;
+    };
+    gm20b::Buffer small;
+    ASSERT_TRUE(dev.createBuffer(16 << 10, small, false, true));
+    gm20b::Device::Held h = {};
+    ASSERT_TRUE(dev.held(h, false));
+    EXPECT_EQ(h.chunks, 256u << 10);
+    dev.destroyBuffer(small);
+}
+
+TEST(ClientChunkMemory, ShrinkIdleRingsReclaimsOversizedClientRings)
+{
+    kernel_model::model = {};
+    gm20b::Device dev;
+    std::string err;
+    ASSERT_TRUE(dev.open(harness::emptyPack().c_str(), 0, err, gm20b::Device::Role::Client)) << err;
+    const auto totalRingBytes = [&] {
+        uint64_t bytes = 0;
+        for (const auto &[handle, bo] : kernel_model::model.bos)
+            if (!bo.import && !bo.cached)
+                bytes += bo.bytes;
+        return bytes;
+    };
+    gm20b::CommandBuffer *cb = dev.begin();
+    ASSERT_NE(cb, nullptr);
+    const uint64_t baseline = totalRingBytes();
+    gm20b::Buffer scratch;
+    ASSERT_TRUE(dev.createBuffer(4096, scratch, false, true));
+    gm20b::BlitEncoder *b = cb->blit();
+    ASSERT_NE(b, nullptr);
+    for (uint32_t i = 0; i < 6000; ++i)
+        b->fillBytes(scratch.va, 64, uint8_t(i));
+    b->end();
+    uint32_t seq = 0;
+    ASSERT_TRUE(cb->commit(seq));
+    ASSERT_TRUE(dev.wait(seq));
+    const uint64_t grown = totalRingBytes();
+    ASSERT_GT(grown, baseline);
+    dev.shrinkIdleRings();
+    const uint64_t shrunk = totalRingBytes();
+    EXPECT_LT(shrunk, grown);
+    EXPECT_EQ(shrunk, baseline);
+    dev.destroyBuffer(scratch);
+}
+
+TEST(ClientChunkMemory, KeepPlainIfIdleWithdrawsPendingMoveWithoutBlocking)
+{
+    kernel_model::model = {};
+    kernel_model::model.infoFlags |= TegraGM20BInfoCompression;
+    gm20b::Device dev;
+    std::string err;
+    ASSERT_TRUE(dev.open(harness::emptyPack().c_str(), 0, err, gm20b::Device::Role::Client)) << err;
+    gm20b::Texture tex;
+    ASSERT_TRUE(dev.createTexture(128, 128, kBgra8, tex, false, true));
+    ASSERT_FALSE(tex.comptags);
+    ASSERT_TRUE(dev.wantCompressed(tex, 0x05, &tex));
+    EXPECT_TRUE(dev.wantsCompressed(tex));
+    EXPECT_TRUE(dev.keepPlainIfIdle(tex));
+    EXPECT_FALSE(dev.wantsCompressed(tex));
+    EXPECT_TRUE(dev.keepPlainIfIdle(tex));
+    dev.destroyTexture(tex);
+}
+
 }  // namespace

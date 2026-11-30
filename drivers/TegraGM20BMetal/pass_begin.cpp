@@ -463,7 +463,28 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
     }
     // the body goes straight into the push ring; the pass prologue (targets, clears) is written at end() and runs first
     e.reserve();
-    e.setViewport(0, 0, e.areaW_, e.areaH_, 0, 1);
+    {
+        const float wf = float(e.areaW_), hf = float(e.areaH_);
+        const float halfW = 0.5f * wf, halfNegH = 0.5f * (-hf);
+        e.depthRange_[0] = 0.0f;
+        e.depthRange_[1] = 1.0f;
+        e.spillDirty_ = true;
+        e.vp_[0] = 0.0;
+        e.vp_[1] = 0.0;
+        e.vp_[2] = double(e.areaW_);
+        e.vp_[3] = double(e.areaH_);
+        e.viewport_[0] = fbits(halfW);
+        e.viewport_[1] = fbits(halfNegH);
+        e.viewport_[2] = 0x3f800000u;
+        e.viewport_[3] = e.viewport_[0];
+        e.viewport_[4] = fbits(hf + halfNegH);
+        e.viewport_[5] = 0u;
+        const uint32_t cw = std::min(e.areaW_, 65535u), ch = std::min(e.areaH_, 65535u);
+        e.viewport_[6] = cw << 16;
+        e.viewport_[7] = ch << 16;
+        e.viewportDirty_ = true;
+        e.views_.viewports = 1;
+    }
     e.setScissor(0, 0, e.areaW_, e.areaH_);
     e.extrasAtBegin_ = extrasLive_;
     if (extrasLive_) {

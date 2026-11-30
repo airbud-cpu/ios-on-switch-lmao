@@ -514,6 +514,8 @@ void Device::destroyTexture(Texture &t)
         t.sampled = nullptr;
         t.tic = 0;
     }
+    const bool dropVolatile = role_ == Role::Client && t.import && !t.import->noKeep.load(std::memory_order_relaxed) &&
+                              surfaceVolatile(t.import);
     DeferredFrees deferred(*this);
     std::unique_lock<gm20b::Mutex> l(lock_);
     if (t.tic && t.xrPlanes) {
@@ -540,7 +542,7 @@ void Device::destroyTexture(Texture &t)
         t.chain = nullptr;
     }
     if (t.import)
-        release(t.import, deferred);
+        release(t.import, deferred, dropVolatile);
     if (t.texelRows) {
         release(t.texelRows->import, deferred);
         delete t.texelRows;

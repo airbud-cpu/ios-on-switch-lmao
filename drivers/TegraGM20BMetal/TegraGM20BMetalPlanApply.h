@@ -31,12 +31,15 @@ template <typename Sink>
 void applyBuffers(const BufferSnapshots &table, uint32_t from, uint32_t to, uint32_t stage, StateCursor &cursor,
                   Sink &sink, bool own = false)
 {
-    const auto *chunks = table.chunksData(own);
-    const auto *headers = table.headersData(own);
-    const auto &toHeader = headers[to];
+    const auto *entries = table.entriesData(own);
+    const auto &toEntry = entries[to];
     const bool hasOld = from != kNoSnapshot;
-    const auto &fromHeader = headers[hasOld ? from : to];
-    const uint32_t edited = hasOld ? table.changedFrom(from, to, own) : table.boundAt(to, own);
+    const uint32_t edited = hasOld ? (to == from + 1 ? toEntry.changed : BufferSnapshots::kAllSlots) : toEntry.bound;
+    if (!hasOld && !edited)
+        return;
+    const auto *chunks = table.chunksData(own);
+    const auto &toHeader = toEntry.header;
+    const auto &fromHeader = entries[hasOld ? from : to].header;
     for (uint32_t slots = hasOld ? slotsToCompare(edited, from, 31, cursor) : (edited & firstSlots<uint32_t>(31));
          slots; slots &= slots - 1) {
         const uint32_t slot = uint32_t(__builtin_ctz(slots));
@@ -51,16 +54,25 @@ void applyObjects(const ObjectSnapshots<N> &table, uint32_t from, uint32_t to, S
                   bool own = false)
 {
     constexpr size_t K = N <= 32 ? 4 : 8;
-    const auto *chunks = table.chunksData(own);
-    const auto *headers = table.headersData(own);
-    const auto *sets = table.setsData(own);
-    const auto &toHeader = headers[to];
-    const auto toSet = sets[to];
+    const auto *entries = table.entriesData(own);
+    const auto &toEntry = entries[to];
+    const auto toSet = toEntry.bound;
     const bool hasOld = from != kNoSnapshot;
-    const auto &fromHeader = headers[hasOld ? from : to];
-    const auto fromSet = sets[hasOld ? from : to];
+    if (!anySlot(toSet)) {
+#if SWITCH_METAL_PROF
+        cursor.slotsInTables += N;
+#else
+        (void)cursor;
+#endif
+        return;
+    }
+    const auto *chunks = table.chunksData(own);
+    const auto &toHeader = toEntry.header;
+    const auto &fromEntry = entries[hasOld ? from : to];
+    const auto &fromHeader = fromEntry.header;
+    const auto fromSet = fromEntry.bound;
     using Mask = typename ObjectSnapshots<N>::Mask;
-    const Mask edited = hasOld ? table.changedFrom(from, to, own) : everySlot<Mask>();
+    const Mask edited = hasOld ? (to == from + 1 ? toEntry.changed : everySlot<Mask>()) : everySlot<Mask>();
     forEachSlot(slotsToCompare(edited, from, N, cursor) & toSet, [&](uint32_t slot) {
         void *cur = chunks[toHeader[slot / K]][slot % K];
         if (!hasOld || !hasSlot(fromSet, slot) || cur != chunks[fromHeader[slot / K]][slot % K])

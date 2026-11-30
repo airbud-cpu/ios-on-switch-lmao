@@ -251,7 +251,8 @@ enum class SwitchMetalShareable : uint8_t {
     bool _ownForm;
     std::atomic<bool> _gpuDirty;
     MTLPurgeableState _purgeable;
-    uint8_t _pred;  // why the driver does not keep it (SwitchMetalPred; 0: it does)
+    uint8_t _pred;                      // why the driver does not keep it (SwitchMetalPred; 0: it does)
+    std::atomic<uint8_t> _bindSpecial;  // 0: unknown, 1: plain bind fast path, 2: special
     SwitchMetalHeap *_heap;
     uint64_t _heapBytes;  // as SwitchMetalBuffer's
     bool _aliasable;
@@ -556,6 +557,7 @@ struct SwitchMetalRenderSlots {
     __unsafe_unretained SwitchMetalSampler *samp[2][16]{};
     gm20b::StageTextureMask texTouched[2]{};
     uint16_t sampTouched[2]{};
+    uint8_t touchedAny = 0;
     gm20b::RenderVariant forms;
     std::array<SwitchMetalPreparedVariant, 8> prepared;
     uint8_t preparedNext = 0;
@@ -563,18 +565,21 @@ struct SwitchMetalRenderSlots {
 
     void reset()
     {
-        for (uint32_t stage = 0; stage < 2; ++stage) {
-            if (gm20b::anySlot(texTouched[stage])) {
-                gm20b::forEachSlot(texTouched[stage], [&](uint32_t slot) {
-                    tex[stage][slot] = nil;
-                });
-                texTouched[stage] = {};
+        if (touchedAny) {
+            for (uint32_t stage = 0; stage < 2; ++stage) {
+                if (gm20b::anySlot(texTouched[stage])) {
+                    gm20b::forEachSlot(texTouched[stage], [&](uint32_t slot) {
+                        tex[stage][slot] = nil;
+                    });
+                    texTouched[stage] = {};
+                }
+                if (uint16_t m = sampTouched[stage]) {
+                    for (; m; m &= uint16_t(m - 1))
+                        samp[stage][__builtin_ctz(m)] = nil;
+                    sampTouched[stage] = 0;
+                }
             }
-            if (uint16_t m = sampTouched[stage]) {
-                for (; m; m &= uint16_t(m - 1))
-                    samp[stage][__builtin_ctz(m)] = nil;
-                sampTouched[stage] = 0;
-            }
+            touchedAny = 0;
         }
         forms.cubic.samplers.clear();
         forms.cubic.textures.clear();
@@ -940,6 +945,10 @@ uint64_t nextTraceId();
     uint32_t _passAt;      // its pass's SwitchMetalPass (the command buffer's _passes)
     gm20b::DepthStencilDesc _ds;
     bool _hasForms;                                 // non-default variant state was prepared on this encoder
+    uint8_t _shadowMode;                            // 0: no pipeline yet, 1: plain, 2: caTransform
+    uint8_t _caVertexSlot;                          // cached vertexSlot when _shadowMode == 2 (255: none)
+    bool _drawReady;                                // checkDraw passed for current state/epoch/pipeline
+    bool _hasTextureMasks;                          // _cubicTextures/_rawSrgbTextures/_sampledSlots touched
     size_t _renderAt;                               // its OpRender in the command buffer's plan
     __unsafe_unretained id<MTLBuffer> _visibility;  // its pass's visibility result buffer (the command buffer holds it)
     bool _visibilityAccumulate;
@@ -990,6 +999,18 @@ static inline bool gm20bIsClass(__unsafe_unretained id object, Class expected)
     return object_getClass(object) == expected || [object isKindOfClass:expected];
 }
 
+void gm20bRetainTextureSlow(__unsafe_unretained SwitchMetalCommandBuffer *cb,
+                            __unsafe_unretained SwitchMetalTexture *texture);
+
+static inline void gm20bRetainTexture(__unsafe_unretained SwitchMetalCommandBuffer *cb,
+                                      __unsafe_unretained SwitchMetalTexture *texture)
+{
+    const uint32_t slot = texture->_stampSlot.load(std::memory_order_relaxed);
+    if (__builtin_expect(slot && slot < cb->_ownerStamps.size() && cb->_ownerStamps[slot] == cb->_ownerEpoch, 1))
+        return;
+    gm20bRetainTextureSlow(cb, texture);
+}
+
 static inline void gm20bRetainObject(__unsafe_unretained SwitchMetalCommandBuffer *cb,
                                      __unsafe_unretained SwitchMetalObject *object)
 {
@@ -1017,7 +1038,7 @@ static inline void gm20bRetain(__unsafe_unretained SwitchMetalCommandBuffer *cb,
 
 void gm20bRecordDraw(__unsafe_unretained SwitchMetalCommandBuffer *cb, uint8_t primitive, uint32_t start,
                      uint32_t count, uint32_t instances, uint32_t base, const gm20b::Pipeline *native,
-                     bool hasResources = true);
+                     bool hasResources = true, bool hasBuffers = true);
 void gm20bBeginKeptRender(__unsafe_unretained SwitchMetalCommandBuffer *cb, uint32_t passAt);
 void gm20bEndEncoder(__unsafe_unretained SwitchMetalCommandBuffer *cb);
 

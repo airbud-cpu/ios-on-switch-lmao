@@ -94,14 +94,6 @@ void publishVariants(Pipeline &pl, std::unique_ptr<VariantTable> t)
 
 }  // namespace
 
-void RenderEncoder::setPipeline(Pipeline *p)
-{
-    alphaWanted_ = 0;
-    if (pipeline_ == p)
-        return;
-    pipeline_ = p;
-}
-
 bool Device::placeRequiredVariants(const PackPipeline &pp, uint64_t &slm)
 {
     for (uint32_t stage = 0; stage < 2; stage++) {

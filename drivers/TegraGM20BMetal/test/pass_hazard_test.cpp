@@ -529,4 +529,70 @@ TEST(PassHazard, VariableBlurMipPyramidPingPongAndWideCompositeStayOnPixelBarrie
     EXPECT_TRUE(gm20b::pixelBarrierHolds(blur, wide));
 }
 
+TEST(PassHazard, SinglePassBarrierResultMatchesIndependentAndDrain)
+{
+    const auto expected = [](const PassChain &chain, const PassUses &next) {
+        if (gm20b::passesIndependent(chain, next))
+            return gm20b::PassBarrier::Independent;
+        return gm20b::pixelBarrierHolds(chain, next) ? gm20b::PassBarrier::PixelOrdered : gm20b::PassBarrier::Drain;
+    };
+
+    const HazardImage a = image(0x10000, gm20b::kHazardBgra8, 320, 180),
+                      b = image(0x200000, gm20b::kHazardBgra8, 320, 180),
+                      c = image(0x400000, gm20b::kHazardBgra8, 320, 180),
+                      scratch = image(0x800000, gm20b::kHazardBgra8, 320, 180),
+                      depth = image(0x1000000, gm20b::kHazardBgra8, 320, 180);
+    HazardImage nonPlain = a;
+    nonPlain.plain = false;
+
+    PassUses p0 = pass(320, 180);
+    p0.write(a);
+    p0.scratchWrite(scratch);
+    p0.depthStencil = true;
+    p0.depth = depth;
+    PassChain chain;
+    gm20b::advanceChain(chain, p0, true);
+
+    PassUses indep = pass(320, 180);
+    indep.write(b);
+    indep.sample(c, false);
+    EXPECT_EQ(gm20b::passBarrierResult(chain, indep), gm20b::PassBarrier::Independent);
+    EXPECT_EQ(gm20b::passBarrierResult(chain, indep), expected(chain, indep));
+
+    PassUses sharedScratch = pass(320, 180);
+    sharedScratch.write(b);
+    sharedScratch.scratchWrite(scratch);
+    EXPECT_EQ(gm20b::passBarrierResult(chain, sharedScratch), gm20b::PassBarrier::PixelOrdered);
+    EXPECT_EQ(gm20b::passBarrierResult(chain, sharedScratch), expected(chain, sharedScratch));
+
+    PassUses rawRead = pass(320, 180);
+    rawRead.write(b);
+    rawRead.sample(a, false);
+    EXPECT_EQ(gm20b::passBarrierResult(chain, rawRead), gm20b::PassBarrier::PixelOrdered);
+    EXPECT_EQ(gm20b::passBarrierResult(chain, rawRead), expected(chain, rawRead));
+
+    PassUses vertexRead = rawRead;
+    vertexRead.vertexSamples = true;
+    EXPECT_EQ(gm20b::passBarrierResult(chain, vertexRead), gm20b::PassBarrier::Drain);
+    EXPECT_EQ(gm20b::passBarrierResult(chain, vertexRead), expected(chain, vertexRead));
+
+    PassUses nonPlainWrite = pass(320, 180);
+    nonPlainWrite.write(nonPlain);
+    EXPECT_EQ(gm20b::passBarrierResult(chain, nonPlainWrite), gm20b::PassBarrier::Drain);
+    EXPECT_EQ(gm20b::passBarrierResult(chain, nonPlainWrite), expected(chain, nonPlainWrite));
+
+    PassUses sameDepth = pass(320, 180);
+    sameDepth.write(b);
+    sameDepth.depthStencil = true;
+    sameDepth.depth = depth;
+    EXPECT_EQ(gm20b::passBarrierResult(chain, sameDepth), gm20b::PassBarrier::Drain);
+    EXPECT_EQ(gm20b::passBarrierResult(chain, sameDepth), expected(chain, sameDepth));
+
+    PassUses scratchOverReal = pass(320, 180);
+    scratchOverReal.write(b);
+    scratchOverReal.scratchWrite(a);
+    EXPECT_EQ(gm20b::passBarrierResult(chain, scratchOverReal), gm20b::PassBarrier::Drain);
+    EXPECT_EQ(gm20b::passBarrierResult(chain, scratchOverReal), expected(chain, scratchOverReal));
+}
+
 }  // namespace

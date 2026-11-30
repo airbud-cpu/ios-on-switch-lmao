@@ -260,8 +260,9 @@ uint8_t *Device::alloc(Ring &r, uint32_t bytes, uint32_t align, uint64_t &va)
             }
             ++it;
         }
+        const uint64_t maxProactiveBytes = role_ == Role::RenderServer ? (16ull << 20) : (1ull << 20);
         const bool proactiveGrow =
-            !nonBlockingEncode_ && at < r.head && r.bo.bytes < maxRingBytes && inflightBytes * 2 >= r.bo.bytes;
+            !nonBlockingEncode_ && at < r.head && r.bo.bytes < maxProactiveBytes && inflightBytes * 2 >= r.bo.bytes;
         bool grew = false;
         if ((overlap || proactiveGrow) && !nonBlockingEncode_ && r.bo.bytes < maxRingBytes)
             grew = outgrow(r, bytes, at);

@@ -29,7 +29,13 @@ __attribute__((objc_externally_retained)) inline void planPassUses(SwitchMetalCo
             uses.colorWriteBytes[j] = gm20b::mipLevelRangeBytes(t->_levelsOwner->_raw.chain->layout, level, 1);
         }
     }
+    const bool simpleAttachments = colorMask <= 3u && !pass.depth && !pass.depthResolve && !pass.stencilResolve &&
+                                   (!(colorMask & 1u) || !pass.color[0].resolve) &&
+                                   (!(colorMask & 2u) || !pass.color[1].resolve);
     const auto attachment = [&](void *object) {
+        if (__builtin_expect(simpleAttachments, 1))
+            return ((colorMask & 1u) && (__bridge void *)pass.color[0].texture == object) ||
+                   ((colorMask & 2u) && (__bridge void *)pass.color[1].texture == object);
         for (uint8_t m = colorMask; m; m &= uint8_t(m - 1)) {
             const SwitchMetalPass::Color &a = pass.color[__builtin_ctz(m)];
             if ((__bridge void *)a.texture == object || (__bridge void *)a.resolve == object)

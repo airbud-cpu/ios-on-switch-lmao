@@ -586,12 +586,13 @@ id<MTLDevice> metal_device_open(const char *packPath, uint64_t stack, uint64_t r
     r->listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:r->handlers];
     gRawRelease.start(
         [](void *, GpuMemoryRelease::Pressure pressure) {
-            const bool mild = pressure == GpuMemoryRelease::Pressure::Mild;
+            const bool renderServer = gRM->raw->role() == gm20b::Device::Role::RenderServer;
+            const bool light = pressure == GpuMemoryRelease::Pressure::Mild && renderServer;
             const bool busy = gRM->committed.load(std::memory_order_acquire) != 0;
-            gm20bReleaseAhead(!mild && gRM->raw->hasBoundVolatileArena());
+            gm20bReleaseAhead(!light && gRM->raw->hasBoundVolatileArena());
             // freed Shared spans zeroed and back in their chunks first, so an idle chunk they were in can park: the
             // submit worker submits their job, and this thread waits for it, not the worker
-            if ((!mild || !busy) && gRM->raw->scrubDue()) {
+            if ((!light || !busy) && gRM->raw->scrubDue()) {
                 uint32_t seqno = 0;
                 uint64_t generation = 0;
                 if (gm20bExcludingSubmissions([&] {
@@ -599,9 +600,15 @@ id<MTLDevice> metal_device_open(const char *packPath, uint64_t stack, uint64_t r
                     }))
                     gRM->raw->scrubWait(seqno, generation);
             }
-            const gm20b::Device::Trimmed kept = gRM->raw->trim(!mild);
-            if (!mild)
+            const gm20b::Device::Trimmed kept = gRM->raw->trim(!light);
+            if (!light) {
+                if (!renderServer && gRM->committed.load(std::memory_order_acquire) == 0)
+                    gm20bExcludingSubmissions([] {
+                        gRM->raw->shrinkIdleRings();
+                        return true;
+                    });
                 gRM->raw->kernelSparesGiveBack();
+            }
 #if SWITCH_METAL_STATS
             gm20b::Device::PurgeStats purge;
             gRM->raw->purgeArenas(gRM->committed, &purge);
@@ -609,15 +616,15 @@ id<MTLDevice> metal_device_open(const char *packPath, uint64_t stack, uint64_t r
             gRM->raw->purgeArenas(gRM->committed);
 #endif
             gRM->raw->trimArenas(gRM->committed);
-            if (!mild) {
-                releaseRecordings();
+            if (!light) {
+                releaseRecordings(!renderServer);
                 gm20bTrimCompiledLibraries();
                 if (gRM->completion)
                     gRM->completion->trim();
             }
             // A daemon over its inactive jetsam limit is killed when it goes inactive, without a pressure notification that
             // would have made malloc give back the dirty pages its zones keep free (a compile's working memory)
-            const size_t relieved = (!mild || !busy) ? malloc_zone_pressure_relief(nullptr, 0) : 0;
+            const size_t relieved = (!light || !busy) ? malloc_zone_pressure_relief(nullptr, 0) : 0;
 #if SWITCH_METAL_STATS
             logGivenBack(relieved, kept, purge);
 #else

@@ -159,12 +159,33 @@ class SwitchMetalCommandPlan {
     uint64_t savedRender_ = UINT64_MAX, savedKernel_ = UINT64_MAX;
     uint64_t resourceRevision_[2]{}, savedResources_[2]{UINT64_MAX, UINT64_MAX};
     uint32_t resourceUses_[2]{};
+
+    enum TableBit : uint16_t {
+        kTabBuf0 = 1u << 0,
+        kTabBuf1 = 1u << 1,
+        kTabTex0 = 1u << 2,
+        kTabTex1 = 1u << 3,
+        kTabSamp0 = 1u << 4,
+        kTabSamp1 = 1u << 5,
+        kTabRaster = 1u << 6,
+        kTabBuf2 = 1u << 7,
+        kTabKTex = 1u << 8,
+        kTabSamp2 = 1u << 9,
+        kTabKernel = 1u << 10,
+    };
+
+    static constexpr uint8_t kRenderAllDirty = 0x7Fu;
+
     uint32_t currentRender_ = gm20b::kNoSnapshot, currentKernel_ = gm20b::kNoSnapshot;
+    gm20b::RenderStateRef currentRenderRef_{};
+    uint16_t touchedTables_ = 0;
+    uint8_t renderDirty_ = kRenderAllDirty;
     std::array<uint16_t, 4> currentScissor_{};
     uint8_t currentScissorMode_ = 0;
     Op encoder_ = OpEnd;
     SwitchMetalPlanError recordingError_ = SwitchMetalPlanError::None;
     size_t encoderBegin_ = 0;
+    uint32_t encoderBeginPayload_ = 0;
 
     struct Range {
         size_t from = 0, to = 0;
@@ -254,9 +275,41 @@ class SwitchMetalCommandPlan {
     uint32_t captureRender(bool bindingUses = true);
     void forgetRecentRenderUses();
     uint32_t captureKernel();
+    uint32_t saveUses(const gm20b::ResourceUse *uses, size_t count);
     uint32_t saveUses(const std::vector<gm20b::ResourceUse> &uses);
     void applyRenderUses(uint32_t state, uint32_t span);
     bool setter(const Cmd &c, const uint64_t *extra);
+
+    void resetEncoderTables()
+    {
+        const uint16_t touched = touchedTables_;
+        if (!touched)
+            return;
+        if (touched & kTabBuf0)
+            buffers[0].resetCurrent();
+        if (touched & kTabBuf1)
+            buffers[1].resetCurrent();
+        if (touched & kTabTex0)
+            textures[0].resetCurrent();
+        if (touched & kTabTex1)
+            textures[1].resetCurrent();
+        if (touched & kTabSamp0)
+            samplers[0].resetCurrent();
+        if (touched & kTabSamp1)
+            samplers[1].resetCurrent();
+        if (touched & kTabRaster)
+            raster.resetCurrent();
+        if (touched & kTabBuf2)
+            buffers[2].resetCurrent();
+        if (touched & kTabKTex)
+            kernelTextures.resetCurrent();
+        if (touched & kTabSamp2)
+            samplers[2].resetCurrent();
+        if (touched & kTabKernel)
+            kernel.resetCurrent();
+        renderDirty_ |= uint8_t(touched & kRenderAllDirty);
+        touchedTables_ = 0;
+    }
 
 public:
     static bool isEncoderBegin(Op op)
@@ -287,21 +340,44 @@ public:
         setter(c, extra);
     }
 
+    template <uint32_t kStage>
+    void bindBytesFast(uint32_t slot, uint32_t chunk, uint32_t offset, uint32_t length, uint32_t shadow, bool wasBuffer)
+    {
+        static_assert(kStage < 2, "render buffer stage");
+        buffers[kStage].setSlotFast(slot, [&](gm20b::BufferBinding &dst) {
+            dst.offset = offset;
+            dst.chunk = chunk;
+            dst.shadow = shadow;
+            dst.length = length;
+            dst.stride = gm20b::kStaticStride;
+            dst.source = gm20b::BufferBinding::Source::Bytes;
+        });
+        constexpr uint16_t kBit = kStage == 0 ? kTabBuf0 : kTabBuf1;
+        touchedTables_ |= kBit;
+        renderDirty_ |= uint8_t(kBit);
+        if (__builtin_expect(wasBuffer, 0))
+            ++resourceRevision_[0];
+        ++renderGeneration_;
+        ++eligibilityGeneration_;
+    }
+
     void bindBytes(uint32_t stage, uint32_t slot, uint32_t chunk, uint32_t offset, uint32_t length, uint32_t shadow)
     {
         if (stage >= 2 || slot >= 31)
             return;
         bool resourcesChanged = false;
-        buffers[stage].setUnchecked(slot, [&](gm20b::BufferBinding &dst) {
+        buffers[stage].setSlotFast(slot, [&](gm20b::BufferBinding &dst) {
             resourcesChanged = dst.source == gm20b::BufferBinding::Source::Buffer && dst.object != nullptr;
-            dst.source = gm20b::BufferBinding::Source::Bytes;
-            dst.object = nullptr;
             dst.offset = offset;
             dst.chunk = chunk;
+            dst.shadow = shadow;
             dst.length = length;
             dst.stride = gm20b::kStaticStride;
-            dst.shadow = shadow;
+            dst.source = gm20b::BufferBinding::Source::Bytes;
         });
+        const uint16_t bit = stage == 0 ? kTabBuf0 : kTabBuf1;
+        touchedTables_ |= bit;
+        renderDirty_ |= uint8_t(bit);
         if (resourcesChanged)
             ++resourceRevision_[0];
         ++renderGeneration_;
@@ -320,6 +396,8 @@ public:
             return diff;
         });
         if (changed) {
+            touchedTables_ |= kTabRaster;
+            renderDirty_ |= uint8_t(kTabRaster);
             ++renderGeneration_;
             ++eligibilityGeneration_;
         }
@@ -346,20 +424,13 @@ public:
         ++resourceRevision_[0];
         ++resourceRevision_[1];
         nextEncoderUseEpoch();
-        for (auto &state : buffers)
-            state.resetCurrent();
-        for (auto &state : textures)
-            state.resetCurrent();
-        kernelTextures.resetCurrent();
-        for (auto &state : samplers)
-            state.resetCurrent();
-        raster.resetCurrent();
-        kernel.resetCurrent();
+        resetEncoderTables();
         currentScissor_ = {};
         currentScissorMode_ = 0;
         ++renderGeneration_;
         ++kernelGeneration_;
         const uint32_t payload = static_cast<uint32_t>(begins_.size());
+        encoderBeginPayload_ = payload;
         SwitchMetalPlanBegin *begin = begins_.emplaceUninit();
         *begin = SwitchMetalPlanBegin{descriptor, pass, 0};
         begin->rasterBegin = uint32_t(rasterGroups_.size());
@@ -370,7 +441,7 @@ public:
     void recordEnd()
     {
         if (encoder_ != OpEnd)
-            begins_.own(operations_.own(encoderBegin_).payload).end = size() + 1;
+            begins_.own(encoderBeginPayload_).end = size() + 1;
         encoder_ = OpEnd;
         operations_.push_back({OpEnd, 0, 0});
     }
@@ -381,16 +452,19 @@ public:
             const std::array<uint16_t, 4> value{uint16_t(x), uint16_t(y), uint16_t(w), uint16_t(h)};
             if (currentScissorMode_ == 1 && currentScissor_ == value)
                 return;
-            if (currentScissorMode_ == 2) {
-                raster.update([&](gm20b::RasterState &state) {
-                    if (!(state.set & gm20b::RasterState::Scissor))
-                        return false;
-                    state.set &= ~gm20b::RasterState::Scissor;
-                    state.scissor = {};
-                    state.scissors = 1;
-                    state.scissorsAt = 0;
-                    return true;
-                });
+            if (__builtin_expect(currentScissorMode_ == 2, 0)) {
+                if (raster.update([&](gm20b::RasterState &state) {
+                        if (!(state.set & gm20b::RasterState::Scissor))
+                            return false;
+                        state.set &= ~gm20b::RasterState::Scissor;
+                        state.scissor = {};
+                        state.scissors = 1;
+                        state.scissorsAt = 0;
+                        return true;
+                    })) {
+                    touchedTables_ |= kTabRaster;
+                    renderDirty_ |= uint8_t(kTabRaster);
+                }
             }
             currentScissor_ = value;
             currentScissorMode_ = 1;
@@ -407,8 +481,11 @@ public:
             return diff;
         });
         currentScissorMode_ = 2;
-        if (changed)
+        if (changed) {
+            touchedTables_ |= kTabRaster;
+            renderDirty_ |= uint8_t(kTabRaster);
             ++renderGeneration_;
+        }
     }
 
     void bindTexture(uint32_t stage, uint32_t slot, void *object)
@@ -416,6 +493,9 @@ public:
         if (stage >= 2)
             return;
         if (textures[stage].bind(slot, object)) {
+            const uint16_t bit = stage == 0 ? kTabTex0 : kTabTex1;
+            touchedTables_ |= bit;
+            renderDirty_ |= uint8_t(bit);
             ++resourceRevision_[0];
             ++renderGeneration_;
             ++eligibilityGeneration_;
@@ -427,6 +507,9 @@ public:
         if (stage >= 2)
             return;
         if (samplers[stage].bind(slot, object)) {
+            const uint16_t bit = stage == 0 ? kTabSamp0 : kTabSamp1;
+            touchedTables_ |= bit;
+            renderDirty_ |= uint8_t(bit);
             ++resourceRevision_[0];
             ++renderGeneration_;
             ++eligibilityGeneration_;
@@ -497,11 +580,55 @@ public:
         ref.uses = span;
         ref.usesFinal = true;
         if (wasUnfinal && encoder_ == OpRender) {
-            auto &enc = begins_.own(operations_.own(encoderBegin_).payload);
+            auto &enc = begins_.own(encoderBeginPayload_);
             if (enc.unfinalDraws)
                 --enc.unfinalDraws;
         }
         operations_.back().uses = span;
+    }
+
+    void stampNewRenderPassUses(size_t at, const gm20b::ResourceUse *uses, size_t count)
+    {
+        if (!count)
+            return;
+        const uint32_t begin = static_cast<uint32_t>(uses_.size());
+        for (size_t i = 0; i < count; ++i) {
+            const gm20b::ResourceUse &use = uses[i];
+            if (!use.object)
+                continue;
+            const uint32_t slot = use.slot ? use.slot : (slotOf_ ? slotOf_(use.object) : 0u);
+            if (slot) {
+                if (slot >= encoderUseStamps_.size())
+                    encoderUseStamps_.resize(size_t(slot) + 64u);
+                EncoderUseStamp &stamp = encoderUseStamps_[slot];
+                if (stamp.epoch == encoderUseEpoch_) {
+                    stamp.access |= use.access;
+                    for (uint32_t k = begin; k < uses_.size(); ++k)
+                        if (uses_.own(k).slot == slot) {
+                            uses_.own(k).access |= use.access;
+                            break;
+                        }
+                    continue;
+                }
+                stamp = {encoderUseEpoch_, use.access};
+                uses_.push_back({use.object, use.access, slot});
+            } else {
+                uint32_t k = begin;
+                while (k < uses_.size() && uses_.own(k).object != use.object)
+                    ++k;
+                if (k == uses_.size())
+                    uses_.push_back(use);
+                else
+                    uses_.own(k).access |= use.access;
+            }
+        }
+        if (uses_.size() == begin)
+            return;
+        if (useSpans_.empty())
+            useSpans_.push_back({});
+        const uint32_t span = static_cast<uint32_t>(useSpans_.size());
+        useSpans_.push_back({begin, static_cast<uint32_t>(uses_.size()) - begin});
+        operations_.own(at).uses = span;
     }
 
     void stampRenderPassUses(size_t at, const std::vector<gm20b::ResourceUse> &uses)
@@ -708,6 +835,7 @@ public:
         return true;
     }
 
+    void addUses(size_t at, const gm20b::ResourceUse *uses, size_t count);
     void addUses(size_t at, const std::vector<gm20b::ResourceUse> &uses);
     void setRenderUses(uint32_t state, const std::vector<gm20b::ResourceUse> &uses);
     void prepareRange(size_t from, size_t to);

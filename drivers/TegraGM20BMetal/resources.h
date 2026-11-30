@@ -108,6 +108,7 @@ struct Import {
 
     mutable uint64_t cpuDirtyGen = 1;
     mutable uint64_t cpuSeenGen = 0;
+    std::atomic<bool> noKeep{false};
     mutable uint32_t lastSeed = 0;
 
     void markCpuDirty() const

@@ -39,6 +39,8 @@ private:
 // raw submission the transfer follows (its job names the resource set), not by a later one over what the transfer wrote;
 // false when that submission failed (the texture stays fresh)
 bool freshBeforeTransfer(SwitchMetalTexture *t);
+// Removes `t` from the pending fresh queue without submitting a fill blit, when a full-texture upload overwrites all texels.
+void discardFresh(SwitchMetalTexture *t);
 
 #if SWITCH_METAL_DIAGNOSTICS
 // The encoder at `begin`: a fresh texture it reads before any command wrote it is counted and logged with the encoder that

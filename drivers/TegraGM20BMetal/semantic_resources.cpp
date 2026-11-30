@@ -51,25 +51,34 @@ void SwitchMetalCommandPlan::classifyRange(Range &range)
     const UseSpan span = ownSpan(range.uses);
     range.resources.clear();
     range.first = {};
+    uint8_t maxKind = 0;
+    bool sorted = true;
     for (uint32_t i = 0; i < span.count; ++i) {
         const auto &use = uses_.own(span.begin + i);
         const SwitchMetalResourceFacts *found = factsOf(use.object, use.slot);
         const SwitchMetalResourceFacts facts = found ? *found : SwitchMetalResourceFacts{};
+        const uint8_t kind = uint8_t(facts.kind);
+        if (kind < maxKind)
+            sorted = false;
+        else
+            maxKind = kind;
         range.resources.push_back({use.object, facts, use.access});
-        range.first[size_t(facts.kind) + 1]++;
+        range.first[size_t(kind) + 1]++;
     }
     for (size_t kind = 1; kind <= size_t(SwitchMetalResourceKind::Count); ++kind)
         range.first[kind] += range.first[kind - 1];
+    if (sorted)
+        return;
     // a stable counting sort: each kind's resources from its first slot, in order
     std::array<uint32_t, size_t(SwitchMetalResourceKind::Count)> next{};
     for (size_t kind = 0; kind < next.size(); ++kind)
         next[kind] = range.first[kind];
     const size_t count = range.resources.size();
     if (count <= 32) {
-        SwitchMetalRangeResource sorted[32];
+        SwitchMetalRangeResource sortedBuf[32];
         for (size_t i = 0; i < count; ++i)
-            sorted[next[size_t(range.resources[i].facts.kind)]++] = range.resources[i];
-        std::copy(sorted, sorted + count, range.resources.begin());
+            sortedBuf[next[size_t(range.resources[i].facts.kind)]++] = range.resources[i];
+        std::copy(sortedBuf, sortedBuf + count, range.resources.begin());
     } else {
         range.resources.resize(2 * count);
         for (size_t i = 0; i < count; ++i)
@@ -132,6 +141,91 @@ void SwitchMetalCommandPlan::prepareRange(size_t from, size_t to)
             }
             ++at;
         }
+    }
+    if (singleEncoder) {
+        if (rangeCount_ == ranges_.size())
+            ranges_.emplace_back();
+        Range &range = ranges_[rangeCount_++];
+        range.from = from;
+        range.to = to;
+        range.pipelines.clear();
+        range.variants.clear();
+        range.computes.clear();
+        uint32_t singleSpan = 0;
+        bool multiSpan = false;
+        uint32_t lastRaster = gm20b::kNoSnapshot;
+        void *lastPipeline = nullptr, *lastVariant = nullptr;
+        auto addPipeline = [&](void *object) {
+            if (!object || object == lastPipeline)
+                return;
+            lastPipeline = object;
+            if (std::find(range.pipelines.begin(), range.pipelines.end(), object) == range.pipelines.end())
+                range.pipelines.push_back(object);
+        };
+        auto addVariant = [&](void *object) {
+            if (!object || object == lastVariant)
+                return;
+            lastVariant = object;
+            if (std::find(range.variants.begin(), range.variants.end(), object) == range.variants.end())
+                range.variants.push_back(object);
+        };
+        for (size_t at = from; at < end; ++at) {
+            const auto &operation = operations_.own(at);
+            if (const uint32_t s = operation.uses) {
+                if (!singleSpan)
+                    singleSpan = s;
+                else if (s != singleSpan)
+                    multiSpan = true;
+            }
+            if (isPlanDraw(operation.op)) {
+                const uint32_t r = renderStates.own(draws_.own(operation.payload).state).raster;
+                if (r != lastRaster) {
+                    lastRaster = r;
+                    const auto &state = raster.own(r);
+                    addPipeline(state.pipeline);
+                    addVariant(state.nativeVariant);
+                }
+            } else if (operation.op == OpDispatch && dispatches_.own(operation.payload).pending) {
+                range.computes.push_back(at);
+            }
+        }
+        const bool reuseSingle = !multiSpan && (!singleSpan || singleSpan == operations_.own(from).uses ||
+                                                useSpans_.own(singleSpan).count <= 1);
+        if (reuseSingle) {
+            range.uses = singleSpan;
+        } else {
+            if (spanMarks_.size() < useSpans_.size())
+                spanMarks_.resize(useSpans_.size(), 0);
+            if (!++spanStamp_) {
+                std::fill(spanMarks_.begin(), spanMarks_.end(), 0);
+                spanStamp_ = 1;
+            }
+            nextUseStampEpoch();
+            const uint32_t usesBegin = static_cast<uint32_t>(uses_.size());
+            bool usedMap = false;
+            uint32_t unstamped = 0;
+            for (size_t at = from; at < end; ++at) {
+                const uint32_t index = operations_.own(at).uses;
+                if (!index || spanMarks_[index] == spanStamp_)
+                    continue;
+                spanMarks_[index] = spanStamp_;
+                const UseSpan use = useSpans_.own(index);
+                for (uint32_t i = 0; i < use.count; ++i)
+                    appendDedupedUse(uses_.own(use.begin + i), usesBegin, usedMap, unstamped);
+            }
+            uint32_t uses = 0;
+            if (uses_.size() > usesBegin) {
+                if (useSpans_.empty())
+                    useSpans_.push_back({});
+                uses = static_cast<uint32_t>(useSpans_.size());
+                useSpans_.push_back({usesBegin, static_cast<uint32_t>(uses_.size()) - usesBegin});
+            }
+            range.uses = uses;
+        }
+        classifyRange(range);
+        rangeIndex_.push_back(&range);
+        begins_.own(operations_.own(from).payload).range = uint32_t(rangeIndex_.size() - 1);
+        return;
     }
     if (spanMarks_.size() < useSpans_.size())
         spanMarks_.resize(useSpans_.size(), 0);

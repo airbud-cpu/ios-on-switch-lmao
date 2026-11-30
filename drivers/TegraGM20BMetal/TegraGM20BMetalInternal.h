@@ -428,8 +428,8 @@ void gm20bAlphaOneBlend(MTLRenderPipelineColorAttachmentDescriptor *a);
 
 // TegraGM20BMetalParallel.mm: the command at `at` is a pass that continues the one before it (a parallel encoder's sub-encoder after
 // its first); the pass at `begin` is one of such a group (pass fusion's body checks see one pass of it, not the group)
-bool gm20bContinuesPass(SwitchMetalCommandBuffer *cb, size_t at);
-bool gm20bGroupedPass(SwitchMetalCommandBuffer *cb, size_t begin);
+bool gm20bContinuesPass(SwitchMetalCommandBuffer *cb, size_t at, size_t limit = SIZE_MAX);
+bool gm20bGroupedPass(SwitchMetalCommandBuffer *cb, size_t begin, size_t limit = SIZE_MAX);
 // TegraGM20BMetalParallel.mm: `cb` is the recorder of a sub-encoder whose parallel encoder ended, the draw being recorded
 // skipped and counted; false: it is not
 bool gm20bDrawAfterParallelEnd(SwitchMetalCommandBuffer *cb);
@@ -562,7 +562,7 @@ void gm20bMoveWanting();
 // TegraGM20BMetalCompiledLibraries.mm: drop cached front-end function specializations on memory pressure
 void gm20bTrimCompiledLibraries();
 // TegraGM20BMetalCommandBuffer.mm: the kept recordings and setBytes chunks past what steady frames take, given back
-void releaseRecordings();
+void releaseRecordings(bool dropAll = false);
 void gm20bTakeRecording(SwitchMetalCommandBuffer *cb);
 void gm20bRecordingDone(SwitchMetalCommandBuffer *cb);
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG

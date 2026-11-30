@@ -48,17 +48,21 @@ static void resetRenderEncoder(__unsafe_unretained SwitchMetalRenderEncoder *e)
     e->_sampEpoch = 0;
     e->_formVariant = e->_sampledVariant = nullptr;
     e->_formSamplers[0] = e->_formSamplers[1] = 0;
-    e->_cubicTextures[0] = {};
-    e->_cubicTextures[1] = {};
-    e->_rawSrgbTextures[0] = {};
-    e->_rawSrgbTextures[1] = {};
-    e->_sampledSlots = {};
+    if (e->_hasTextureMasks) {
+        e->_cubicTextures[0] = {};
+        e->_cubicTextures[1] = {};
+        e->_rawSrgbTextures[0] = {};
+        e->_rawSrgbTextures[1] = {};
+        e->_sampledSlots = {};
+        e->_hasTextureMasks = false;
+    }
     e->_eligibility = e->_checkedEligibility = 0;
     e->_checkedEpoch = 0;
     e->_checkedPipeline = nullptr;
     e->_drawn = nullptr;
     e->_drawnVariant = nullptr;
-    memset(e->_formats, 0, sizeof(e->_formats));
+    for (uint32_t i = 0; i < e->_count; ++i)
+        e->_formats[i] = 0;
     e->_count = 0;
     e->_zeta = 0;
     e->_samples = 0;
@@ -66,6 +70,9 @@ static void resetRenderEncoder(__unsafe_unretained SwitchMetalRenderEncoder *e)
     e->_passAt = 0;
     e->_ds = gm20b::DepthStencilDesc{};
     e->_hasForms = false;
+    e->_shadowMode = 0;
+    e->_caVertexSlot = 255;
+    e->_drawReady = false;
     e->_renderAt = 0;
     e->_visibility = nil;
     e->_visibilityAccumulate = false;
@@ -98,38 +105,14 @@ static void resetRenderEncoder(__unsafe_unretained SwitchMetalRenderEncoder *e)
     }
     [self begin:e];
     if (!_commandLog) {
-        SwitchMetalPass fastFacts;
-        if (gm20bPassReadFast(self, d, e, fastFacts)) {
-            if (!_directIneligible) {
-                bool directOk = e->_visibility == nil && e->_turn == 0;
-                for (uint8_t cm = fastFacts.colorMask; cm && directOk; cm &= uint8_t(cm - 1)) {
-                    const SwitchMetalPass::Color &a = fastFacts.color[__builtin_ctz(cm)];
-                    __unsafe_unretained SwitchMetalTexture *x = (SwitchMetalTexture *)a.texture;
-                    const gm20b::Texture &raw = x->_raw;
-                    if (a.level != 0 || raw.rotation != 0 ||
-                        (a.store != MTLStoreActionStore && a.store != MTLStoreActionDontCare) ||
-                        raw.nativePlane != ~0u || raw.sampled || raw.standIn || raw.xrPlanes || raw.texelRows ||
-                        raw.planarStandIn || gm20bFormatTarget(x) || gm20bWholeViewTarget(x) ||
-                        gm20b::plainRowsPooled(raw) || gm20b::xrPlanesOverlap(raw) ||
-                        raw.type == gm20b::fx::kTexOneDBuffer)
-                        directOk = false;
-                }
-                if (directOk && fastFacts.depth) {
-                    __unsafe_unretained SwitchMetalTexture *z = (SwitchMetalTexture *)fastFacts.depth;
-                    if (z->_raw.format == MTLPixelFormatDepth16Unorm ||
-                        (fastFacts.zeta[0].texture && fastFacts.zeta[0].store != MTLStoreActionStore &&
-                         fastFacts.zeta[0].store != MTLStoreActionDontCare) ||
-                        (fastFacts.zeta[1].texture && fastFacts.zeta[1].store != MTLStoreActionStore &&
-                         fastFacts.zeta[1].store != MTLStoreActionDontCare) ||
-                        (fastFacts.zeta[0].texture && fastFacts.zeta[1].texture &&
-                         fastFacts.zeta[0].texture != fastFacts.zeta[1].texture))
-                        directOk = false;
-                }
-                if (!directOk)
-                    _directIneligible = true;
-            }
-            e->_passAt = uint32_t(_passes.size());
-            _passes.emplace_back(fastFacts);
+        const uint32_t passAt = uint32_t(_passes.size());
+        SwitchMetalPass *fastFacts = _passes.prepareBack();
+        bool directOk = false;
+        if (gm20bPassReadFast(self, d, e, *fastFacts, _directIneligible ? nullptr : &directOk)) {
+            _passes.commitBack();
+            if (!_directIneligible && !directOk)
+                _directIneligible = true;
+            e->_passAt = passAt;
             e->_renderAt = _plan.size();
             gm20bBeginKeptRender(self, e->_passAt);
             SWITCH_METAL_STAT(gm20b::countPass(gm20b::PassOpen::Hit));

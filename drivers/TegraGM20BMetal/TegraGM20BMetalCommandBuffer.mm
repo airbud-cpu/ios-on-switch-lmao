@@ -177,6 +177,28 @@ void gm20bPoolCommandBuffers()
     _plan.registerResource((__bridge void *)object, facts, slot);
 }
 
+void gm20bRetainTextureSlow(__unsafe_unretained SwitchMetalCommandBuffer *cb,
+                            __unsafe_unretained SwitchMetalTexture *texture)
+{
+    const uint32_t slot = gm20bEnsureStampSlot(texture);
+    if (!cb->_ownerEpoch)
+        cb->_ownerEpoch = 1;
+    if (slot >= cb->_ownerStamps.size())
+        cb->_ownerStamps.resize(size_t(slot) + 64u, 0u);
+    if (cb->_ownerStamps[slot] == cb->_ownerEpoch)
+        return;
+    cb->_ownerStamps[slot] = cb->_ownerEpoch;
+    cb->_owners.push_back(texture);
+    cb->_plan.setSlotLookup(gm20bPlanSlotOf);
+    SwitchMetalResourceFacts facts;
+    facts.kind = SwitchMetalResourceKind::Texture;
+    facts.roles = uint8_t(texture->_raw.converted() ? SwitchMetalResourceFacts::Converted : 0);
+    __unsafe_unretained SwitchMetalTexture *root = texture->_levelsOwner ?: texture;
+    facts.surfaceWrites = root->_surfaceWrites;
+    facts.cpuBuffer = (__bridge void *)root->_buffer;
+    cb->_plan.registerResource((__bridge void *)texture, facts, slot);
+}
+
 // A binding's state variant still being made (OpPipeline's obj2): an encode ahead would draw its draws with no state, as
 // RenderEncoder::draw drops a draw without one; the commit's submission waits for it (TegraGM20BMetalSchedule.mm variantReadiness)
 static bool bindsPendingVariant(const Cmd &binding)
@@ -195,7 +217,8 @@ static const gm20b::Pipeline *recordedPipeline(const gm20b::RasterState &raster)
 }
 
 template <typename Emit>
-static void emitDrawBindingUses(const SwitchMetalCommandPlan &plan, const gm20b::Pipeline *native, Emit &&emit)
+static void emitDrawBindingUses(const SwitchMetalCommandPlan &plan, const gm20b::Pipeline *native, bool hasBuffers,
+                                Emit &&emit)
 {
     const auto slotOf = [](void *ptr) -> uint32_t {
         return ((__bridge SwitchMetalObject *)ptr)->_stampSlot.load(std::memory_order_relaxed);
@@ -204,14 +227,19 @@ static void emitDrawBindingUses(const SwitchMetalCommandPlan &plan, const gm20b:
     const gm20b::SetEntries &entries = native->entries;
     for (uint32_t i = 0; i < entries.size(); ++i) {
         const auto &entry = entries[i];
-        if (entry.kind == gm20b::EntryUbo && entry.stage >= 1 && entry.stage <= 2 && entry.slot < 31) {
-            const auto &binding = plan.buffers[entry.stage - 1].current()[entry.slot];
-            if (binding.source == gm20b::BufferBinding::Source::Buffer && binding.object)
-                emit(binding.object,
-                     uint8_t(gm20b::ResourceUse::Read | (gm20b::bufferStorage(entry) ? gm20b::ResourceUse::Write : 0)),
-                     slotOf(binding.object));
-        } else if ((entry.kind == gm20b::EntryTexture || entry.kind == gm20b::EntryTexture3d) &&
-                   entry.slot < gm20b::kStageTextures) {
+        if (entry.kind == gm20b::EntryUbo) {
+            if (hasBuffers && entry.stage >= 1 && entry.stage <= 2 && entry.slot < 31) {
+                const auto &binding = plan.buffers[entry.stage - 1].current()[entry.slot];
+                if (binding.source == gm20b::BufferBinding::Source::Buffer && binding.object)
+                    emit(binding.object,
+                         uint8_t(gm20b::ResourceUse::Read |
+                                 (gm20b::bufferStorage(entry) ? gm20b::ResourceUse::Write : 0)),
+                         slotOf(binding.object));
+            }
+            continue;
+        }
+        if ((entry.kind == gm20b::EntryTexture || entry.kind == gm20b::EntryTexture3d) &&
+            entry.slot < gm20b::kStageTextures) {
             const uint32_t at = gm20b::handleStage(entry);
             if (void *tex = plan.textures[at].current().objects[entry.slot]) {
                 const bool written =
@@ -230,23 +258,25 @@ static void emitDrawBindingUses(const SwitchMetalCommandPlan &plan, const gm20b:
                 emit(samp, gm20b::ResourceUse::Read, slotOf(samp));
         }
     }
-    if (record.vertexSlot < 31 && record.vertexStride) {
-        const auto &binding = plan.buffers[0].current()[record.vertexSlot];
-        if (binding.source == gm20b::BufferBinding::Source::Buffer && binding.object)
-            emit(binding.object, gm20b::ResourceUse::Read, slotOf(binding.object));
-    }
-    // the buffer slots a stage reaches through its root table, which may be written there too
-    for (uint32_t stage = 0; stage < 2; ++stage)
-        for (uint32_t slots = record.rootSlots[stage]; slots; slots &= slots - 1) {
-            const auto &binding = plan.buffers[stage].current()[__builtin_ctz(slots)];
+    if (hasBuffers) {
+        if (record.vertexSlot < 31 && record.vertexStride) {
+            const auto &binding = plan.buffers[0].current()[record.vertexSlot];
             if (binding.source == gm20b::BufferBinding::Source::Buffer && binding.object)
-                emit(binding.object, uint8_t(gm20b::ResourceUse::Read | gm20b::ResourceUse::Write),
-                     slotOf(binding.object));
+                emit(binding.object, gm20b::ResourceUse::Read, slotOf(binding.object));
         }
+        // the buffer slots a stage reaches through its root table, which may be written there too
+        for (uint32_t stage = 0; stage < 2; ++stage)
+            for (uint32_t slots = record.rootSlots[stage]; slots; slots &= slots - 1) {
+                const auto &binding = plan.buffers[stage].current()[__builtin_ctz(slots)];
+                if (binding.source == gm20b::BufferBinding::Source::Buffer && binding.object)
+                    emit(binding.object, uint8_t(gm20b::ResourceUse::Read | gm20b::ResourceUse::Write),
+                         slotOf(binding.object));
+            }
+    }
 }
 
 static void resolveDrawUses(__unsafe_unretained SwitchMetalCommandBuffer *cb, const gm20b::Pipeline *native,
-                            bool captures)
+                            bool captures, bool hasBuffers = true)
 {
     auto &plan = cb->_plan;
     const uint32_t index = plan.ownDraw(plan.size() - 1).state;
@@ -259,12 +289,12 @@ static void resolveDrawUses(__unsafe_unretained SwitchMetalCommandBuffer *cb, co
         return;
     if (plan.inRenderEncoder()) {
         plan.resolveRenderDrawUses(index, [&](auto add) {
-            emitDrawBindingUses(plan, native, add);
+            emitDrawBindingUses(plan, native, hasBuffers, add);
         });
         return;
     }
     plan.resolveRenderUses(index, native, [&](std::vector<gm20b::ResourceUse> &bound) {
-        emitDrawBindingUses(plan, native, [&](void *object, uint8_t access, uint32_t slot) {
+        emitDrawBindingUses(plan, native, hasBuffers, [&](void *object, uint8_t access, uint32_t slot) {
             bound.push_back({object, access, slot});
         });
     });
@@ -303,7 +333,7 @@ static void appendPassUses(std::vector<gm20b::ResourceUse> &uses, const SwitchMe
 
 void gm20bRecordDraw(__unsafe_unretained SwitchMetalCommandBuffer *cb, uint8_t primitive, uint32_t start,
                      uint32_t count, uint32_t instances, uint32_t base, const gm20b::Pipeline *native,
-                     bool hasResources)
+                     bool hasResources, bool hasBuffers)
 {
     if (!cb->_encOpen)
         cb->_directIneligible = true;
@@ -314,7 +344,7 @@ void gm20bRecordDraw(__unsafe_unretained SwitchMetalCommandBuffer *cb, uint8_t p
         return;
     }
     cb->_plan.recordDraw(primitive, start, count, instances, base, resolves, false);
-    resolveDrawUses(cb, native, captures);
+    resolveDrawUses(cb, native, captures, hasBuffers);
 }
 
 void gm20bBeginKeptRender(__unsafe_unretained SwitchMetalCommandBuffer *cb, uint32_t passAt)
@@ -322,10 +352,38 @@ void gm20bBeginKeptRender(__unsafe_unretained SwitchMetalCommandBuffer *cb, uint
     cb->_predicates.otherWork();
     cb->_plan.recordRenderBegin(nullptr, passAt);
     cb->_recordedPass = passAt;
-    std::vector<gm20b::ResourceUse> &uses = cb->_plan.recordUses();
-    appendPassUses(uses, cb->_passes.own(passAt));
-    if (!uses.empty())
-        cb->_plan.stampRenderPassUses(cb->_plan.size() - 1, uses);
+    gm20b::ResourceUse uses[20];
+    size_t count = 0;
+    const SwitchMetalPass &facts = cb->_passes.own(passAt);
+    for (uint8_t mask = facts.colorMask; mask; mask &= uint8_t(mask - 1)) {
+        const SwitchMetalPass::Color &a = facts.color[__builtin_ctz(mask)];
+        uses[count++] = {
+            (__bridge void *)a.texture,
+            uint8_t(gm20b::ResourceUse::Write | (a.load == MTLLoadActionLoad ? gm20b::ResourceUse::Read : 0)),
+            gm20bStampSlot(a.texture)};
+        if (a.resolve)
+            uses[count++] = {(__bridge void *)a.resolve, gm20b::ResourceUse::Write, gm20bStampSlot(a.resolve)};
+    }
+    if (facts.depth)
+        uses[count++] = {(__bridge void *)facts.depth,
+                         uint8_t(gm20b::ResourceUse::Write |
+                                 (facts.depthLoad == MTLLoadActionLoad || facts.stencilLoad == MTLLoadActionLoad
+                                      ? gm20b::ResourceUse::Read
+                                      : 0)),
+                         gm20bStampSlot(facts.depth)};
+    if (id stencil = facts.zeta[1].texture; stencil && stencil != facts.depth)
+        uses[count++] = {(__bridge void *)stencil,
+                         uint8_t(gm20b::ResourceUse::Write |
+                                 (facts.stencilLoad == MTLLoadActionLoad ? gm20b::ResourceUse::Read : 0)),
+                         gm20bStampSlot(stencil)};
+    if (facts.depthResolve)
+        uses[count++] = {(__bridge void *)facts.depthResolve, gm20b::ResourceUse::Write,
+                         gm20bStampSlot(facts.depthResolve)};
+    if (facts.stencilResolve)
+        uses[count++] = {(__bridge void *)facts.stencilResolve, gm20b::ResourceUse::Write,
+                         gm20bStampSlot(facts.stencilResolve)};
+    if (count)
+        cb->_plan.stampNewRenderPassUses(cb->_plan.size() - 1, uses, count);
 }
 
 void gm20bEndEncoder(__unsafe_unretained SwitchMetalCommandBuffer *cb)

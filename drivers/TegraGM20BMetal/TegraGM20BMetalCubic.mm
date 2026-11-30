@@ -211,6 +211,7 @@ static gm20b::Variant<gm20b::Pipeline> *preparedVariant(__unsafe_unretained Swit
 
 - (void)prepareDrawnRecord
 {
+    _hasTextureMasks = true;
     SwitchMetalRenderSlots &slots = _cb->_renderSlots;
     gm20b::RenderVariant &forms = slots.forms;
     gm20b::Pipeline *base = !_cb->_encFailed && _pipe ? _pipe->_raw : nullptr;

@@ -10,12 +10,13 @@
 
 inline bool canFusePassHeaders(const SwitchMetalPass &first, const SwitchMetalPass &next, bool coalesceClears = false)
 {
-    if (first.width != next.width || first.height != next.height || first.layers != next.layers ||
-        first.positions.count || next.positions.count || (!first.depth && first.testsHiddenZeta) ||
-        (!next.depth && next.testsHiddenZeta))
+    if (first.colorMask != next.colorMask || first.depth != next.depth || first.width != next.width ||
+        first.height != next.height || first.layers != next.layers || first.positions.count || next.positions.count ||
+        (!first.depth && first.testsHiddenZeta) || (!next.depth && next.testsHiddenZeta))
         return false;
     bool target = false;
-    for (size_t i = 0; i < 8; ++i) {
+    for (uint8_t m = first.colorMask; m; m &= uint8_t(m - 1)) {
+        const size_t i = size_t(__builtin_ctz(m));
         const auto &a = first.color[i], &b = next.color[i];
         if (a.texture != b.texture || a.level != b.level || a.slice != b.slice)
             return false;
@@ -28,18 +29,20 @@ inline bool canFusePassHeaders(const SwitchMetalPass &first, const SwitchMetalPa
         if (!carries && !(coalesceClears && b.load == MTLLoadActionClear))
             return false;
     }
-    for (size_t i = 0; i < 2; ++i) {
-        const auto &a = first.zeta[i], &b = next.zeta[i];
-        if (a.texture != b.texture || a.level != b.level || a.slice != b.slice)
-            return false;
-        if (!a.texture)
-            continue;
-        target = true;
-        if (a.resolve || b.resolve)
-            return false;
-        const bool carries = a.store == MTLStoreActionStore && b.load == MTLLoadActionLoad;
-        if (!carries && !(coalesceClears && b.load == MTLLoadActionClear))
-            return false;
+    if (first.depth) {
+        for (size_t i = 0; i < 2; ++i) {
+            const auto &a = first.zeta[i], &b = next.zeta[i];
+            if (a.texture != b.texture || a.level != b.level || a.slice != b.slice)
+                return false;
+            if (!a.texture)
+                continue;
+            target = true;
+            if (a.resolve || b.resolve)
+                return false;
+            const bool carries = a.store == MTLStoreActionStore && b.load == MTLLoadActionLoad;
+            if (!carries && !(coalesceClears && b.load == MTLLoadActionClear))
+                return false;
+        }
     }
     return target;
 }

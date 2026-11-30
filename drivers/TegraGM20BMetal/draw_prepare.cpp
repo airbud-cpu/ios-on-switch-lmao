@@ -122,6 +122,49 @@ __attribute__((always_inline)) inline bool RenderEncoder::writeSetEntry(Pipeline
         at[2] = w2;
         at[3] = w3;
     };
+    if (__builtin_expect(e.kind == EntryUbo, 1)) {
+        const Bound &b = bufs_[e.stage - 1][e.slot];
+        if (__builtin_expect(b.named && !b.buffer && !bufferStorage(e), 1)) {
+            if (b.va) {
+                cb_->noteVolatileShaderInput();
+                if (__builtin_expect((b.va & 255u) == 0, 1)) {
+                    uint32_t range = (b.size + 15u) & ~15u;
+                    if (range > 0x10000u)
+                        range = 0x10000u;
+                    if (const uint32_t window = (uint32_t(e.sampler) | uint32_t(e.pad) << 8) * 16u;
+                        window && window < range)
+                        range = window;
+                    range = (range + 255u) & ~255u;
+                    if (__builtin_expect(
+                            (prepared.residualMask | prepared.spilled[0].mask | prepared.spilled[1].mask) != 0, 0)) {
+                        if (const int word = bufferResidualWord(e); word >= 0) {
+                            if (spilledWord(word)) {
+                                prepared.spilled[e.stage == 1 ? 0 : 1].set(word, 0);
+                            } else if (prepared.residualMask >> word & 1) {
+                                prepared.residuals[word] = 0;
+                            }
+                        }
+                    }
+                    write4(uint32_t(b.va), uint32_t(b.va >> 32), range, 0);
+                    return true;
+                }
+            }
+            BufferDescriptor desc;
+            if (!bufferDescriptor(e, b.va, b.size, desc))
+                desc.residual = 0;
+            if (const int word = bufferResidualWord(e); __builtin_expect(word >= 0, 0)) {
+                if (spilledWord(word)) {
+                    prepared.spilled[e.stage == 1 ? 0 : 1].set(word, desc.residual);
+                } else if (desc.residual || (prepared.residualMask >> word & 1)) {
+                    prepared.residuals[word] = desc.residual;
+                    prepared.residualMask |= 1u << word;
+                }
+            }
+            const uint64_t base = b.va ? desc.base : d.zero_.va;
+            write4(uint32_t(base), uint32_t(base >> 32), b.va ? desc.range : 0, 0);
+            return true;
+        }
+    }
     if (e.kind == EntrySpillTable)
         return true;
     if (e.kind == EntryColorTable) {
@@ -542,7 +585,7 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
         }
         compatible_ = pl;
     }
-    const MixedDraw mixed = mixedForm(*pl);
+    const MixedDraw mixed = __builtin_expect(rasterSamples_ <= samples_, 1) ? MixedDraw::Whole : mixedForm(*pl);
     SWITCH_METAL_DIAGNOSTIC(if (mixed == MixedDraw::Covering) cb_->counts_.mixedCovering++;
                             if (mixed == MixedDraw::Split) cb_->counts_.mixedStageOff++);
     if (!prepareShaderTests(*pl, why))
@@ -864,7 +907,8 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
         emitted_ = pl;
         residualsPushed_ = residualMask != 0;
     }
-    writeBiasUnits(p, raster);
+    if (__builtin_expect(raster.biasConstant != 0, 0))
+        writeBiasUnits(p, raster);
     writeAlphaControl(p, cb_->alphaHeld_, alphaWanted_, rebinds, pl->namesAlphaControl, pl->ownsAlphaControl,
                       pl->blendKill);
     if (rebinds && cb_->sampleMaskHeld_ != kSampleMaskAll)
@@ -899,14 +943,20 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
         restart_ = restart;
     }
     if (viewportDirty_) {
-        switch_gm20b_viewport_state v = viewportState(viewport_);
-        turnViewport(rot_, v);
-        kit(p, switch_gm20b_viewport, 0u, &v);
+        if (__builtin_expect(!rot_.turned(), 1)) {
+            p.incArray(VIEWPORT_SCALE_X, viewport_, 6);
+            p.inc(VIEWPORT_CLIP_H, {viewport_[6], viewport_[7]});
+        } else {
+            switch_gm20b_viewport_state v = viewportState(viewport_);
+            turnViewport(rot_, v);
+            kit(p, switch_gm20b_viewport, 0u, &v);
+        }
         viewportDirty_ = false;
     }
     if (scissorDirty_) {
         const Rect s = planeRect(scissor_[0] & 0xffff, scissor_[1] & 0xffff, scissor_[0] >> 16, scissor_[1] >> 16);
-        kit(p, switch_gm20b_scissor, 0u, uint16_t(s.x0), uint16_t(s.x1), uint16_t(s.y0), uint16_t(s.y1));
+        p.inc(SCISSOR_ENABLE, {1u, uint32_t(uint16_t(s.x0)) | uint32_t(uint16_t(s.x1)) << 16,
+                               uint32_t(uint16_t(s.y0)) | uint32_t(uint16_t(s.y1)) << 16});
         scissorDirty_ = false;
     }
     if (views_.dirtyViewports | views_.dirtyScissors)
@@ -935,7 +985,8 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
             }
         }
     }
-    bindStreams(p, *pl, indexed, vFirst, count);
+    if (r.vertexSlot != 0xff)
+        bindStreams(p, *pl, indexed, vFirst, count);
     bool selected = false;
     if (descriptorBinding_.changed(pl, setVa)) {
         const HeapSet *heap = pl->heapSet;
@@ -1007,56 +1058,59 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
     // A fetch through the texture unit that meets only ROP writes needs the barrier only where its pixels meet theirs
     // (region.h); nothing bounds a storage access's pixels.
     SWITCH_METAL_ENCODE_BEGIN(barrierSpan, Barriers);
-    const uint8_t textureFetchBits = uint8_t(pl->fetchBits & ~pl->storageBits);
-    const AttachmentAccess access{pl->readBits, pl->writeBits, textureFetchBits, pl->storageBits};
-    bool fetchedCompressed = false;
-    for (uint8_t m = textureFetchBits; m; m &= m - 1) {
-        const uint32_t c = __builtin_ctz(m);
-        if (c < pass_.count && pass_.color[c].texture && pass_.color[c].texture->comptags) {
-            fetchedCompressed = true;
-            break;
+    if (__builtin_expect(
+            (pl->fetchBits | pl->storageBits | attachmentWrites_.storage) != 0 || (needCover && !pl->dropsPixels), 0)) {
+        const uint8_t textureFetchBits = uint8_t(pl->fetchBits & ~pl->storageBits);
+        const AttachmentAccess access{pl->readBits, pl->writeBits, textureFetchBits, pl->storageBits};
+        bool fetchedCompressed = false;
+        for (uint8_t m = textureFetchBits; m; m &= m - 1) {
+            const uint32_t c = __builtin_ctz(m);
+            if (c < pass_.count && pass_.color[c].texture && pass_.color[c].texture->comptags) {
+                fetchedCompressed = true;
+                break;
+            }
         }
-    }
-    if (needCover && !pl->dropsPixels && !(alphaWanted_ & kAlphaToCoverage)) {
-        const uint8_t opaque = pl->writeBits & ~(pl->readBits | pl->fetchBits | pl->storageBits);
-        if (opaque && geometryAnalysis->covers(primitive == 3, areaW_, areaH_))
-            covered_ = opaque;
-    }
-    const AttachmentBarrier needed = access.after(attachmentWrites_.rop, attachmentWrites_.storage);
-    if (needed != AttachmentBarrier::None) {
-        if (needed == AttachmentBarrier::Pixel &&
-            !(fetchedCompressed ? written_.meetsTiles(*geometryAnalysis) : written_.meets(*geometryAnalysis))) {
+        if (needCover && !pl->dropsPixels && !(alphaWanted_ & kAlphaToCoverage)) {
+            const uint8_t opaque = pl->writeBits & ~(pl->readBits | pl->fetchBits | pl->storageBits);
+            if (opaque && geometryAnalysis->covers(primitive == 3, areaW_, areaH_))
+                covered_ = opaque;
+        }
+        const AttachmentBarrier needed = access.after(attachmentWrites_.rop, attachmentWrites_.storage);
+        if (needed != AttachmentBarrier::None) {
+            if (needed == AttachmentBarrier::Pixel &&
+                !(fetchedCompressed ? written_.meetsTiles(*geometryAnalysis) : written_.meets(*geometryAnalysis))) {
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
-            SWITCH_METAL_DIAGNOSTIC(cb_->counts_.fetchBarriersElided++);
+                SWITCH_METAL_DIAGNOSTIC(cb_->counts_.fetchBarriersElided++);
 #endif
 #ifdef SWITCH_METAL_HARNESS_MARKS
-            // the host frame harness's builds only (test/build.sh): nvdec names this mark ELIDED, and eqcheck takes a
-            // barrier NVK has and raw left out only where it is
-            p.m(NO_OPERATION, 0x0e11de);
+                // the host frame harness's builds only (test/build.sh): nvdec names this mark ELIDED, and eqcheck takes a
+                // barrier NVK has and raw left out only where it is
+                p.m(NO_OPERATION, 0x0e11de);
 #endif
-        } else {
-#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
-            SWITCH_METAL_DIAGNOSTIC(cb_->counts_.fetchBarriers++);
-#endif
-            if (needed == AttachmentBarrier::Shader) {
-                SWITCH_METAL_DIAGNOSTIC(cb_->counts_.storageBarriers++);
-                tiledCacheDrain(p, d.k_.info());
-                p.m(INVALIDATE_SHADER_CACHES, kFlushData | kInvalidateData);
-                p.m(INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 0);
             } else {
-                fetchBarrier(p);
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+                SWITCH_METAL_DIAGNOSTIC(cb_->counts_.fetchBarriers++);
+#endif
+                if (needed == AttachmentBarrier::Shader) {
+                    SWITCH_METAL_DIAGNOSTIC(cb_->counts_.storageBarriers++);
+                    tiledCacheDrain(p, d.k_.info());
+                    p.m(INVALIDATE_SHADER_CACHES, kFlushData | kInvalidateData);
+                    p.m(INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 0);
+                } else {
+                    fetchBarrier(p);
+                }
+                attachmentWrites_.synchronized(needed);
+                written_.clear();
             }
-            attachmentWrites_.synchronized(needed);
-            written_.clear();
         }
+        const uint32_t drawCount = indexed ? drawIndexCount_ : count;
+        written_.setLastNonOverlappingQuad(
+            !fetchedCompressed && fetchesOwnColor(pl->fetchBits, pl->writeBits, pl->storageBits) &&
+            !indirectGeometry_ && !amplifies() && raster_.fill == 0 && (!pl->viewportIndex || views_.viewports <= 1) &&
+            (primitive == 3 || primitive == 4) && drawCount >= (primitive == 3 ? 6u : 4u) &&
+            drawCount <= WrittenRegion::kMaxVertices &&
+            WrittenRegion::nonOverlappingQuads(*geometryAnalysis, primitive == 3));
     }
-    const uint32_t drawCount = indexed ? drawIndexCount_ : count;
-    written_.setLastNonOverlappingQuad(
-        !fetchedCompressed && fetchesOwnColor(pl->fetchBits, pl->writeBits, pl->storageBits) && !indirectGeometry_ &&
-        !amplifies() && raster_.fill == 0 && (!pl->viewportIndex || views_.viewports <= 1) &&
-        (primitive == 3 || primitive == 4) && drawCount >= (primitive == 3 ? 6u : 4u) &&
-        drawCount <= WrittenRegion::kMaxVertices &&
-        WrittenRegion::nonOverlappingQuads(*geometryAnalysis, primitive == 3));
     SWITCH_METAL_ENCODE_END(barrierSpan);
     SWITCH_METAL_DIAGNOSTIC(cb_->counts_.interlockDraws += pl->storageBits != 0);
     SWITCH_METAL_DIAGNOSTIC(cb_->counts_.rasterOrderedDraws += pl->rec && (pl->rec->flags & PipelineRasterOrdered));
@@ -1127,11 +1181,8 @@ void RenderEncoder::fetchBarrier(Push &p)
         break;
     }
 #endif
-    if (passHasVolatileColor_) {
-        kit(p, switch_gm20b_pixel_shader_barrier_sysmem);
-        return;
-    }
-    kit(p, switch_gm20b_pixel_shader_barrier);
+    p.m(PIXEL_SHADER_BARRIER, passHasVolatileColor_ ? 1u : 0u);
+    p.m(INVALIDATE_TEXTURE_DATA_CACHE_PIXEL_ORDERED, 0);
 }
 
 #if SWITCH_METAL_DIAGNOSTICS

@@ -19,6 +19,8 @@ static uint64_t hostNowNs()
 
 uint64_t RenderEncoder::drawUnits(uint32_t instances) const
 {
+    if (__builtin_expect(instances == 1 && emitted_->samplePasses == 1, 1))
+        return drawPixels_;
     return laneWork(laneWork(drawPixels_, instances), emitted_->samplePasses);
 }
 

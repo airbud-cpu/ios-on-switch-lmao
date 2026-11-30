@@ -22,6 +22,23 @@ struct NativePlanSink {
     {
         SWITCH_METAL_ENCODE_SPAN(Apply);
         SWITCH_METAL_ENCODE_COUNT(Applied);
+        if (__builtin_expect(binding.source == gm20b::BufferBinding::Source::Bytes && stage != 3, 1)) {
+            if (stage == 1)
+                render->setVertexStride(slot, binding.stride);
+            SWITCH_METAL_ENCODE_SPAN(Uniforms);
+            const gm20b::Buffer &chunk = bytesChunks[binding.chunk];
+            if (__builtin_expect(!chunk.wc, 0))
+                commands.clean(chunk.cpu + binding.offset, std::max<uint32_t>((binding.length + 255) & ~255u, 256));
+            const uint8_t *cpu = binding.shadow ? shadowData + binding.shadow - 1
+                                                : (stage == 1 && chunk.wc ? nullptr : chunk.cpu + binding.offset);
+            if (__builtin_expect(!namedBytesChunk || *namedBytesChunk != binding.chunk, 0)) {
+                commands.use(chunk, false);
+                if (namedBytesChunk)
+                    *namedBytesChunk = binding.chunk;
+            }
+            render->setNamedBytesFast(int(stage), slot, chunk.va + binding.offset, binding.length, cpu, chunk.va);
+            return;
+        }
         if (stage == 3)
             compute->setBufferStride(slot, binding.stride);
         else if (stage == 1)
@@ -42,18 +59,7 @@ struct NativePlanSink {
             const gm20b::Buffer &chunk = bytesChunks[binding.chunk];
             if (!chunk.wc)
                 commands.clean(chunk.cpu + binding.offset, std::max<uint32_t>((binding.length + 255) & ~255u, 256));
-            if (stage == 3) {
-                compute->setBytesAt(slot, chunk.va + binding.offset, binding.length, &chunk);
-            } else {
-                const uint8_t *cpu = binding.shadow ? shadowData + binding.shadow - 1
-                                                    : (stage == 1 && chunk.wc ? nullptr : chunk.cpu + binding.offset);
-                if (!namedBytesChunk || *namedBytesChunk != binding.chunk) {
-                    commands.use(chunk, false);
-                    if (namedBytesChunk)
-                        *namedBytesChunk = binding.chunk;
-                }
-                render->setNamedBytesAt(int(stage), slot, chunk.va + binding.offset, binding.length, cpu, chunk.va);
-            }
+            compute->setBytesAt(slot, chunk.va + binding.offset, binding.length, &chunk);
             return;
         }
         __unsafe_unretained SwitchMetalBuffer *object = (__bridge SwitchMetalBuffer *)binding.object;

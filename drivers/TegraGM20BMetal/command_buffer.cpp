@@ -38,6 +38,45 @@ void Device::growRing(Ring &r, uint64_t most)
     r.inflight.clear();
 }
 
+void Device::shrinkIdleRings()
+{
+    if (!channel_.load(std::memory_order_relaxed))
+        return;
+    learnCompleted();
+    for (auto it = grownOut_.begin(); it != grownOut_.end();)
+        if (it->unused(channelGeneration(), [this](uint32_t seqno) {
+                return done(seqno);
+            })) {
+            k_.free(it->bo);
+            it = grownOut_.erase(it);
+        } else {
+            ++it;
+        }
+    if (!movedPlain_.empty())
+        freeMovedPlain();
+    if (role_ != Role::Client)
+        return;
+    auto shrink = [&](Ring &r, uint64_t baseline, uint32_t access) {
+        if (!r.bo.handle || r.bo.bytes <= baseline || !r.outgrown.empty())
+            return;
+        while (!r.inflight.empty() && r.inflight.front().submitted && done(r.inflight.front().seqno))
+            r.inflight.pop_front();
+        if (!r.inflight.empty())
+            return;
+        Bo smaller;
+        if (!k_.allocControl(baseline, smaller, ControlUse::Ring))
+            return;
+        set_.add(k_, smaller, access);
+        k_.free(r.bo);
+        r.bo = smaller;
+        r.head = r.since = 0;
+        r.clear = smaller.bytes;
+        r.waited = false;
+    };
+    shrink(push_, sizes_.push, TegraGM20BSurfaceRead);
+    shrink(upload_, sizes_.upload, TegraGM20BSurfaceWrite);
+}
+
 void Device::reapAtBegin()
 {
     if (!trimmedPending_.load(std::memory_order_acquire) && !nativeStale_.load(std::memory_order_acquire) &&

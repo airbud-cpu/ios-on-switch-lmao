@@ -76,4 +76,79 @@ TEST(GM20BFacadeFreshBuffer, APrivateBufferOnADirtySpanIsFilledBeforeItsFirstUse
     switch_ios::test::ExpectPassesInFreshProcess(aPrivateBufferOnADirtySpanIsFilledBeforeItsFirstUse);
 }
 
+void fullTextureReplaceRegionDiscardsFreshWithoutFillBlit()
+{
+    const std::string pack = harness::writePack(harness::packKey(MTLPixelFormatBGRA8Unorm));
+    id<MTLDevice> device = harness::open(pack);
+    ASSERT_NE(device, nil);
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:32
+                                                                                 height:32
+                                                                              mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageShaderRead;
+
+    // Prime the 3D channel so context initialization is not counted in job deltas below.
+    id<MTLBuffer> primeBuf = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> prime = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> pb = [prime blitCommandEncoder];
+    [pb fillBuffer:primeBuf range:NSMakeRange(0, 64) value:0];
+    [pb endEncoding];
+    commitAndWait(prime);
+
+    id<MTLTexture> fullTex = [device newTextureWithDescriptor:td];
+    ASSERT_NE(fullTex, nil);
+    std::vector<uint8_t> pixels(32 * 32 * 4, 0x5a);
+    const size_t jobsBeforeFull = [&] {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        return kernel_model::model.jobs.size();
+    }();
+    const uint64_t filledBefore = filled(device, @"filled");
+    [fullTex replaceRegion:MTLRegionMake2D(0, 0, 32, 32) mipmapLevel:0 withBytes:pixels.data() bytesPerRow:32 * 4];
+    const size_t jobsAfterFull = [&] {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        return kernel_model::model.jobs.size();
+    }();
+    const size_t fullJobs = jobsAfterFull - jobsBeforeFull;
+
+    id<MTLTexture> partialTex = [device newTextureWithDescriptor:td];
+    ASSERT_NE(partialTex, nil);
+    const size_t jobsBeforePartial = [&] {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        return kernel_model::model.jobs.size();
+    }();
+    [partialTex replaceRegion:MTLRegionMake2D(0, 0, 16, 16) mipmapLevel:0 withBytes:pixels.data() bytesPerRow:16 * 4];
+    const size_t jobsAfterPartial = [&] {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        return kernel_model::model.jobs.size();
+    }();
+    const size_t partialJobs = jobsAfterPartial - jobsBeforePartial;
+    // Partial overwrite submits one extra synchronous fresh-fill job ahead of transferTexture; full overwrite discards
+    // fresh instead.
+    EXPECT_EQ(partialJobs, fullJobs + 1u);
+
+    id<MTLBuffer> out = [device newBufferWithLength:32 * 32 * 4 options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+    [b copyFromTexture:fullTex
+                     sourceSlice:0
+                     sourceLevel:0
+                    sourceOrigin:MTLOriginMake(0, 0, 0)
+                      sourceSize:MTLSizeMake(32, 32, 1)
+                        toBuffer:out
+               destinationOffset:0
+          destinationBytesPerRow:32 * 4
+        destinationBytesPerImage:32 * 32 * 4];
+    [b endEncoding];
+    commitAndWait(cb);
+    EXPECT_EQ(filled(device, @"filled"), filledBefore);
+}
+
+TEST(GM20BFacadeFreshBuffer, FullTextureReplaceRegionDiscardsFreshWithoutFillBlit)
+{
+    switch_ios::test::ExpectPassesInFreshProcess(fullTextureReplaceRegionDiscardsFreshWithoutFillBlit);
+}
+
 }  // namespace
