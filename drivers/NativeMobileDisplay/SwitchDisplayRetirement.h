@@ -42,19 +42,23 @@ public:
     {
         if (!count)
             return 0;
-        const uint64_t highest = entries[count - 1].sequence;
-        if (oldestPending && oldestPending <= highest)
+        unsigned ready = 0;
+        while (ready < count && (!oldestPending || entries[ready].sequence < oldestPending))
+            ++ready;
+        if (!ready)
             return 0;
         uint64_t stamp = lastShownAt;
-        for (unsigned i = 0; i < count; ++i) {
+        for (unsigned i = 0; i < ready; ++i) {
             if (entries[i].shownAt > stamp)
                 stamp = entries[i].shownAt;
             out[i] = {entries[i].sequence, stamp};
         }
-        const unsigned ready = count;
-        retired = highest;
+        retired = entries[ready - 1].sequence;
         lastShownAt = stamp;
-        count = 0;
+        const unsigned remain = count - ready;
+        for (unsigned i = 0; i < remain; ++i)
+            entries[i] = entries[ready + i];
+        count = remain;
         return ready;
     }
 

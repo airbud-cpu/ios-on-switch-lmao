@@ -147,7 +147,11 @@ host_test(
         "switch_relbuf_info_test.cpp",
         "//drivers/NativeMobileDisplay:SwitchRelbufInfo.h",
     ],
-    data = ["//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp"],
+    data = [
+        "//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp",
+        "//drivers/NativeMobileDisplay:SwitchCompletionFlipDisplay.h",
+        "//drivers/NativeMobileDisplay:SwitchRetireDisplay.h",
+    ],
 )
 
 host_test(
@@ -157,7 +161,10 @@ host_test(
         "//drivers/NativeMobileDisplay:SwitchAsyncPresent.h",
         "//drivers/NativeMobileDisplay:SwitchRelbufInfo.h",
     ],
-    data = ["//drivers/NativeMobileDisplay:SwitchLandscapeRunDisplay.h"],
+    data = [
+        "//drivers/NativeMobileDisplay:SwitchAsyncPresentDisplay.h",
+        "//drivers/NativeMobileDisplay:SwitchLandscapeRunDisplay.h",
+    ],
 )
 
 host_test(
@@ -168,7 +175,10 @@ host_test(
         "//drivers/NativeMobileDisplay:SwitchRelbufInfo.h",
     ],
     copts = ["-fsanitize=thread"],
-    data = ["//drivers/NativeMobileDisplay:SwitchLandscapeRunDisplay.h"],
+    data = [
+        "//drivers/NativeMobileDisplay:SwitchAsyncPresentDisplay.h",
+        "//drivers/NativeMobileDisplay:SwitchLandscapeRunDisplay.h",
+    ],
     linkopts = ["-fsanitize=thread"],
     sanitize = False,
 )

@@ -4314,9 +4314,14 @@ public:
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
         noteSurface(surface, memory);
 #endif
-        if (asyncPresentReady() && !gpuBypass && (direct || gpuCopy) &&
-            queueAsyncPrepare(request, surface, memory, sourceStride, allocation, width, height, direct, gpuCopy,
-                              gpuBypass, kickAt, true))
+        bool directAvailable = direct;
+        if (directAvailable && !gpuBypass &&
+            tryWarmDirectPresent(request, surface, memory, sourceStride, allocation, width, height, kickAt,
+                                 directAvailable))
+            return;
+        if (asyncPresentReady() && !gpuBypass && (directAvailable || gpuCopy) &&
+            queueAsyncPrepare(request, surface, memory, sourceStride, allocation, width, height, directAvailable,
+                              gpuCopy, gpuBypass, kickAt, true))
             return;
         const addr64_t firstPa = directFirstPa(memory);
         const int blockLog2 = surfaceBlockLog2Pa(firstPa);
@@ -5225,7 +5230,7 @@ public:
     }
 
     // Hands the pending head to the unchanged family's completion. Leaves transferred alone: the callers decide when the next frame may go.
-    bool retireSwap(const OriginalLegacySwapRequest *request, bool force)
+    bool retireSwap(const OriginalLegacySwapRequest *request, bool force, uint64_t shownAt = 0)
     {
         if (!activateOnlyPendingSwap(request))
             return false;
@@ -5242,7 +5247,9 @@ public:
         native_legacy_retirement_observed(this);
 #if SWITCH_IPSW_KIND_24B119
         if (primary && retiredId)
-            notifyRelbufInfo(retiredId, relbufShownAt ? relbufShownAt : mach_absolute_time());
+            notifyRelbufInfo(retiredId, shownAt ? shownAt : mach_absolute_time());
+#else
+        (void)shownAt;
 #endif
         if (stats) {
             const uint64_t now = mach_absolute_time();
@@ -5336,16 +5343,37 @@ public:
         frameInfo->tickets.take(request, seqOf(request));
     }
 
+#if SWITCH_IPSW_KIND_24B119
+    // Active scanout starts after DC A's vertical blanking; stamping Presentation_time 650 us past FRAME_END keeps
+    // relbuf_info (stamped at FRAME_END) inside QuartzCore's 750 us relbuf margin and 1500 us future frame-info bound
+    // so CADisplayTimer wakes at T_pres - 500 us after vblankTick delivers relbuf_info and avoids 2-frame latch-up.
+    static constexpr uint64_t kPresentationLeadUs = 650;
+    static inline uint64_t presentationLeadTicksCache = 0;
+
+    static uint64_t presentationLeadTicks()
+    {
+        uint64_t ticks = __atomic_load_n(&presentationLeadTicksCache, __ATOMIC_RELAXED);
+        if (!ticks) {
+            nanoseconds_to_absolutetime(kPresentationLeadUs * 1000ULL, &ticks);
+            __atomic_store_n(&presentationLeadTicksCache, ticks, __ATOMIC_RELAXED);
+        }
+        return ticks;
+    }
+#else
+    static constexpr uint64_t presentationLeadTicks()
+    {
+        return 0;
+    }
+#endif
+
     // Under the gate (the family's frameInfo_notify takes it again, recursively): each frame-info client's entry for the swap
     // taken as seq, on screen from shownAt (mach_absolute_time).
     void frameShown(uint64_t seq, uint64_t shownAt)
     {
-#if SWITCH_IPSW_KIND_24B119
-        relbufShownAt = shownAt;
-#endif
+        const uint64_t presentedAt = shownAt + presentationLeadTicks();
         const uint64_t nowAbsolute = mach_absolute_time();
         const uint64_t nowContinuous = mach_continuous_time();
-        const uint64_t continuous = switch_frame_info::continuousTime(shownAt, nowAbsolute, nowContinuous);
+        const uint64_t continuous = switch_frame_info::continuousTime(presentedAt, nowAbsolute, nowContinuous);
 #if SWITCH_FRAME_TIMELINE
         bool first = false;
         const auto ticket = frameInfo->tickets.shown(seq, continuous, vsyncInterval / 2, &first);
@@ -5429,12 +5457,13 @@ public:
     // Under the gate, in the kick: the swap's surface into its slot, and a fence-only GPU present for it; its completion flips
     // window A to the slot (finishGpuCopy). False: the copy path takes it.
     bool offerDirect(const OriginalLegacySwapRequest *request, OSObject *surface, IOMemoryDescriptor *memory,
-                     uint64_t stride, uint64_t allocation, uint32_t width, uint32_t height, bool tiled, uint64_t kickAt)
+                     uint64_t stride, uint64_t allocation, uint32_t width, uint32_t height, bool tiled, uint64_t kickAt,
+                     bool allowMap = true, bool *mapNeeded = nullptr)
     {
         if (!gpuCopy || !gpuDoneSource)
             return false;
         int snapError = 0;
-        const int entry = directSlotFor(surface, memory, stride, allocation, tiled, &snapError);
+        const int entry = directSlotFor(surface, memory, stride, allocation, tiled, &snapError, allowMap, mapNeeded);
         if (entry == kNoBuffer) {
             if (sourceUnshown(snapError, request, "direct")) {
                 noteTaken(request, kickAt);
@@ -5971,7 +6000,6 @@ public:
     // notifyRelbufInfo runs lock-free under the display gate inside retireSwap().
     static inline IOLock *relbufWriterLock = nullptr;
     static inline switch_relbuf_info::Table<IOUserClient *, mach_port_t, task_t> relbufClients = {};
-    static inline uint64_t relbufShownAt = 0;
 
     static constexpr unsigned kFreeSlot = 14, kRegisterPort64Slot = 169, kClientCloseSlot = 172,
                               kRegisterPort32Slot = 175;

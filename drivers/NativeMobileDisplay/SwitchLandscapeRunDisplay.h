@@ -218,8 +218,11 @@ static bool landscapeRunHoldsCopy()
 void landscapeRunFrameEnd()
 {
     LandscapeRunState &s = landscapeRun;
-    if (const uint32_t portrait = __atomic_load_n(&s.portraitFrames, __ATOMIC_RELAXED))
+    if (const uint32_t portrait = __atomic_load_n(&s.portraitFrames, __ATOMIC_RELAXED)) {
         __atomic_store_n(&s.portraitFrames, portrait - 1, __ATOMIC_RELAXED);
+        if (portrait == 1 && !landscapeOn())
+            s.reevaluate = true;
+    }
     if (const uint32_t copy = __atomic_load_n(&s.copyFrames, __ATOMIC_RELAXED))
         __atomic_store_n(&s.copyFrames, copy - 1, __ATOMIC_RELAXED);
     if (!landscapeRunSampling())

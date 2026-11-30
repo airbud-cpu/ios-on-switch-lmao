@@ -385,15 +385,9 @@ void retireLatchedThrough(uint64_t seq, uint64_t shownAt = 0)
 {
     if (!latchRetire || !seq)
         return;
-#if SWITCH_IPSW_KIND_24B119
-    if (shownAt)
-        relbufShownAt = shownAt;
-#else
-    (void)shownAt;
-#endif
     for (const OriginalLegacySwapRequest *head = pendingSwapRequest(); head; head = pendingSwapRequest()) {
         const uint64_t at = seqOf(head);
-        if (!at || at > seq || !retireSwap(head, true))
+        if (!at || at > seq || !retireSwap(head, true, shownAt))
             break;
     }
 }

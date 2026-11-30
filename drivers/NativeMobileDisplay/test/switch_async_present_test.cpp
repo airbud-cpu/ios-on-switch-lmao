@@ -227,4 +227,25 @@ TEST(LandscapeRunSource, ReevaluatesModeOnStartAndFrameEndWhenVideoIsPaused)
     EXPECT_TRUE(reeval.has("planeLandscapeDecide(roles, width, height, d)"));
 }
 
+TEST(AsyncPresentDisplaySource, WarmFastPathAndFailureCancelHoldInvariants)
+{
+    const std::string asyncSrc = SourceText("../SwitchAsyncPresentDisplay.h");
+    const CodeText warm = Block(asyncSrc, "bool tryWarmDirectPresent(");
+    EXPECT_TRUE(warm.has("slotWorkerPending"));
+    EXPECT_TRUE(warm.has("warmDirectSlot("));
+    EXPECT_TRUE(warm.has("offerDirect(request, surface, memory, stride, allocation, width, height, tiled, kickAt, false, "
+                         "&mapNeeded)"));
+    const CodeText failed = Block(asyncSrc, "void handleAsyncOfferFailed(");
+    EXPECT_TRUE(failed.before("untakeOffer(request);", "cancelAsyncPreparing();"));
+    const CodeText dispatch = Block(asyncSrc, "bool dispatchPreparedResult()");
+    EXPECT_TRUE(dispatch.has("res.directVisible || directSlotVisible(res.directEntry)"));
+    EXPECT_TRUE(dispatch.has("pipelined && asyncPresent->preparedResult.directAllowed"));
+    const CodeText pipeline = Block(asyncSrc, "void tryPipelineNextSwap()");
+    EXPECT_TRUE(pipeline.has("warmDirectSlot("));
+    EXPECT_TRUE(pipeline.has("pinnedDirectSlot("));
+    const CodeText idleRelease = Block(asyncSrc, "void scheduleIdleDirectReadRelease()");
+    EXPECT_TRUE(idleRelease.before("publishDirectSlotPins();", "releaseIdleDirectReadsWorker();"));
+    EXPECT_TRUE(idleRelease.has("slotWorkerPending"));
+}
+
 }  // namespace

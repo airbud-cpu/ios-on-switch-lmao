@@ -329,7 +329,7 @@ struct Display {
         ++taken;
     }
 
-    bool retireSwap(const OriginalLegacySwapRequest *, bool)
+    bool retireSwap(const OriginalLegacySwapRequest *, bool, uint64_t = 0)
     {
         ++retired;
         return true;

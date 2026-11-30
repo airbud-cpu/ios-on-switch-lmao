@@ -146,8 +146,14 @@ TEST(SwitchRelbufInfoSource, WiredUnder24B119AndNotifiesLockFreeOffWorkLoop)
     EXPECT_TRUE(CodeText(display).has("setProperty(\"SupportRelbufInfoCb\", 1ULL, 32);"));
     EXPECT_FALSE(CodeText(display).has("relbufLoop"));
     EXPECT_FALSE(CodeText(display).has("relbufLock"));
-    const CodeText retire = Block(display, "bool retireSwap(const OriginalLegacySwapRequest *request, bool force)");
+    const CodeText retire =
+        Block(display, "bool retireSwap(const OriginalLegacySwapRequest *request, bool force, uint64_t shownAt = 0)");
     EXPECT_TRUE(retire.before("IOMobileFramebufferLegacy::completeCurrentSwap();", "notifyRelbufInfo(retiredId,"));
+    EXPECT_TRUE(retire.has("notifyRelbufInfo(retiredId, shownAt ? shownAt : mach_absolute_time());"));
+    EXPECT_FALSE(CodeText(display).has("relbufShownAt"));
+    const CodeText frameShown = Block(display, "void frameShown(uint64_t seq, uint64_t shownAt)");
+    EXPECT_TRUE(frameShown.has("const uint64_t presentedAt = shownAt + presentationLeadTicks();"));
+    EXPECT_TRUE(CodeText(display).has("static constexpr uint64_t kPresentationLeadUs = 650;"));
     const CodeText notify = Block(display, "static void notifyRelbufInfo(uint32_t retiredId, uint64_t shownAt)");
     EXPECT_TRUE(notify.has("relbufClients.anyReady()"));
     EXPECT_TRUE(notify.has("sendAsyncResult64WithOptions("));
@@ -169,8 +175,12 @@ TEST(SwitchRelbufInfoSource, WiredUnder24B119AndNotifiesLockFreeOffWorkLoop)
     EXPECT_TRUE(shared.has("slot.table[kRegisterPort64Slot] = reinterpret_cast<uintptr_t>(&relbufRegisterPort64);"));
     EXPECT_TRUE(shared.has("slot.table[kClientCloseSlot] = reinterpret_cast<uintptr_t>(&relbufClientClose);"));
     EXPECT_TRUE(shared.has("slot.table[kFreeSlot] = reinterpret_cast<uintptr_t>(&relbufClientFree);"));
-    const CodeText kick = Block(display, "void kickOnce()");
-    EXPECT_FALSE(kick.has("relbufShownAt = 0;"));
+    const CodeText retireThrough =
+        Block(SourceText("../SwitchRetireDisplay.h"), "void retireThrough(uint64_t seq, uint64_t shownAt)");
+    EXPECT_TRUE(retireThrough.has("retireSwap(head, true, retireAt)"));
+    const CodeText retireLatched =
+        Block(SourceText("../SwitchCompletionFlipDisplay.h"), "void retireLatchedThrough(uint64_t seq, uint64_t shownAt = 0)");
+    EXPECT_TRUE(retireLatched.has("retireSwap(head, true, shownAt)"));
 }
 
 }  // namespace

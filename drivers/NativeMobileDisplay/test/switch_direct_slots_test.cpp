@@ -552,3 +552,47 @@ TEST_F(DirectSlots, EvictionAndDropFlushSmmuBeforeUnpinningPages)
     EXPECT_LT(dropUnmap, dropFlush);
     EXPECT_LT(dropFlush, dropComplete);
 }
+
+TEST_F(DirectSlots, IdleSlotWithStaleReadReplacesSnapshotWithoutFallback)
+{
+    ASSERT_EQ(offer(), 3);
+    EXPECT_EQ(leases, 1u);
+    // Slot 0 is NOT pinned (ring does not hold it), yet releaseIdleDirectReads() has not run yet.
+    // A newer content_generation on the same surface must replace the stale idle read in place instead of failing.
+    next.allocation.content_generation = 2;
+    ASSERT_EQ(offer(), 3);
+    EXPECT_EQ(leases, 1u);
+    EXPECT_EQ(display->slots[0].read->allocation.content_generation, 2u);
+    EXPECT_EQ(display->probeDomain.maps, 1u);
+    EXPECT_EQ(display->probeDomain.unmaps, 0u);
+}
+
+TEST_F(DirectSlots, DisallowingMapHitsWarmSlotAndReportsMissWithoutMapping)
+{
+    int snapError = 0;
+    bool mapNeeded = false;
+    EXPECT_EQ(display->directSlotFor(&surface, &memory, 256, 16384, false, &snapError, false, &mapNeeded), -1);
+    EXPECT_EQ(snapError, 0);
+    EXPECT_TRUE(mapNeeded);
+    EXPECT_EQ(display->probeDomain.maps, 0u);
+    EXPECT_EQ(memory.prepareCalls, 0u);
+    EXPECT_EQ(leases, 0u);
+
+    ASSERT_EQ(offer(), 3);
+    EXPECT_EQ(display->probeDomain.maps, 1u);
+    const unsigned preparesAfterMap = memory.prepareCalls;
+
+    mapNeeded = false;
+    next.allocation.content_generation = 2;
+    EXPECT_EQ(display->directSlotFor(&surface, &memory, 256, 16384, false, &snapError, false, &mapNeeded), 3);
+    EXPECT_FALSE(mapNeeded);
+    EXPECT_EQ(display->probeDomain.maps, 1u);
+    EXPECT_EQ(memory.prepareCalls, preparesAfterMap);
+
+    // Allocation growth requires a remap; allowMap=false reports mapNeeded without touching the SMMU domain.
+    next.allocation.allocation_generation = 2;
+    EXPECT_EQ(display->directSlotFor(&surface, &memory, 256, 16384, false, &snapError, false, &mapNeeded), -1);
+    EXPECT_TRUE(mapNeeded);
+    EXPECT_EQ(display->probeDomain.maps, 1u);
+    EXPECT_EQ(memory.prepareCalls, preparesAfterMap);
+}

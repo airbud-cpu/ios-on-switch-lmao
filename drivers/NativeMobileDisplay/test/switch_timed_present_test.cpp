@@ -99,11 +99,18 @@ TEST(TimedPresent, FirstUnmaskedFrameEndResyncsExtrapolatedPhaseSmoothly)
     EXPECT_EQ(decide(tick + 3 * kPeriod, at(realFrameEnd + 2000, 0, realFrameEnd)), Decision::Early);
 }
 
-// A frame end the filter stamped after the clock was read is taken as now, not as a lost phase.
+// A frame end the filter stamped after the clock was read (or a 650 us active-scanout phase lead) keeps the period grid.
 TEST(TimedPresent, AFrameEndNewerThanNowIsNow)
 {
     const uint64_t now = kFrameEnd + 3 * kPeriod + 12000;
     EXPECT_EQ(decide(now + 2 * kPeriod, at(now, 0, now + 40, now - 200)), Decision::Early);
+    const uint64_t phaseLead = 650;
+    const uint64_t fe = kFrameEnd + 4 * kPeriod;
+    const uint64_t phaseBase = fe + phaseLead;
+    // Inside the vertical blanking window (fe + 200 us < phaseBase): next active scanout is phaseBase + kPeriod.
+    EXPECT_EQ(decide(phaseBase + kPeriod, at(fe + 200, 0, phaseBase, fe + 100)), Decision::Due);
+    EXPECT_EQ(decide(phaseBase + 2 * kPeriod, at(fe + 200, 0, phaseBase, fe + 100)), Decision::Early);
+    EXPECT_EQ(decide(phaseBase + 2 * kPeriod - kPeriod / 8, at(fe + 200, 0, phaseBase, fe + 100)), Decision::Due);
 }
 
 // Extrapolation holds up to kMaxPhaseAgePeriods and falls back to NeedsPhase past it (and inside the small boundary

@@ -3,7 +3,7 @@
 // kNoBuffer when every slot is in use or the pages cannot be had. A surface a slot already holds is snapshotted through
 // the backing the slot holds scanned, not looked up in the IOSurface cache again (its lock, every swap).
 int directSlotFor(OSObject *surface, IOMemoryDescriptor *memory, uint64_t stride, uint64_t allocation, bool tiled,
-                  int *snapshotError = nullptr
+                  int *snapshotError = nullptr, bool allowMap = true, bool *mapNeeded = nullptr
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
                   ,
                   switch_gpu_scanout_look *lookOut = nullptr
@@ -12,6 +12,8 @@ int directSlotFor(OSObject *surface, IOMemoryDescriptor *memory, uint64_t stride
 {
     if (snapshotError)
         *snapshotError = 0;
+    if (mapNeeded)
+        *mapNeeded = false;
     SwitchNativeScanout snapshot = {};
     switch_gpu_backing *held = nullptr;
     for (unsigned k = 0; k < kSlots && !held; ++k) {
@@ -45,10 +47,17 @@ int directSlotFor(OSObject *surface, IOMemoryDescriptor *memory, uint64_t stride
             if (slot.read && slot.read->lease) {
                 if (slot.read->allocation.content_generation != snapshot.allocation.content_generation ||
                     (snapshot.promiseCount && !switch_native_scanout_same_promises(*slot.read, snapshot))) {
+                    if (!directSlotPinned(k)) {
+                        switch_native_scanout_release(slot.read);
+                        *slot.read = snapshot;
+                        tookSnapshot = true;
+                    } else {
+                        switch_native_scanout_release(&snapshot);
+                        return kNoBuffer;
+                    }
+                } else {
                     switch_native_scanout_release(&snapshot);
-                    return kNoBuffer;
                 }
-                switch_native_scanout_release(&snapshot);
             } else {
                 *slot.read = snapshot;
                 tookSnapshot = true;
@@ -70,6 +79,12 @@ int directSlotFor(OSObject *surface, IOMemoryDescriptor *memory, uint64_t stride
         }
         if (!directSlotPinned(k) && (victim < 0 || slots[k].used < slots[victim].used))
             victim = static_cast<int>(k);
+    }
+    if (!allowMap) {
+        if (mapNeeded)
+            *mapNeeded = true;
+        switch_native_scanout_release(&snapshot);
+        return kNoBuffer;
     }
     if (victim < 0) {
         switch_native_scanout_release(&snapshot);

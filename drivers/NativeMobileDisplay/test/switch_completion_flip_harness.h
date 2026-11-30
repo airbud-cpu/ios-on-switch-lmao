@@ -696,7 +696,7 @@ struct Display : OSObject {
         return swaps.empty() ? nullptr : &swaps.front();
     }
 
-    bool retireSwap(const OriginalLegacySwapRequest *request, bool)
+    bool retireSwap(const OriginalLegacySwapRequest *request, bool, uint64_t = 0)
     {
         if (request != pendingSwapRequest())
             throw std::runtime_error("a retirement out of order");

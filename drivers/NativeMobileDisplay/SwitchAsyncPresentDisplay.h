@@ -73,6 +73,7 @@ struct AsyncPresentState {
     bool stopping = false;
     uint64_t activeGeneration = 1;
     uint32_t directSlotPinnedMask = 0;
+    uint32_t slotWorkerPending = 0;
     bool directSlotReleaseWanted = false;
     IOWorkLoop *workerLoop = nullptr;
     IOInterruptEventSource *workerSource = nullptr;
@@ -244,6 +245,7 @@ void stopPresentWorker()
             OSSafeReleaseNULL(dropped.memory);
         }
     }
+    __atomic_store_n(&asyncPresent->slotWorkerPending, 0u, __ATOMIC_RELEASE);
     AsyncPresentResult stale = {};
     while (asyncPresent->fromWorker.pop(stale)) {
         if (stale.kind == AsyncPresentResult::kPrepared)
@@ -273,17 +275,21 @@ static void presentDoneFired(OSObject *owner, IOInterruptEventSource *, int)
 
 void scheduleIdleDirectReadRelease()
 {
-    if (!asyncPresent || !asyncPresent->workerLoop || __atomic_load_n(&asyncPresent->stopping, __ATOMIC_ACQUIRE)) {
+    publishDirectSlotPins();
+    if (!asyncPresent || !asyncPresent->workerLoop || __atomic_load_n(&asyncPresent->stopping, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&asyncPresent->slotWorkerPending, __ATOMIC_ACQUIRE) == 0u) {
         releaseIdleDirectReadsWorker();
         return;
     }
-    publishDirectSlotPins();
     __atomic_store_n(&asyncPresent->directSlotReleaseWanted, true, __ATOMIC_RELEASE);
-    if (!asyncPresentBusy() && asyncPresent->workerSource) {
+    if (asyncPresent->workerSource) {
         AsyncPresentWork wake = {};
         wake.kind = AsyncPresentWork::kReleaseIdle;
+        __atomic_fetch_add(&asyncPresent->slotWorkerPending, 1u, __ATOMIC_RELEASE);
         if (asyncPresent->toWorker.push(wake))
             asyncPresent->workerSource->interruptOccurred(nullptr, nullptr, 0);
+        else
+            __atomic_fetch_sub(&asyncPresent->slotWorkerPending, 1u, __ATOMIC_RELEASE);
     }
 }
 
@@ -298,12 +304,15 @@ void presentWorkerRun()
         if (__atomic_load_n(&asyncPresent->directSlotReleaseWanted, __ATOMIC_ACQUIRE) &&
             __atomic_exchange_n(&asyncPresent->directSlotReleaseWanted, false, __ATOMIC_ACQ_REL))
             releaseIdleDirectReadsWorker();
-        if (work.kind == AsyncPresentWork::kReleaseIdle)
+        if (work.kind == AsyncPresentWork::kReleaseIdle) {
+            __atomic_fetch_sub(&asyncPresent->slotWorkerPending, 1u, __ATOMIC_RELEASE);
             continue;
+        }
         if (__atomic_load_n(&asyncPresent->stopping, __ATOMIC_ACQUIRE)) {
             if (work.kind == AsyncPresentWork::kPrepare) {
                 OSSafeReleaseNULL(work.surface);
                 OSSafeReleaseNULL(work.memory);
+                __atomic_fetch_sub(&asyncPresent->slotWorkerPending, 1u, __ATOMIC_RELEASE);
             } else if (work.kind == AsyncPresentWork::kOffer) {
                 OSSafeReleaseNULL(work.memory);
             }
@@ -357,7 +366,7 @@ void presentWorkerRun()
                 int snapError = 0;
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
                 res.directEntry = directSlotFor(work.surface, work.memory, work.stride, work.allocation, tiled,
-                                                &snapError, &res.look);
+                                                &snapError, true, nullptr, &res.look);
 #else
                 res.directEntry =
                     directSlotFor(work.surface, work.memory, work.stride, work.allocation, tiled, &snapError);
@@ -370,6 +379,7 @@ void presentWorkerRun()
                 }
             }
         }
+        __atomic_fetch_sub(&asyncPresent->slotWorkerPending, 1u, __ATOMIC_RELEASE);
         asyncPresent->fromWorker.push(res);
         if (asyncPresent->gateDoneSource)
             asyncPresent->gateDoneSource->interruptOccurred(nullptr, nullptr, 0);
@@ -434,8 +444,10 @@ void handleAsyncOfferFailed(const AsyncPresentResult &res)
         retireSwapUnshown(request, res.offerIsDirect ? res.offerEntry : kNoBuffer);
         return;
     }
-    if (!alreadyRetired)
+    if (!alreadyRetired) {
         untakeOffer(request);
+        cancelAsyncPreparing();
+    }
     if (offered == kIOReturnCannotLock) {
         (void)deferSource(request, planeShownUi);
         return;
@@ -478,7 +490,9 @@ bool queueAsyncPrepare(const OriginalLegacySwapRequest *request, OSObject *surfa
     work.gpuBypass = bypass;
     surface->retain();
     memory->retain();
+    __atomic_fetch_add(&asyncPresent->slotWorkerPending, 1u, __ATOMIC_RELEASE);
     if (!asyncPresent->toWorker.push(work)) {
+        __atomic_fetch_sub(&asyncPresent->slotWorkerPending, 1u, __ATOMIC_RELEASE);
         surface->release();
         memory->release();
         asyncPresent->pipeline.releasePreparing();
@@ -486,6 +500,60 @@ bool queueAsyncPrepare(const OriginalLegacySwapRequest *request, OSObject *surfa
     }
     asyncPresent->workerSource->interruptOccurred(nullptr, nullptr, 0);
     return true;
+}
+
+bool warmDirectSlot(OSObject *surface, IOMemoryDescriptor *memory, uint64_t stride, uint64_t allocation,
+                    unsigned &slotIndex) const
+{
+    const uint32_t pages = static_cast<uint32_t>((allocation + 4095) / 4096);
+    for (unsigned k = 0; k < kSlots; ++k) {
+        const DirectSlot &s = slots[k];
+        if (s.memory == memory && s.surface == surface && s.stride == stride && s.pages == pages && s.firstPa != 0 &&
+            scanoutHeld[k] != nullptr && !directSlotPinned(k)) {
+            slotIndex = k;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool pinnedDirectSlot(OSObject *surface, IOMemoryDescriptor *memory) const
+{
+    for (unsigned k = 0; k < kSlots; ++k) {
+        if (slots[k].memory == memory && slots[k].surface == surface && directSlotPinned(k))
+            return true;
+    }
+    return false;
+}
+
+// Serves already-mapped direct slots inline on the gate (zero SMMU map/unmap, zero worker hops) while leaving cold
+// SMMU mappings and GPU copies to SwitchDisplayPresent.
+bool tryWarmDirectPresent(const OriginalLegacySwapRequest *request, OSObject *surface, IOMemoryDescriptor *memory,
+                          uint64_t stride, uint64_t allocation, uint32_t width, uint32_t height, uint64_t kickAt,
+                          bool &directAvailable)
+{
+    if (!asyncPresentReady() || asyncPresentBusy() ||
+        __atomic_load_n(&asyncPresent->slotWorkerPending, __ATOMIC_ACQUIRE) != 0u)
+        return false;
+    unsigned k = 0;
+    if (!warmDirectSlot(surface, memory, stride, allocation, k))
+        return false;
+    const addr64_t firstPa = slots[k].firstPa;
+    const int blockLog2 = surfaceBlockLog2Pa(firstPa);
+    const bool tiled = blockLog2 >= 0;
+    if ((tiled && blockLog2 != static_cast<int>(kScanBlockLog2)) || (tiled && surfaceCompressedPa(firstPa)))
+        return false;
+    bool mapNeeded = false;
+    if (offerDirect(request, surface, memory, stride, allocation, width, height, tiled, kickAt, false, &mapNeeded)) {
+        if (transferred)
+            tryPipelineNextSwap();
+        else if (!kickDeferred && latchRetire && firstUntaken())
+            rekick = true;
+        return true;
+    }
+    if (!mapNeeded)
+        directAvailable = false;
+    return false;
 }
 
 // Read-only lookahead for swap N+1 while swap N is in flight: pipelines UI-only direct scanout preparation without
@@ -545,6 +613,11 @@ void tryPipelineNextSwap()
         native_legacy_surface_width(surface) < width || native_legacy_surface_height(surface) < height ||
         !nativeBgra(native_legacy_surface_format(surface), native_legacy_surface_planes(surface)))
         return;
+    if (__atomic_load_n(&asyncPresent->slotWorkerPending, __ATOMIC_ACQUIRE) == 0u) {
+        unsigned warmSlot = 0;
+        if (warmDirectSlot(surface, memory, sourceStride, allocation, warmSlot) || pinnedDirectSlot(surface, memory))
+            return;
+    }
     (void)queueAsyncPrepare(request, surface, memory, sourceStride, allocation, width, height, true, gpuCopy, false,
                             mach_absolute_time(), false);
 }
@@ -602,6 +675,13 @@ bool dispatchPreparedResult()
         kickDeferred = true;
         return true;
     }
+    const bool pipelined = !slot->hasPlaneChange;
+    if (pipelined && asyncPresent->preparedResult.directAllowed && asyncPresent->preparedResult.asScanned &&
+        !asyncPresent->preparedResult.compressed && asyncPresent->preparedResult.directEntry == kNoBuffer &&
+        asyncPresent->preparedResult.snapError == 0) {
+        cancelAsyncPreparing();
+        return false;
+    }
     const bool useDirect = asyncPresent->preparedResult.directAllowed && asyncPresent->preparedResult.asScanned &&
                            !asyncPresent->preparedResult.compressed &&
                            asyncPresent->preparedResult.directEntry != kNoBuffer;
@@ -616,7 +696,6 @@ bool dispatchPreparedResult()
         deferHead(head, "every scan surface is held");
         return true;
     }
-    const bool pipelined = !slot->hasPlaneChange;
     if (pipelined) {
         if (presentNotDue(head))
             return true;
@@ -662,8 +741,9 @@ bool dispatchPreparedResult()
                 return true;
             }
         } else {
+            const bool directVisible = res.directVisible || directSlotVisible(res.directEntry);
             const bool frameVisible =
-                res.directVisible && !planeNextAlsoWritten() && !(planeNextSet && planeFenced(planeNext));
+                directVisible && !planeNextAlsoWritten() && !(planeNextSet && planeFenced(planeNext));
             if (frameVisible &&
                 presentDirectVisiblePrepared(res.request, res.directEntry, res.width, res.height, kickAt)) {
                 asyncPresent->pipeline.completePreparedDirectVisible();
@@ -675,7 +755,7 @@ bool dispatchPreparedResult()
             }
             const bool tiled = res.blockLog2 >= 0;
             const uint32_t watch =
-                (res.slotWatchReady || (planeNextSet && !planeNextAlsoWritten() && res.directVisible))
+                (res.slotWatchReady || (planeNextSet && !planeNextAlsoWritten() && directVisible))
                     ? TEGRA_SCANOUT_COPY_PRODUCER_WATCH
                     : 0u;
             TegraScanoutCopy copy = {};

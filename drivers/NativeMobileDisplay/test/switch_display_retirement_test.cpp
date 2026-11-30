@@ -37,6 +37,7 @@ struct Display {
     std::vector<OriginalLegacySwapRequest> queue;
     std::vector<switch_display::RetiredFrame> shown;
     std::vector<uint64_t> retired;
+    std::vector<uint64_t> retiredAt;
     unsigned kicks = 0;
 
     const PlaneSet &planeSetOf(int id) const
@@ -54,11 +55,12 @@ struct Display {
         return request->sequence;
     }
 
-    bool retireSwap(const OriginalLegacySwapRequest *request, bool)
+    bool retireSwap(const OriginalLegacySwapRequest *request, bool, uint64_t shownAt = 0)
     {
         if (request != pendingSwapRequest())
             return false;
         retired.push_back(request->sequence);
+        retiredAt.push_back(shownAt);
         queue.erase(queue.begin());
         return true;
     }
@@ -241,8 +243,35 @@ TEST(DisplayRetirement, NewerPendingFrameDoesNotDelayEarlierCompletedFrame)
     display.planes[0] = {2, 2};
     display.retireThrough(1, 100);
     EXPECT_EQ(display.retired, (std::vector<uint64_t>{1}));
+    EXPECT_EQ(display.retiredAt, (std::vector<uint64_t>{100}));
     ASSERT_EQ(display.queue.size(), 1u);
     EXPECT_EQ(display.queue[0].sequence, 2u);
+}
+
+TEST(DisplayRetirement, TakeAllDrainsReadyPrefixBeforeOldestPendingAndRetainsRemainder)
+{
+    Display display;
+    display.queue = {{1}, {2}, {3}};
+    display.planeLatch.armed = 0;
+    display.planes[0] = {2, 2};
+    // Seq 3 observed out-of-order while seq 2's overlay is still armed; seq 1 must still drain immediately.
+    display.retireThrough(3, 110);
+    EXPECT_TRUE(display.retired.empty());
+    display.retireThrough(1, 100);
+    EXPECT_EQ(display.retired, (std::vector<uint64_t>{1}));
+    EXPECT_EQ(display.retiredAt, (std::vector<uint64_t>{100}));
+    ASSERT_EQ(display.shown.size(), 1u);
+    EXPECT_EQ(display.shown[0].sequence, 1u);
+    EXPECT_EQ(display.shown[0].shownAt, 100u);
+
+    // Once seq 2 latches, both seq 2 and the retained seq 3 drain in order with their own timestamps.
+    display.planeLatch.armed = -1;
+    display.retireThrough(2, 120);
+    EXPECT_EQ(display.retired, (std::vector<uint64_t>{1, 2, 3}));
+    EXPECT_EQ(display.retiredAt, (std::vector<uint64_t>{100, 120, 120}));
+    ASSERT_EQ(display.shown.size(), 3u);
+    EXPECT_EQ(display.shown[1].sequence, 2u);
+    EXPECT_EQ(display.shown[2].sequence, 3u);
 }
 
 TEST(DisplayRetirement, SupersededAndHeldWindowsRetainTheirResources)
@@ -259,10 +288,12 @@ TEST(DisplayRetirement, SupersededAndHeldWindowsRetainTheirResources)
     EXPECT_TRUE(display.retired.empty());
     display.planeLatch.armed = display.planeLatch.superseded = -1;
     display.retireThrough(2, 110);
-    EXPECT_TRUE(display.retired.empty());
+    EXPECT_EQ(display.retired, (std::vector<uint64_t>{1, 2}));
+    ASSERT_EQ(display.queue.size(), 1u);
+    EXPECT_EQ(display.queue[0].sequence, 3u);
     display.planeHeldSet = false;
     display.retireThrough(3, 120);
-    EXPECT_EQ(display.retired.size(), 3u);
+    EXPECT_EQ(display.retired, (std::vector<uint64_t>{1, 2, 3}));
 }
 
 TEST(DisplayRetirement, PendingProducerFenceCannotBeRetiredByAnotherWindow)

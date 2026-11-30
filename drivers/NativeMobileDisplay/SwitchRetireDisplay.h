@@ -63,10 +63,11 @@ void observeLatchedSeq(uint64_t seq, uint64_t shownAt)
 
 void retireThrough(uint64_t seq, uint64_t shownAt)
 {
+    switch_display::RetiredFrame ready[switch_display::Retirement::kMaxPending];
+    unsigned count = 0;
     if (latchRetire) {
         scanoutRetirement.observe(seq, shownAt);
-        switch_display::RetiredFrame ready[switch_display::Retirement::kMaxPending];
-        const unsigned count = scanoutRetirement.takeAll(oldestPendingFrame(), ready);
+        count = scanoutRetirement.takeAll(oldestPendingFrame(), ready);
         if (!count)
             return;
         for (unsigned i = 0; i + 1 < count; ++i)
@@ -78,11 +79,15 @@ void retireThrough(uint64_t seq, uint64_t shownAt)
     if (!latchRetire || !seq)
         return;
     bool retired = false;
+    unsigned ri = 0;
     for (const OriginalLegacySwapRequest *head = pendingSwapRequest(); head; head = pendingSwapRequest()) {
         const uint64_t at = seqOf(head);
         if (!at || at > seq || (gpuScanout && head == gpuRequest))
             break;
-        if (!retireSwap(head, true))
+        while (ri + 1 < count && ready[ri].sequence < at)
+            ++ri;
+        const uint64_t retireAt = ri < count ? ready[ri].shownAt : shownAt;
+        if (!retireSwap(head, true, retireAt))
             break;
         retired = true;
     }
