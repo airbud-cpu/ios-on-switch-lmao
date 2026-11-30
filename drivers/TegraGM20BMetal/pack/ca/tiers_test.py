@@ -41,10 +41,10 @@ class _LaunchSetBase(unittest.TestCase):
                 cls.names = f.read().split()
         cls.tiers = make_pack.ca_states(make_pack.Path(qc), make_pack.Path(CORPUS), cls.names)
         cls.launch = {
-            make_pack.state_key(line) for tier, lines in cls.tiers if tier not in make_pack.COLD_TIERS for line in lines
+            make_pack.state_key(line) for tier, lines in cls.tiers for line in lines if ' tier=1 ' not in line
         }
 
-    def test_every_state_quartzcore_asks_for_is_in_the_launch_set(self):
+    def test_every_state_quartzcore_asks_for_is_in_the_launch_set(self) -> None:
         asked = [
             form
             for m in self.tables.t['manifest']
@@ -58,17 +58,29 @@ class _LaunchSetBase(unittest.TestCase):
         ]
         self.assertEqual(missing, [])
 
-    def test_only_the_generators_expansions_are_marked_tier_one(self):
+    def test_only_the_generators_expansions_are_marked_tier_one(self) -> None:
+        cold = 0
         for tier, lines in self.tiers:
-            marked = {' tier=1 ' in line for line in lines}
-            self.assertEqual(marked, {tier in make_pack.COLD_TIERS} if lines else set(), tier)
-        self.assertGreater(sum(len(lines) for tier, lines in self.tiers if tier in make_pack.COLD_TIERS), 50_000)
+            for line in lines:
+                expected = make_pack.cold_ca_line(self.tables, tier, line)
+                self.assertEqual(' tier=1 ' in line, expected, (tier, line[:120]))
+                cold += expected
+        self.assertGreater(cold, 50_000)
 
 
 class LaunchSet24B119(_LaunchSetBase):
     BUILD = '24B119'
     QC_FILE = 'qc-24B119.json'
     CA_NAMES_FILE = CA_NAMES
+
+    def test_glass_and_blur_variants_are_promoted_to_tier_zero(self):
+        by_tier = dict(self.tiers)
+        self.assertGreater(len(by_tier['variants']), 100)
+        self.assertTrue(all(' tier=1 ' not in line for line in by_tier['variants']))
+        promoted_closure = [line for line in by_tier['closure'] if ' tier=1 ' not in line]
+        self.assertGreater(len(promoted_closure), 20)
+        promoted_blend = [line for line in by_tier['blend'] if ' tier=1 ' not in line]
+        self.assertGreater(len(promoted_blend), 100)
 
 
 class LaunchSet21H461(_LaunchSetBase):

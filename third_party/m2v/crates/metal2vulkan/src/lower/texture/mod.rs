@@ -2041,6 +2041,25 @@ pub(crate) fn ycbcr_slot(cx: &SelectCx<'_>, image: ImageRef) -> Result<bool, Err
     }
 }
 
+/// Whether `image` is a sampled color texture slot under its `SrgbTexture` variant.
+pub(crate) fn srgb_slot(
+    cx: &SelectCx<'_>,
+    image: ImageRef,
+    shape: ImageShape,
+) -> Result<bool, Error> {
+    let ImageRef::Slot(index) = image else {
+        return Ok(false);
+    };
+    if shape.dim == ImageDim::Buffer || shape.depth || shape.ms {
+        return Ok(false);
+    }
+    let s = slot_of(cx, index)?;
+    if s.storage() {
+        return Ok(false);
+    }
+    Ok(cx.inputs.srgb_textures.contains(&s.slot))
+}
+
 /// How an access of a texture an 8-bit sRGB format may be bound to reads its texels under the
 /// slot's variant ([`srgb_texels`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3375,7 +3394,10 @@ fn select_read_as(
     // (the slot's planning declares it), as a raw view's are.
     let srgb_codes = storage
         && matches!(texel.conv, TexelConv::F16 | TexelConv::F32)
-        && storage_class(cx, image)? == StorageImageClass::SrgbEncode;
+        && matches!(
+            storage_class(cx, image)?,
+            StorageImageClass::SrgbEncode | StorageImageClass::SrgbEncodeRotateArgb
+        );
     // A storage slot's half-float texels, through its unsigned integer alias, widened exactly
     // (the slot's planning declares it): Metal's read, a NaN's included.
     let half_bits = storage

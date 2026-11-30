@@ -848,6 +848,10 @@ fn from_image(
             };
             return srgb_raw_texel(cx, fb, form, x, SRGB_TEXEL);
         }
+        StorageImageClass::SrgbEncodeRotateArgb => {
+            let x = rotate_argb(fb, x, true)?;
+            return srgb_raw_texel(cx, fb, form, x, SRGB_TEXEL);
+        }
         StorageImageClass::RotateArgb => rotate_argb(fb, x, true)?,
         // A `YCbCrWrite` slot is only written (`StorageImageClass::YCbCrWrite`).
         StorageImageClass::HalfTowardZero
@@ -1600,6 +1604,17 @@ pub fn to_image(
                 ))
             }
         },
+        StorageImageClass::SrgbEncodeRotateArgb => match srgb {
+            Some(table) => {
+                let x = srgb_codes(fb, table, form, x, test)?;
+                rotate_argb(fb, x, false)?
+            }
+            None => {
+                return Err(crate::spirv::error::BuildError::Type(
+                    crate::spirv::error::TypeRule::FunctionSignature,
+                ))
+            }
+        },
         StorageImageClass::RotateArgb => {
             let x = argb_codes(fb, form, x)?;
             rotate_argb(fb, x, false)?
@@ -2037,6 +2052,7 @@ pub(crate) fn class_write_words(class: StorageImageClass) -> u32 {
         }
         StorageImageClass::YCbCrWrite => YCBCR_WRITE_WORDS,
         StorageImageClass::SrgbEncode => SRGB_WRITE_WORDS,
+        StorageImageClass::SrgbEncodeRotateArgb => SRGB_WRITE_WORDS + 16,
         StorageImageClass::OneBitAlpha => ONE_BIT_ALPHA_WORDS,
         // A `float` texel's rounding, then four lanes' bits.
         StorageImageClass::HalfBits => {

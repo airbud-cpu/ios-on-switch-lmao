@@ -555,3 +555,49 @@ TEST_F(CompilerStages, ANonFetchingAmplifiedStateCompilesInstanced)
     EXPECT_EQ(record.pipeline.amplificationMax, 2u);
     EXPECT_EQ(record.pipeline.amplificationIdWord, 0u);
 }
+
+TEST_F(CompilerStages, Argb8SrgbSampleAndWriteCompileDirect)
+{
+    const std::string bytes = fileBytes(library());
+    nmb_keep_translations(0);
+    Compiler compiler(false);
+
+    const Made writeMade = compiler.compile(
+        textureKernelRequest(bytes, "stages_srgb_write", 85, MTLTextureType2D, MTLTextureUsageShaderWrite));
+    ASSERT_EQ(writeMade.result, TegraGM20BCompileMade) << writeMade.why;
+    const gm20b::FormatInfo *f85 = gm20b::formatInfo(85);
+    ASSERT_NE(f85, nullptr);
+    const uint32_t writeWindow = slotTextureWindow(writeMade, 0);
+    EXPECT_EQ(writeWindow, 0x58d24908u);
+    EXPECT_EQ(gm20b::slotView(writeWindow, f85->tic0, f85->tic0, f85->bpp, false, f85->srgb), gm20b::SlotView::View);
+
+    for (uint64_t format : {71ull, 85ull}) {
+        const Made sampleMade = compiler.compile(
+            textureKernelRequest(bytes, "stages_srgb_sample", format, MTLTextureType2D, MTLTextureUsageShaderRead));
+        ASSERT_EQ(sampleMade.result, TegraGM20BCompileMade) << format << ": " << sampleMade.why;
+    }
+}
+
+TEST_F(CompilerStages, WideIntegerShiftKernelCompilesDirect)
+{
+    const std::string bytes = fileBytes(library());
+    std::map<std::string, gm20b::AirHash> hashes;
+    gm20b::metallibAirHashes(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size(), hashes);
+    nmb_keep_translations(0);
+    Compiler compiler(false);
+    gm20b::CompileRequest r;
+    r.kind = gm20b::RequestKind::Kernel;
+    gm20b::RequestLibrary l;
+    l.path = kLibrary;
+    l.bytes = bytes;
+    r.libraries.push_back(l);
+    gm20b::RequestStage s;
+    s.tag = "k";
+    s.function = s.name = "stages_wide_shift";
+    r.stages.push_back(s);
+    const uint32_t threads[3] = {32, 1, 1};
+    memcpy(r.kernel.threads, threads, sizeof r.kernel.threads);
+    r.key = "kernel | " + gm20b::computeKey(hashes["stages_wide_shift"], "", 0, false, threads, "", "", "");
+    const Made made = compiler.compile(r);
+    ASSERT_EQ(made.result, TegraGM20BCompileMade) << made.why;
+}

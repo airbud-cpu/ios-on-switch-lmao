@@ -1181,6 +1181,9 @@ pub enum StorageImageClass {
     /// An `ARGB8Unorm` image (alpha in byte 0, then red, green, and blue) viewed as
     /// `R8G8B8A8_UNORM`: the shader rotates the channels.
     RotateArgb,
+    /// An `ARGB8Unorm_sRGB` image viewed as `R8G8B8A8_UNORM`: the shader encodes/decodes sRGB
+    /// through Metal's twelve-bit tables and rotates between RGBA and ARGB channel order.
+    SrgbEncodeRotateArgb,
     /// A half-float image (`R16Float`, `RG16Float`, `RGBA16Float`) written by a device not
     /// measured to round a `float` texel as Metal does: the shader rounds each written `float`
     /// channel toward zero to the `half` Metal stores (a finite value past 65504 to 65504, an
