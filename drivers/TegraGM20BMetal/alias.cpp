@@ -396,7 +396,7 @@ void Device::dropLocked(std::unique_lock<gm20b::Mutex> &l, Lease *lease, Deferre
         if (lease->placed)
             arenaFree(l, lease->span, deferred);
         else {
-            delete lease->span.storage;
+            recycleArenaStorage(lease->span.storage);
             if (arenas_[lease->span.chunk].dying && !arenas_[lease->span.chunk].leases &&
                 !arenas_[lease->span.chunk].aliasLeases)
                 freeArena(arenas_[lease->span.chunk], deferred);

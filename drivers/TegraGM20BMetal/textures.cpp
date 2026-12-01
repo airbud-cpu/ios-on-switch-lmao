@@ -229,12 +229,8 @@ bool Device::createTexture(uint32_t width, uint32_t height, uint32_t format, Tex
 bool Device::layout(const TextureAsk &ask, Texture &t, uint64_t &bytes, uint64_t &align, uint32_t &kind,
                     fx::MipChain *chain)
 {
-    fx::MipChain own;
-    fx::MipChain &c = chain ? *chain : own;
-    const FormatInfo *f = formatInfo(ask.format);
     kind = fx::kBlockLinearKind;
-    switch (ask.kind) {
-    case TextureAsk::Plain: {
+    if (ask.kind == TextureAsk::Plain) {
         tgm_layout bl;
         if (!shape(ask.width, ask.height, ask.format, t))
             return false;
@@ -252,7 +248,7 @@ bool Device::layout(const TextureAsk &ask, Texture &t, uint64_t &bytes, uint64_t
         kind = kPteKindPitch;
         return true;
     }
-    case TextureAsk::Line: {
+    if (ask.kind == TextureAsk::Line) {
         tgm_layout bl;
         if (!shape(ask.width, 1, ask.format, t) || !tgm_layout_tiled(ask.width, 1, t.bpp, &bl))
             return false;
@@ -262,6 +258,13 @@ bool Device::layout(const TextureAsk &ask, Texture &t, uint64_t &bytes, uint64_t
         align = bl.align;
         return true;
     }
+    fx::MipChain own;
+    fx::MipChain &c = chain ? *chain : own;
+    const FormatInfo *f = formatInfo(ask.format);
+    switch (ask.kind) {
+    case TextureAsk::Plain:
+    case TextureAsk::Line:
+        return false;
     case TextureAsk::Mips:
         if (!f || ask.levels < 2 || blockCompressed(f) ||
             !fx::mipChainLayout(ask.width, ask.height, ask.levels, f->bpp, c) ||
@@ -384,11 +387,13 @@ bool Device::createLaidOut(const TextureAsk &ask, Texture &t, const ArenaAt *at)
     Texture::Chain *chain = ask.kind == TextureAsk::Mips ? new Texture::Chain : nullptr;
     const bool image = ask.kind == TextureAsk::Volume || ask.kind == TextureAsk::Array || ask.kind == TextureAsk::Block;
     const bool zetaLevels = ask.kind == TextureAsk::Zeta && ask.levels > 1;
-    fx::MipChain imageLayout;
+    std::optional<fx::MipChain> imageLayout;
+    if (image || zetaLevels)
+        imageLayout.emplace();
     if ((!at && ask.kind == TextureAsk::Plain) || !layout(ask, t, bytes, align, kind,
-                                                          chain                 ? &chain->layout
-                                                          : image || zetaLevels ? &imageLayout
-                                                                                : nullptr)) {
+                                                          chain         ? &chain->layout
+                                                          : imageLayout ? &*imageLayout
+                                                                        : nullptr)) {
         delete chain;
         return false;
     }
@@ -448,15 +453,15 @@ bool Device::createLaidOut(const TextureAsk &ask, Texture &t, const ArenaAt *at)
         SWITCH_METAL_DIAGNOSTIC(stats.chains++);
         SWITCH_METAL_DIAGNOSTIC(stats.chainBytes += chain->layout.bytes);
     } else if (ask.kind == TextureAsk::Block) {
-        layBlocks(imageLayout, formatInfo(ask.format), ask.width, ask.height, ask.type, t);
+        layBlocks(*imageLayout, formatInfo(ask.format), ask.width, ask.height, ask.type, t);
     } else if (image) {
-        layImage(imageLayout, formatInfo(ask.format), t.type, t);
+        layImage(*imageLayout, formatInfo(ask.format), t.type, t);
     } else if (zetaLevels) {
         t.chain = new Texture::Chain;
-        t.chain->layout = imageLayout;
+        t.chain->layout = *imageLayout;
         t.chain->va = t.va;
         uint32_t w[8];
-        fx::mipChainTic(imageLayout, t.va, kZetaFormatInfo[z].tic0, false, 0, ask.levels, w, t.type);
+        fx::mipChainTic(*imageLayout, t.va, kZetaFormatInfo[z].tic0, false, 0, ask.levels, w, t.type);
         memcpy(tic_.cpu + 32 * t.tic, w, 32);
         noteTicWrite();
     } else {

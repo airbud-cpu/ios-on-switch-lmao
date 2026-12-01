@@ -211,18 +211,21 @@ static gm20b::Variant<gm20b::Pipeline> *preparedVariant(__unsafe_unretained Swit
 
 - (void)prepareDrawnRecord
 {
-    _hasTextureMasks = true;
     SwitchMetalRenderSlots &slots = _cb->_renderSlots;
     gm20b::RenderVariant &forms = slots.forms;
     gm20b::Pipeline *base = !_cb->_encFailed && _pipe ? _pipe->_raw : nullptr;
     _formVariant = _sampledVariant = nullptr;
-    _sampledSlots = {};
+    if (_hasTextureMasks)
+        _sampledSlots = {};
     if (!base || !(_cubicMask[0] | _cubicMask[1])) {
         forms.cubic.samplers.clear();
         forms.cubic.textures.clear();
-        _cubicTextures[0] = {};
-        _cubicTextures[1] = {};
+        if (_hasTextureMasks) {
+            _cubicTextures[0] = {};
+            _cubicTextures[1] = {};
+        }
     } else {
+        _hasTextureMasks = true;
         cubicBinds(self, *base, forms.cubic);
     }
     if (base && (gm20b::anySlot(_rawSrgbTextures[0]) || gm20b::anySlot(_rawSrgbTextures[1])))
@@ -251,8 +254,11 @@ static gm20b::Variant<gm20b::Pipeline> *preparedVariant(__unsafe_unretained Swit
         reboundTextures(*base, slots.tex[1], forms.written);
     if (!forms.cubic.empty() || forms.fragmentTests || !forms.written.empty())
         _formVariant = preparedVariant(self, forms);
-    if (pass.xrPlaneBinds)
+    if (pass.xrPlaneBinds) {
         _sampledSlots = xrSampledSlots(*base, slots.tex);
+        if (gm20b::anySlot(_sampledSlots[0]) || gm20b::anySlot(_sampledSlots[1]))
+            _hasTextureMasks = true;
+    }
     forms.xrSlots = gm20b::xrPairSlots(_sampledSlots[1]);
     if (forms.xrSlots)
         _sampledVariant = preparedVariant(self, forms);

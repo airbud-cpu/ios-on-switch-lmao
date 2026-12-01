@@ -443,8 +443,6 @@ bool SwitchMetalRangeEncode::resources(size_t from, size_t to)
             useTexture(rc, texture, use.access & gm20b::ResourceUse::Write);
         });
     }
-    if (!singlePass)
-        cb_->_plan.forEachResource(from, to, SwitchMetalResourceKind::Heap, visitHeap);
     rc->namingResources(false);
     if (!planar.empty()) {
         std::vector<__unsafe_unretained SwitchMetalSampler *> samplers;
@@ -590,6 +588,13 @@ uint32_t SwitchMetalRangeEncode::ineligible(size_t from, size_t until, size_t &s
         });
         if (veto)
             return veto;
+        if (op == OpRender && end > at && end <= until) {
+            const auto &enc = plan.begin(at);
+            if (!enc.hasNonDraw && !enc.hasZeroDraw) {
+                at = end - 1;
+                inside = false;
+            }
+        }
     }
     return 0;
 }
@@ -659,12 +664,14 @@ bool SwitchMetalRangeEncode::step(size_t until)
     } stepUntilGuard(ahead_ ? until : SIZE_MAX);
 
     SWITCH_METAL_ENCODE_BEGIN(loopSpan, Loop);
+    const bool own = !ahead_;
     for (; at_ < until; ++at_) {
-        if (!whole_ && SwitchMetalCommandPlan::isEncoderBegin(cb_->_plan.operation(at_).op) && !enter(at_))
+        const SwitchMetalPlanOperation op = own ? cb_->_plan.ownOperation(at_) : cb_->_plan.operation(at_);
+        if (!whole_ && SwitchMetalCommandPlan::isEncoderBegin(op.op) && !enter(at_))
             return false;
-        if (!command(at_))
+        if (!command(at_, op))
             return false;
-        if (!rewritten_.empty() && !continuing_ && cb_->_plan.operation(at_).op == OpEnd && !remakeImages(at_ + 1))
+        if (!rewritten_.empty() && !continuing_ && op.op == OpEnd && !remakeImages(at_ + 1))
             return false;
     }
     SWITCH_METAL_ENCODE_END(loopSpan);

@@ -2162,6 +2162,7 @@ private:
     };
 
     std::vector<Arena> arenas_;
+    std::vector<ArenaStorage *> arenaStoragePool_;  // lock_ held
     uint64_t nextArenaId_ = 0;
     // Encode-thread-only tracking of multi-kind arenas (empty unless an arena has overlapping different-kind placements).
     uint64_t l2InvalidatedBeforeCb_ = 0;
@@ -2204,7 +2205,8 @@ private:
     void freeArena(Arena &a, DeferredFrees &deferred);                                    // lock_ held
     void arenaFree(std::unique_lock<gm20b::Mutex> &l, Span &s, DeferredFrees &deferred);  // lock_ held
     const ArenaStorage *arenaStorage(const Arena &arena, uint32_t index, uint64_t offset, uint64_t bytes, uint64_t va,
-                                     uint32_t kind) const;
+                                     uint32_t kind);
+    void recycleArenaStorage(const ArenaStorage *storage);  // lock_ held
     // lock_ held through `l` (released across kernel VA/alias calls): the arena's mapping of `kind`; 0: none
     uint64_t arenaView(std::unique_lock<gm20b::Mutex> &l, uint32_t index, uint32_t kind);
     // The layout every create* but createTexture's own memory gives its kind of texture: t's shape, rows and kind fields
@@ -2337,6 +2339,7 @@ private:
 
     std::array<BackingAsk, 16> asks_{};
     uint32_t nextAsk_ = 0;
+    std::atomic<uint32_t> lastHitAsk_{0};
     // moved, lock_ held, by everything that changes what backing() answers: memory made, a backing retired, a trim
     std::atomic<uint64_t> backingEpoch_{1};
 

@@ -282,6 +282,8 @@ bool SwitchMetalCommandPlan::record(const Cmd &c, const uint64_t *extra, size_t 
                     }
                 }
                 ++rasterGroups_.own(lastRasterGroup_).draws;
+            } else {
+                enc.hasZeroDraw = true;
             }
         } else if (encoder_ != OpEnd && recordingError_ == SwitchMetalPlanError::None) {
             // a draw of a render encoder that had ended, recorded inside the blit or compute encoder begun since
@@ -385,6 +387,8 @@ bool SwitchMetalCommandPlan::record(const Cmd &c, const uint64_t *extra, size_t 
             resolvesUses && !renderStates.own(last.state).usesFinal && last.patches == gm20b::kNoSnapshot;
         if (!resolvedAfter)
             operations_.back().uses = drawUses(operations_.back().uses, last.indices, last.arguments);
+        if (encoder_ == OpRender)
+            noteUseSpan(begins_.own(encoderBeginPayload_), operations_.back().uses);
         if (last.patches != gm20b::kNoSnapshot) {
             const gm20b::ResourceUse patchUses[2] = {
                 {patches_.own(last.patches).factors, gm20b::ResourceUse::Read},
@@ -417,10 +421,25 @@ uint32_t SwitchMetalCommandPlan::drawUses(uint32_t base, void *indices, void *ar
 
 void SwitchMetalCommandPlan::addUses(size_t at, const gm20b::ResourceUse *uses, size_t count)
 {
-    const UseSpan old = ownSpan(operations_.own(at).uses);
+    const uint32_t prev = operations_.own(at).uses;
+    const UseSpan old = ownSpan(prev);
     mergeUses_.assign(uses_.ownData() + old.begin, uses_.ownData() + old.begin + old.count);
     mergeUses_.insert(mergeUses_.end(), uses, uses + count);
-    operations_.own(at).uses = saveUses(mergeUses_.data(), mergeUses_.size());
+    const uint32_t next = saveUses(mergeUses_.data(), mergeUses_.size());
+    operations_.own(at).uses = next;
+    if (operations_.own(at).op == OpRender) {
+        auto &enc = begins_.own(operations_.own(at).payload);
+        if (prev && prev != next)
+            enc.multiUseSpan = true;
+        else
+            noteUseSpan(enc, next);
+    } else if (encoder_ == OpRender && at >= encoderBegin_) {
+        auto &enc = begins_.own(encoderBeginPayload_);
+        if (prev && prev != next)
+            enc.multiUseSpan = true;
+        else
+            noteUseSpan(enc, next);
+    }
 }
 
 void SwitchMetalCommandPlan::addUses(size_t at, const std::vector<gm20b::ResourceUse> &uses)
@@ -450,6 +469,8 @@ void SwitchMetalCommandPlan::recordDraw(uint8_t primitive, uint32_t first, uint3
         SwitchMetalPlanBegin &enc = begins_.own(encoderBeginPayload_);
         if (!stateRef.usesFinal)
             ++enc.unfinalDraws;
+        if (operation.uses)
+            noteUseSpan(enc, operation.uses);
         if (count && instances) {
             if (!captured && lastRasterGroup_ != gm20b::kNoSnapshot) {
                 ++rasterGroups_.own(lastRasterGroup_).draws;
@@ -475,6 +496,8 @@ void SwitchMetalCommandPlan::recordDraw(uint8_t primitive, uint32_t first, uint3
                 }
                 ++rasterGroups_.own(lastRasterGroup_).draws;
             }
+        } else {
+            enc.hasZeroDraw = true;
         }
     } else if (encoder_ != OpEnd && recordingError_ == SwitchMetalPlanError::None) {
         recordingError_ = SwitchMetalPlanError::CommandAfterOtherWork;
@@ -510,7 +533,16 @@ void SwitchMetalCommandPlan::applyRenderUses(uint32_t state, uint32_t span)
             --enc.unfinalDraws;
     }
     const SwitchMetalPlanDraw &last = draws_.own(operations_.back().payload);
-    operations_.back().uses = drawUses(span, last.indices, last.arguments);
+    const uint32_t prevUses = operations_.back().uses;
+    const uint32_t nextUses = drawUses(span, last.indices, last.arguments);
+    operations_.back().uses = nextUses;
+    if (encoder_ == OpRender) {
+        auto &enc = begins_.own(encoderBeginPayload_);
+        if (prevUses && prevUses != nextUses)
+            enc.multiUseSpan = true;
+        else
+            noteUseSpan(enc, nextUses);
+    }
 }
 
 Cmd SwitchMetalCommandPlan::legacy(size_t at) const

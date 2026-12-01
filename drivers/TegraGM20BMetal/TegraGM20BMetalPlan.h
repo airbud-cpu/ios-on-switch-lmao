@@ -28,8 +28,11 @@ struct SwitchMetalPlanBegin {
     uint32_t rasterBegin = 0, rasterCount = 0;
     uint32_t range = gm20b::kNoSnapshot;  // its own prepared range (SwitchMetalCommandPlan::rangeIndex_), once it ended
     uint32_t unfinalDraws = 0;
+    uint32_t singleUseSpan = 0;
+    bool multiUseSpan = false;
     bool hasWaitFence = false;
     bool hasNonDraw = false;
+    bool hasZeroDraw = false;
 };
 
 struct SwitchMetalPlanRasterGroup {
@@ -229,6 +232,16 @@ class SwitchMetalCommandPlan {
     std::vector<void *> mergedPipelines_, mergedVariants_;
     std::vector<size_t> mergedComputes_;
     gm20b::PointerMap<uint32_t> usePositions_;
+
+    static inline void noteUseSpan(SwitchMetalPlanBegin &enc, uint32_t span)
+    {
+        if (!span)
+            return;
+        if (!enc.singleUseSpan)
+            enc.singleUseSpan = span;
+        else if (enc.singleUseSpan != span)
+            enc.multiUseSpan = true;
+    }
 
     UseSpan useSpan(uint32_t index) const
     {
@@ -584,7 +597,15 @@ public:
             if (enc.unfinalDraws)
                 --enc.unfinalDraws;
         }
+        const uint32_t prevUses = operations_.back().uses;
         operations_.back().uses = span;
+        if (encoder_ == OpRender) {
+            auto &enc = begins_.own(encoderBeginPayload_);
+            if (prevUses && prevUses != span)
+                enc.multiUseSpan = true;
+            else
+                noteUseSpan(enc, span);
+        }
     }
 
     void stampNewRenderPassUses(size_t at, const gm20b::ResourceUse *uses, size_t count)
@@ -628,7 +649,15 @@ public:
             useSpans_.push_back({});
         const uint32_t span = static_cast<uint32_t>(useSpans_.size());
         useSpans_.push_back({begin, static_cast<uint32_t>(uses_.size()) - begin});
+        const uint32_t prev = operations_.own(at).uses;
         operations_.own(at).uses = span;
+        if (operations_.own(at).op == OpRender) {
+            auto &enc = begins_.own(operations_.own(at).payload);
+            if (prev && prev != span)
+                enc.multiUseSpan = true;
+            else
+                noteUseSpan(enc, span);
+        }
     }
 
     void stampRenderPassUses(size_t at, const std::vector<gm20b::ResourceUse> &uses)

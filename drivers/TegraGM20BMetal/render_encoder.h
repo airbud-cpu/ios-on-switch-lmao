@@ -313,14 +313,31 @@ public:
     void setBytesAt(int stage, uint32_t slot, uint64_t va, uint32_t length, const uint8_t *cpu,
                     const Buffer *allocation = nullptr);
 
+    bool setNamedBytesBatched(uint32_t stageIdx, uint32_t slot, uint64_t va, uint32_t length, const uint8_t *cpu,
+                              uint64_t resourceVa)
+    {
+        Bound &old = bufs_[stageIdx][slot];
+        if (__builtin_expect(
+                old.va == va && old.size == length && !old.buffer && old.cpu == cpu && old.resourceVa == resourceVa, 0))
+            return false;
+        old = {va, nullptr, 0, cpu, resourceVa, length, true};
+        return true;
+    }
+
+    void finishBuffersMoved(uint32_t stageIdx, uint32_t mask)
+    {
+        ++bindingRevision_;
+        moved_.buffers[stageIdx] |= mask;
+        touched_.buffers[stageIdx] |= mask;
+        rootBufDirty_[stageIdx] |= mask;
+    }
+
     void setNamedBytesFast(int stage, uint32_t slot, uint64_t va, uint32_t length, const uint8_t *cpu,
                            uint64_t resourceVa)
     {
-        Bound &old = bufs_[stage - 1][slot];
-        if (old.va == va && old.size == length && !old.buffer && old.cpu == cpu && old.resourceVa == resourceVa)
-            return;
-        old = {va, nullptr, 0, cpu, resourceVa, length, true};
-        bufferMoved(stage, slot);
+        const uint32_t at = uint32_t(stage - 1);
+        if (setNamedBytesBatched(at, slot, va, length, cpu, resourceVa))
+            finishBuffersMoved(at, 1u << slot);
     }
 
     void setNamedBytesAt(int stage, uint32_t slot, uint64_t va, uint32_t length, const uint8_t *cpu,
@@ -342,6 +359,11 @@ public:
             vertexStrides_[slot] = stride;
             touched_.strides |= 1u << slot;
         }
+    }
+
+    bool hasTouchedStrides() const
+    {
+        return touched_.strides != 0;
     }
 
     // setVertexAmplificationCount:viewMappings: (amplification.cpp): each draw after draws `count` amplifications, one
@@ -751,11 +773,18 @@ private:
         return samplers_[handleStage(e)][e.sampler];
     }
 
+    struct PrecomputedDrawGeometry {
+        PixelBox vp0Limit{};
+        bool hasVp0Limit = false;
+        const Pipeline *geomPipe = nullptr;
+        std::optional<WrittenRegion::Analysis> analysis;
+    };
+
     // the state a draw needs but its draw parameters, which its macro call writes (vertices [vFirst, vFirst + vCount) of
     // the stream are CPU-cleaned): the first vertex a draw of vertices starts at, or the base vertex an indexed one adds to
     // each index
     bool prepare(Pipeline *pl, uint32_t primitive, int32_t first, uint32_t vFirst, uint32_t vCount, bool indexed,
-                 const char **why);
+                 const char **why, const PrecomputedDrawGeometry *pre = nullptr);
     // `pl`'s split twin where the draw is large enough for it to save time and its prologue can read what the draw binds
     Pipeline *splitTwin(Pipeline *pl, WrittenRegion::Analysis &analysis) const;
     // the facts of a draw of `pl` its bindings decide, worked out where the bindings moved since the last draw, never as

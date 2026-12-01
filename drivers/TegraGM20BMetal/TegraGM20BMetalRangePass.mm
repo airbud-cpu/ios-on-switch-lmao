@@ -169,6 +169,7 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
         p.morePlaneCount = 0;
         passHadWrittenPlanes_ = false;
     }
+    p.noWrittenPlanes = true;
     bool shaderTestsDepth = false, testsStencil = false;
     size_t sub = at;
     for (; sub == at || (sub < to_ && gm20bContinuesPass(cb, sub));
@@ -182,6 +183,7 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
             return false;
         if (subPass.xrPlaneBinds) {
             passHadWrittenPlanes_ = true;
+            p.noWrittenPlanes = false;
             if (!imagePlanes(sub, p))
                 return false;
         }
@@ -191,7 +193,8 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
         testsStencil |= subPass.testsStencil;
     }
     const size_t fuseLimit = whole_ ? to_ : std::min(to_, ended_);
-    if (!gm20bGroupedPass(cb, at, fuseLimit)) {
+    {
+        bool checkedStartGrouped = false;
         bool havePrevFusion = false;
         gm20b::FusionPass prevFusion;
         size_t prevBegin = at;
@@ -206,6 +209,11 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
             if (prevPass.colorMask != nextPass.colorMask || prevPass.depth != nextPass.depth ||
                 ((prevPass.colorMask & 1u) && prevPass.color[0].texture != nextPass.color[0].texture))
                 break;
+            if (!checkedStartGrouped) {
+                checkedStartGrouped = true;
+                if (gm20bGroupedPass(cb, at, fuseLimit))
+                    break;
+            }
             const size_t prevEnd = prevHeader.end - 1;
             if (gm20bGroupedPass(cb, next, fuseLimit) || counters_->at(prevEnd) || counters_->at(next))
                 break;
@@ -222,8 +230,7 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
             const gm20b::FusionPass nextFusion = fusionPass(cb, next, own, &fresh_, &standInFresh_);
             if (!gm20b::canFusePasses(prevFusion, nextFusion))
                 break;
-            gm20b::PassDesc fused;
-            fused.mayFetch = false;
+            SwitchMetalPassStorageMasks fused;
             size_t nextEnd = next;
             for (; nextEnd == next || (nextEnd < fuseLimit && gm20bContinuesPass(cb, nextEnd));
                  nextEnd = (own ? cb->_plan.ownBegin(nextEnd).end : cb->_plan.begin(nextEnd).end))
@@ -445,7 +452,9 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
     p.width = uint32_t(std::min<NSUInteger>(pass.width, UINT32_MAX));
     p.height = uint32_t(std::min<NSUInteger>(pass.height, UINT32_MAX));
     p.layers = pass.layers;
-    p.positions = pass.positions;
+    p.positions.count = pass.positions.count;
+    if (__builtin_expect(pass.positions.count != 0, 0))
+        p.positions = pass.positions;
     for (const auto &[t, j] : standInLoads_)
         if (standInPass(t, j, false))
             return false;

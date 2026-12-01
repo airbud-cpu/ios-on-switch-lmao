@@ -226,12 +226,11 @@ static void visibilityFails(SwitchMetalCommandBuffer *cb, const Cmd &c, const ch
     failCommandBuffer(cb, @(why), MTLCommandBufferErrorOutOfMemory);
 }
 
-bool SwitchMetalRangeEncode::command(size_t at)
+bool SwitchMetalRangeEncode::command(size_t at, const SwitchMetalPlanOperation &op)
 {
     SwitchMetalCommandBuffer *cb = cb_;
     gm20b::CommandBuffer *rc = rc_;
     const bool own = !ahead_;
-    const SwitchMetalPlanOperation op = own ? cb->_plan.ownOperation(at) : cb->_plan.operation(at);
     if (op.op == OpDraw && at != from_) {
         const SwitchMetalPlanDraw &draw = cb->_plan.drawAt(op.payload, own);
         {
@@ -247,7 +246,9 @@ bool SwitchMetalRangeEncode::command(size_t at)
         return endEncoder(at);
     }
     if (op.op == OpRender && at != from_) {
-        if (!gm20bContinuesPass(cb, at)) {
+        const auto &header = own ? cb->_plan.ownBegin(at) : cb->_plan.begin(at);
+        const SwitchMetalPass &pass = own ? cb->_passes.own(header.pass) : cb->_passes[header.pass];
+        if (!pass.continues) {
             encoder_ = at;
 #if SWITCH_METAL_DIAGNOSTICS
             traceFreshUses(cb, at);

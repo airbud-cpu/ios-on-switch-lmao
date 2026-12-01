@@ -169,24 +169,42 @@ void SwitchMetalCommandPlan::prepareRange(size_t from, size_t to)
             if (std::find(range.variants.begin(), range.variants.end(), object) == range.variants.end())
                 range.variants.push_back(object);
         };
-        for (size_t at = from; at < end; ++at) {
-            const auto &operation = operations_.own(at);
-            if (const uint32_t s = operation.uses) {
-                if (!singleSpan)
-                    singleSpan = s;
-                else if (s != singleSpan)
-                    multiSpan = true;
-            }
-            if (isPlanDraw(operation.op)) {
-                const uint32_t r = renderStates.own(draws_.own(operation.payload).state).raster;
+        const auto &headOp = operations_.own(from);
+        if (headOp.op == OpRender && !begins_.own(headOp.payload).hasZeroDraw &&
+            !begins_.own(headOp.payload).hasNonDraw) {
+            const SwitchMetalPlanBegin &enc = begins_.own(headOp.payload);
+            const uint32_t groupEnd = enc.rasterBegin + enc.rasterCount;
+            for (uint32_t g = enc.rasterBegin; g < groupEnd; ++g) {
+                const uint32_t r = rasterGroups_.own(g).state;
                 if (r != lastRaster) {
                     lastRaster = r;
                     const auto &state = raster.own(r);
                     addPipeline(state.pipeline);
                     addVariant(state.nativeVariant);
                 }
-            } else if (operation.op == OpDispatch && dispatches_.own(operation.payload).pending) {
-                range.computes.push_back(at);
+            }
+            singleSpan = enc.singleUseSpan;
+            multiSpan = enc.multiUseSpan;
+        } else {
+            for (size_t at = from; at < end; ++at) {
+                const auto &operation = operations_.own(at);
+                if (const uint32_t s = operation.uses) {
+                    if (!singleSpan)
+                        singleSpan = s;
+                    else if (s != singleSpan)
+                        multiSpan = true;
+                }
+                if (isPlanDraw(operation.op)) {
+                    const uint32_t r = renderStates.own(draws_.own(operation.payload).state).raster;
+                    if (r != lastRaster) {
+                        lastRaster = r;
+                        const auto &state = raster.own(r);
+                        addPipeline(state.pipeline);
+                        addVariant(state.nativeVariant);
+                    }
+                } else if (operation.op == OpDispatch && dispatches_.own(operation.payload).pending) {
+                    range.computes.push_back(at);
+                }
             }
         }
         const bool reuseSingle = !multiSpan && (!singleSpan || singleSpan == operations_.own(from).uses ||
@@ -331,6 +349,7 @@ void SwitchMetalCommandPlan::joinEnded(size_t begin, size_t to)
     }
     for (size_t at = end - 1; at + 1 < to; ++at) {
         const SwitchMetalPlanOperation &operation = operations_.own(at);
+        noteUseSpan(encoder, operation.uses);
         if (!isPlanDraw(operation.op)) {
             if (operation.op == OpWaitFence)
                 encoder.hasWaitFence = true;
@@ -341,8 +360,10 @@ void SwitchMetalCommandPlan::joinEnded(size_t begin, size_t to)
         const SwitchMetalPlanDraw &draw = draws_.own(operation.payload);
         if (!renderStates.own(draw.state).usesFinal)
             ++encoder.unfinalDraws;
-        if (!draw.count || !draw.instances)
+        if (!draw.count || !draw.instances) {
+            encoder.hasZeroDraw = true;
             continue;
+        }
         const uint32_t state = renderStates.own(draw.state).raster;
         if (!encoder.rasterCount || rasterGroups_.own(rasterGroups_.size() - 1).state != state) {
             rasterGroups_.push_back({state, 0});

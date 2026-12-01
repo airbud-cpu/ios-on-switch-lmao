@@ -50,20 +50,24 @@ id<MTLBuffer> makeArenaBuffer(SwitchMetalHeap *h, NSUInteger length, MTLResource
 {
     if (!matchingOptions(h, options))
         return nil;
-    SwitchMetalBuffer *b = [SwitchMetalBuffer new];
-    b->_device = h->_device;
-    b->_options = options;
-    if (!gRM->raw->arenaBuffer(h->_arena - 1, length, b->_raw, offset))
+    gm20b::Buffer raw{};
+    if (!gRM->raw->arenaBuffer(h->_arena - 1, length, raw, offset))
         return nil;
-    b->_heap = h;
-    b->_raw.hostVisible = h->_descriptor.storageMode != MTLStorageModePrivate;
-    if (b->_raw.hostVisible) {
+    raw.hostVisible = h->_descriptor.storageMode != MTLStorageModePrivate;
+    if (raw.hostVisible) {
         gm20b::HostAccess access;
-        if (!gRM->raw->hostAccess(b->_raw, true, access) || !access.finish())
+        if (!gRM->raw->hostAccess(raw, true, access) || !access.finish()) {
+            gRM->raw->destroyBuffer(raw);
             return nil;
+        }
         if (h->_members)
             h->_members->markCpuDirty();
     }
+    SwitchMetalBuffer *b = [SwitchMetalBuffer new];
+    b->_device = h->_device;
+    b->_options = options;
+    b->_raw = raw;
+    b->_heap = h;
     b->_aliasable = offset.has_value();
     return (id<MTLBuffer>)b;
 }
@@ -96,20 +100,22 @@ id<MTLTexture> makeArenaTexture(SwitchMetalHeap *h, MTLTextureDescriptor *d, con
             ((SwitchMetalTexture *)made)->_descriptor = [d copy];
         return made && gm20bKeepDecodedBlocks((SwitchMetalTexture *)made) ? made : nil;
     }
-    SwitchMetalTexture *t = [SwitchMetalTexture new];
-    t->_device = h->_device;
-    t->_descriptor = [d copy];
-    t->_kind = SwitchMetalTexturePool;
-    if (!gRM->raw->arenaTexture({h->_arena - 1, offset}, ask, t->_raw))
+    gm20b::Texture raw{};
+    if (!gRM->raw->arenaTexture({h->_arena - 1, offset}, ask, raw))
         return nil;
-    if (ask.kind == gm20b::TextureAsk::Plain && !keepExtendedRange(d, t->_raw, false)) {
+    if (ask.kind == gm20b::TextureAsk::Plain && !keepExtendedRange(d, raw, false)) {
         os_log_error(gm20bLog(),
                      "SwitchMetal: %{public}s: no memory or texture header for a heap's %lux%lu format %lu texture's "
                      "stand-in: nil",
                      getprogname(), (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.pixelFormat);
-        gRM->raw->destroyTexture(t->_raw);
+        gRM->raw->destroyTexture(raw);
         return nil;
     }
+    SwitchMetalTexture *t = [SwitchMetalTexture new];
+    t->_device = h->_device;
+    t->_descriptor = [d copy];
+    t->_kind = SwitchMetalTexturePool;
+    t->_raw = raw;
     t->_gm20bOk = true;
     t->_heap = h;
     t->_aliasable = offset.has_value();
@@ -125,58 +131,62 @@ id<MTLTexture> makeArenaTexture(SwitchMetalHeap *h, MTLTextureDescriptor *d, con
 // lays a stand-in out beside its codes for that one (Device::arenaTexture); an RG8Unorm_sRGB one none. `placed`: false for
 // a size asked of one the device makes outside the arena, which every extended-range and RG8Unorm_sRGB shape it keeps is,
 // with the stand-in a draw samples
-static bool textureAsk(MTLTextureDescriptor *d, bool blockLinear, gm20b::TextureAsk &ask, bool placed)
+static bool textureAskFromShape(gm20b::shapes::TextureShape s, bool blockLinear, gm20b::TextureAsk &ask, bool placed,
+                                uint64_t *bytesOut = nullptr, uint64_t *alignOut = nullptr)
 {
     // a decoded format's shape is judged as asked, before it is laid out as its stored format's
-    if (const gm20b::shapes::TextureShape s = textureShape(d);
-        gm20b::decodedFormat(s.format) &&
-        (gm20b::shapes::metalRefusal(s) || gm20b::shapes::identityRefusal(s, gm20b::answers::kThisKind)))
+    const gm20b::DecodedFormat *const decoded = gm20b::decodedFormat(s.format);
+    if (decoded && (gm20b::shapes::metalRefusal(s) || gm20b::shapes::identityRefusal(s, gm20b::answers::kThisKind)))
         return false;
-    d = heldDescriptor(d);
+    if (decoded) {
+        s.format = decoded->stored;
+        s.usage |= MTLTextureUsageRenderTarget;
+    } else if (s.format == uint32_t(MTLPixelFormatX32_Stencil8)) {
+        s.format = uint32_t(MTLPixelFormatDepth32Float_Stencil8);
+    }
     bool tiled;
-    const bool standIn = gm20b::xrConversionOf(uint32_t(d.pixelFormat)) || gm20b::srgbPair(uint32_t(d.pixelFormat));
-    if (!arenaKind(d.storageMode, tiled) || tiled != blockLinear ||
-        (placed && gm20b::xrSampled(uint32_t(d.pixelFormat)) && !gm20bShape(d)) ||
-        (placed && gm20b::srgbPair(uint32_t(d.pixelFormat))))
+    const bool standIn = gm20b::xrConversionOf(s.format) || gm20b::srgbPair(s.format);
+    if (!arenaKind(MTLStorageMode(s.storage), tiled) || tiled != blockLinear ||
+        (placed && gm20b::xrSampled(s.format) && !gm20b::shapes::gm20bShape(s)) ||
+        (placed && gm20b::srgbPair(s.format)))
         return false;
     ask = {};
-    ask.width = uint32_t(d.width);
-    ask.height = uint32_t(d.height);
-    ask.format = uint32_t(d.pixelFormat);
-    gm20b::shapes::TextureShape plain = textureShape(d);
+    ask.width = uint32_t(s.width);
+    ask.height = uint32_t(s.height);
+    ask.format = s.format;
+    gm20b::shapes::TextureShape plain = s;
     plain.ownMemory = !placed;
-    const SwitchMetalStoredSamples stored = storedMultisampleKind(d);
-    const uint32_t array = arrayType(d);
-    if (chainShape(d)) {
+    const SwitchMetalStoredSamples stored = gm20b::shapes::storedSamples(s);
+    const uint32_t array = gm20b::shapes::arrayType(s);
+    if (gm20b::shapes::chainShape(s)) {
         ask.kind = gm20b::TextureAsk::Mips;
-        ask.levels = uint32_t(d.mipmapLevelCount);
-    } else if (const gm20b::shapes::TextureShape s = textureShape(d); gm20b::shapes::blockShape(s)) {
+        ask.levels = uint32_t(s.levels);
+    } else if (gm20b::shapes::blockShape(s)) {
         ask.kind = gm20b::TextureAsk::Block;
         ask.levels = uint32_t(std::max<uint64_t>(s.levels, 1));
         ask.layers = gm20b::textureLayers(s.type, uint32_t(std::min<uint64_t>(s.array, 2048)));
         ask.depth = uint32_t(std::max<uint64_t>(s.depth, 1));
         ask.type = gm20b::shapes::headerType(s.type);
-    } else if (lineShape(d)) {
+    } else if (gm20b::shapes::lineShape(s)) {
         ask.kind = gm20b::TextureAsk::Line;
     } else if (stored != SwitchMetalStoredSamples::None) {
         ask.kind = stored == SwitchMetalStoredSamples::Zeta ? gm20b::TextureAsk::Zeta : gm20b::TextureAsk::Multisample;
-        ask.samples = uint32_t(d.sampleCount);
-        ask.sampled = (d.usage & MTLTextureUsageShaderRead) != 0;
-    } else if (volumeShape(d)) {
+        ask.samples = uint32_t(s.samples);
+        ask.sampled = (s.usage & MTLTextureUsageShaderRead) != 0;
+    } else if (gm20b::shapes::volumeShape(s)) {
         ask.kind = gm20b::TextureAsk::Volume;
-        ask.depth = uint32_t(d.depth);
-        ask.view2d = gm20b::shapes::volumeView2d(textureShape(d));
-        ask.levels = uint32_t(std::max<NSUInteger>(d.mipmapLevelCount, 1));
+        ask.depth = uint32_t(s.depth);
+        ask.view2d = gm20b::shapes::volumeView2d(s);
+        ask.levels = uint32_t(std::max<uint64_t>(s.levels, 1));
     } else if (array) {
         const bool cube = array == gm20b::fx::kTexCube || array == gm20b::fx::kTexCubeArray;
         ask.kind = gm20b::TextureAsk::Array;
         ask.type = uint8_t(array);
-        ask.layers = uint32_t(std::max<NSUInteger>(d.arrayLength, 1) * (cube ? 6 : 1));
-        ask.levels = uint32_t(std::max<NSUInteger>(d.mipmapLevelCount, 1));
-    } else if (const gm20b::shapes::TextureShape s = textureShape(d);
-               zetaDescriptor(d) && gm20b::shapes::zetaShape(s)) {
+        ask.layers = uint32_t(std::max<uint64_t>(s.array, 1) * (cube ? 6 : 1));
+        ask.levels = uint32_t(std::max<uint64_t>(s.levels, 1));
+    } else if (gm20b::shapes::zetaShape(s)) {
         ask.kind = gm20b::TextureAsk::Zeta;
-        ask.sampled = d.usage == MTLTextureUsageUnknown || (d.usage & MTLTextureUsageShaderRead);
+        ask.sampled = s.usage == MTLTextureUsageUnknown || (s.usage & MTLTextureUsageShaderRead);
         ask.type = gm20b::shapes::headerType(s.type);
         ask.layers = gm20b::textureLayers(s.type, uint32_t(std::min<uint64_t>(s.array, 2048)));
         ask.levels = uint32_t(std::max<uint64_t>(s.levels, 1));
@@ -185,10 +195,22 @@ static bool textureAsk(MTLTextureDescriptor *d, bool blockLinear, gm20b::Texture
     } else {
         return false;
     }
-    ask.standIn = standIn && (d.usage == MTLTextureUsageUnknown || (d.usage & MTLTextureUsageShaderRead)) &&
+    ask.standIn = standIn && (s.usage == MTLTextureUsageUnknown || (s.usage & MTLTextureUsageShaderRead)) &&
                   (!placed || ask.kind == gm20b::TextureAsk::Plain);
-    uint64_t bytes, align;
-    return gm20b::Device::footprint(ask, bytes, align);
+    uint64_t bytes = 0, align = 0;
+    if (!gm20b::Device::footprint(ask, bytes, align))
+        return false;
+    if (bytesOut)
+        *bytesOut = bytes;
+    if (alignOut)
+        *alignOut = align;
+    return true;
+}
+
+static bool textureAsk(MTLTextureDescriptor *d, bool blockLinear, gm20b::TextureAsk &ask, bool placed,
+                       uint64_t *bytesOut = nullptr, uint64_t *alignOut = nullptr)
+{
+    return textureAskFromShape(textureShape(d), blockLinear, ask, placed, bytesOut, alignOut);
 }
 
 bool heapTextureAsk(MTLTextureDescriptor *d, bool blockLinear, gm20b::TextureAsk &ask)
@@ -437,16 +459,14 @@ void gm20bHeapForget(SwitchMetalHeap *heap, uint64_t va)
         f && d.textureType == MTLTextureTypeTextureBuffer)
         return {NSUInteger((gm20b::texelBufferBytes(uint32_t(d.pixelFormat), d.width, f->bpp) + 15) & ~uint64_t(15)),
                 16};
-    MTLTextureDescriptor *asked = d;
-    if (uint32_t(d.storageMode) == gm20b::shapes::kManaged) {
-        asked = [d copy];
-        asked.storageMode = MTLStorageModeShared;
-    }
+    gm20b::shapes::TextureShape asked = s;
+    if (asked.storage == gm20b::shapes::kManaged)
+        asked.storage = uint32_t(MTLStorageModeShared);
     bool blockLinear;
     gm20b::TextureAsk ask;
-    uint64_t bytes, align;
-    if (arenaKind(asked.storageMode, blockLinear) && textureAsk(asked, blockLinear, ask, false) &&
-        gm20b::Device::footprint(ask, bytes, align))
+    uint64_t bytes = 0, align = 0;
+    if (arenaKind(MTLStorageMode(asked.storage), blockLinear) &&
+        textureAskFromShape(asked, blockLinear, ask, false, &bytes, &align))
         return {NSUInteger(bytes), NSUInteger(align)};
     // every shape the device makes has a footprint (textureAsk takes route()'s creators in its order): one with none is
     // too large to lay out, which the device makes none of either

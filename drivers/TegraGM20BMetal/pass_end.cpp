@@ -417,21 +417,20 @@ void RenderEncoder::end()
     for (uint32_t j = 0; j < pass_.count && j < 8; j++)
         if (pass_.color[j].texture)
             count = j + 1;
+    uint32_t totalBpp = 0;
     for (uint32_t j = 0; j < count; j++) {
-        if (const Texture *t = pass_.color[j].texture)
+        if (const Texture *t = pass_.color[j].texture) {
             colorTarget(p, j, *t, layers);
-        else
+            totalBpp += t->bpp * std::max<uint32_t>(t->samples, 1u);
+        } else {
             disabledTarget(p, j, layers);
+        }
     }
     // targets map to themselves (NVK writes all eight slots of the map; the hardware reads the first `count`), drawn from
     // (0, 0) over the render area
     const Rect area = planeArea();
     renderArea(p, count, area.x1, area.y1);
     zetaTargetWords(p, zs.texture, layers);
-    uint32_t totalBpp = 0;
-    for (uint32_t j = 0; j < count; j++)
-        if (const Texture *t = pass_.color[j].texture)
-            totalBpp += t->bpp * std::max<uint32_t>(t->samples, 1u);
     if (const Texture *z = zs.texture)
         totalBpp += z->bpp * std::max<uint32_t>(z->samples, 1u);
     const uint32_t nextTileSize = tiledCacheTileSize(totalBpp);

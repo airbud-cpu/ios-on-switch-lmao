@@ -500,7 +500,8 @@ bool gm20bPassReadFast(__unsafe_unretained SwitchMetalCommandBuffer *cb, __unsaf
     if (visPtr)
         gm20bRetain(cb, e->_visibility);
     e->_visibilityAccumulate = l.hasVisResultType && readPod<int64_t>(base, l.visResultTypeAt) != 0;
-    std::copy(std::begin(formats), std::end(formats), e->_formats);
+    for (uint32_t i = 0; i < count; ++i)
+        e->_formats[i] = formats[i];
     e->_count = count;
     e->_zeta = zetaFmt;
     e->_samples = std::max(colorSamples, 1u);

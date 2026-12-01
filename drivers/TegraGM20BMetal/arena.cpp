@@ -307,7 +307,7 @@ void Device::arenaFree(std::unique_lock<gm20b::Mutex> &l, Span &s, DeferredFrees
 {
     waitArena(l, s.chunk);
     Arena &a = arenas_[s.chunk];
-    delete s.storage;
+    recycleArenaStorage(s.storage);
     a.place.release(s.offset, s.bytes);
     s = {};
     if (a.dying && !a.leases && !a.aliasLeases)
@@ -895,9 +895,17 @@ bool Device::backPlacement(std::unique_lock<gm20b::Mutex> &l, uint32_t index, ui
 }
 
 const ArenaStorage *Device::arenaStorage(const Arena &arena, uint32_t index, uint64_t offset, uint64_t bytes,
-                                         uint64_t va, uint32_t kind) const
+                                         uint64_t va, uint32_t kind)
 {
-    auto *storage = new ArenaStorage;
+    ArenaStorage *storage = nullptr;
+    if (!arenaStoragePool_.empty()) {
+        storage = arenaStoragePool_.back();
+        arenaStoragePool_.pop_back();
+        storage->first = {};
+        storage->rest.clear();
+    } else {
+        storage = new ArenaStorage;
+    }
     storage->arena = index;
     storage->offset = offset;
     storage->cpu = arena.cpu + offset;
@@ -927,6 +935,19 @@ const ArenaStorage *Device::arenaStorage(const Arena &arena, uint32_t index, uin
         });
     }
     return storage;
+}
+
+void Device::recycleArenaStorage(const ArenaStorage *storage)
+{
+    if (!storage)
+        return;
+    auto *owned = const_cast<ArenaStorage *>(storage);
+    owned->multiKindGen.reset();
+    owned->rest.clear();
+    if (arenaStoragePool_.size() < 64)
+        arenaStoragePool_.push_back(owned);
+    else
+        delete owned;
 }
 
 bool Device::restoreArena(uint32_t arena)

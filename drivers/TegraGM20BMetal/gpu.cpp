@@ -408,6 +408,8 @@ Device::~Device()
         k_.closeChannel(ch);
     for (Backing *b : trimmedBackings_)
         delete b;
+    for (ArenaStorage *s : arenaStoragePool_)
+        delete s;
 }
 
 uint32_t Device::contextWords() const

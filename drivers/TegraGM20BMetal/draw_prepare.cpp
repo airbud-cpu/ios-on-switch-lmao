@@ -404,7 +404,7 @@ __attribute__((always_inline)) inline bool RenderEncoder::writeSetEntry(Pipeline
 }
 
 bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uint32_t vFirst, uint32_t vCount,
-                            bool indexed, const char **why)
+                            bool indexed, const char **why, const PrecomputedDrawGeometry *pre)
 {
     SWITCH_METAL_ENCODE_SPAN(Prepare);
     if (pl->strideTwin && bindStridePastStream(*pl->rec))
@@ -441,7 +441,14 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
     // the pixels it may write: its scissor within its viewport's pixels (m2v vk_scissors, viewport_pixels), over each
     // viewport its vertex function may choose
     uint32_t x[2], y[2];
-    viewportPixels(vp_, {sc_[0], sc_[1], sc_[0] + sc_[2], sc_[1] + sc_[3]}, areaW_, areaH_, x, y);
+    if (pre && pre->hasVp0Limit) {
+        x[0] = pre->vp0Limit.x0;
+        y[0] = pre->vp0Limit.y0;
+        x[1] = pre->vp0Limit.x1;
+        y[1] = pre->vp0Limit.y1;
+    } else {
+        viewportPixels(vp_, {sc_[0], sc_[1], sc_[0] + sc_[2], sc_[1] + sc_[3]}, areaW_, areaH_, x, y);
+    }
     for (uint32_t j = 1; pl->viewportIndex && j < views_.viewports && views_.extra; j++) {
         uint32_t xj[2], yj[2];
         viewportPixels(views_.extra->vp[j],
@@ -500,13 +507,26 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
     std::optional<WrittenRegion::Analysis> geometryAnalysis;
     Pipeline *twin = splitBase;
     if (needGeometry) {
-        DrawGeometry g;
-        if (needCover || splitBase->writeBits || (splitBase->fetchBits & ~splitBase->storageBits))
-            g = geometry(*splitBase, primitive, first, indexed ? drawIndexCount_ : count, limit);
-        else
-            g.limit = limit;
-        geometryAnalysis.emplace(
-            geometryCache_.analysis(g, bindingRevision_, cb_->geometryBudget_, &cb_->scratch_->geometryPool));
+        const bool reusePre =
+            !indexed && pre && pre->analysis && pre->geomPipe && pre->vp0Limit.x0 == limit.x0 &&
+            pre->vp0Limit.y0 == limit.y0 && pre->vp0Limit.x1 == limit.x1 && pre->vp0Limit.y1 == limit.y1 &&
+            (needCover || splitBase->writeBits || (splitBase->fetchBits & ~splitBase->storageBits)) &&
+            (pre->geomPipe == splitBase || (pre->geomPipe->caTransform == splitBase->caTransform &&
+                                            pre->geomPipe->positionComponents == splitBase->positionComponents &&
+                                            pre->geomPipe->positionOffset == splitBase->positionOffset &&
+                                            pre->geomPipe->rec->vertexSlot == splitBase->rec->vertexSlot &&
+                                            pre->geomPipe->rec->vertexStride == splitBase->rec->vertexStride));
+        if (reusePre) {
+            geometryAnalysis.emplace(*pre->analysis);
+        } else {
+            DrawGeometry g;
+            if (needCover || splitBase->writeBits || (splitBase->fetchBits & ~splitBase->storageBits))
+                g = geometry(*splitBase, primitive, first, indexed ? drawIndexCount_ : count, limit);
+            else
+                g.limit = limit;
+            geometryAnalysis.emplace(
+                geometryCache_.analysis(g, bindingRevision_, cb_->geometryBudget_, &cb_->scratch_->geometryPool));
+        }
     }
     SWITCH_METAL_ENCODE_BEGIN(variantSpan, Variant);
     if (hasSplit)
@@ -763,13 +783,14 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
                              raster_.winding == held.winding && raster_.fill == held.fill &&
                              icb::triangles(primitive) == held.bias && !held.biasConstant && !held.biasSlope &&
                              !held.biasClamp;
-    Raster raster;
-    if (plainRaster) {
-        raster = held;
-    } else {
-        raster = rasterFor(primitive);
-        writeRaster(p, raster);
+    Raster customRaster;
+    const Raster *rasterPtr = &held;
+    if (__builtin_expect(!plainRaster, 0)) {
+        customRaster = rasterFor(primitive);
+        writeRaster(p, customRaster);
+        rasterPtr = &customRaster;
     }
+    const Raster &raster = *rasterPtr;
     const bool dynamicBlend = r.halfBlendColorWord;
     const auto rootTableDirty = [&](uint32_t k) {
         return r.rootSlots[k] && r.rootTableWord[k] && r.rootTableWord[k] <= 31 &&
@@ -783,9 +804,10 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
                                   amplificationDirty_) ||
                                  r.pulledStride[0][1] || r.arrayLengthWord || r.viewportCountWord;
     const bool rebinds = pl != emitted_;
-    if (pl != emitted_ || residualMask || residualsPushed_ || (dynamicBlend && blendColorDirty_) ||
-        r.shaderTests.flags || shadowStencil(r.shaderTests) || slotRootsDirty || (patches && tessWordsDirty_) ||
-        drawnWordsDirty || holesMoved) {
+    if (__builtin_expect(rebinds || residualMask || residualsPushed_ || (dynamicBlend && blendColorDirty_) ||
+                             r.shaderTests.flags || shadowStencil(r.shaderTests) || slotRootsDirty ||
+                             (patches && tessWordsDirty_) || drawnWordsDirty || holesMoved,
+                         0)) {
         if (pl != emitted_) {
             blendColorDirty_ |= pl->constantBlend || dynamicBlend;
             if (cb_->extrasLive_ && cb_->extrasLive_ != pl) {

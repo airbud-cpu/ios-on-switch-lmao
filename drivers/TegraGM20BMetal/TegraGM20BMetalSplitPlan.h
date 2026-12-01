@@ -16,10 +16,17 @@ inline gm20b::Pipeline *nativeOf(const gm20b::RasterState &state)
     return drawn;
 }
 
+struct SwitchMetalPassStorageMasks {
+    uint8_t storageMask = 0;
+    uint8_t arrayedStorageMask = 0;
+    bool mayFetch = false;
+};
+
 // The colors the pass's draws bind as storage images, and of those as 2D arrays (gm20b::PassDesc::storageMask,
 // arrayedStorageMask)
+template <typename Masks>
 __attribute__((objc_externally_retained)) inline void passStorageMasks(SwitchMetalCommandBuffer *cb, size_t begin,
-                                                                       gm20b::PassDesc &p, bool own = false)
+                                                                       Masks &p, bool own = false)
 {
     const void *lastPipe = nullptr, *lastNative = nullptr, *lastVar = nullptr;
     bool haveLast = false;

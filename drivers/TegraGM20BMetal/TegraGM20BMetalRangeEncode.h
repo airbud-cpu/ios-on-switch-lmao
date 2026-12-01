@@ -164,7 +164,7 @@ private:
     void shadowCopies(const std::vector<const void *> &back, const std::vector<const void *> &fill);
     void beginKernelShadows(size_t encoderAt);
     void endKernelShadows();
-    bool command(size_t at);
+    bool command(size_t at, const SwitchMetalPlanOperation &op);
     bool beginPass(size_t at);
     bool endEncoder(size_t at);
     bool endEncoders();

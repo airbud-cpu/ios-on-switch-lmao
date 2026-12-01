@@ -93,8 +93,7 @@ void RenderEncoder::remake()
     const uint16_t streams = streamsBound_;
     const uint8_t shadows = shadowMask_;
     const uint8_t memless = memorylessMask_;
-    pass_.count = 0;
-    pass_.depthStencil.texture = nullptr;
+    pass_.resetActive();
     if (cold) {
         if (cold & kColdTess)
             tess_ = Tessellation{};
@@ -156,7 +155,7 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
     e.bindingRevision_ = ++geometryRevision_;
     e.cb_ = this;
     e.dev_ = dev_;
-    e.pass_ = pass;
+    e.pass_.copyActiveFrom(pass);
     e.mayFetch_ = pass.mayFetch;
     SWITCH_METAL_PROFD(e.prologueMark_ = dev_->spans_.reserve());
     SWITCH_METAL_DIAGNOSTIC(if (drawTimes_) e.timePassBegin());
@@ -173,12 +172,15 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
         "attachments of different sample counts, which Metal's validation layer stops "
         "(MTLRenderPipeline.h rasterSampleCount: the samples per fragment of the "
         "render pass)";
+    const uint32_t colorCount = std::min(pass.count, 8u);
     uint8_t samples = 0;
-    for (uint32_t j = 0; j < pass.count && j < 8; j++)
+    bool anyRotation = false;
+    for (uint32_t j = 0; j < colorCount; j++)
         if (const Texture *t = pass.color[j].texture) {
             if (samples && t->samples != samples)
                 return refused(kSampleCounts);
             samples = t->samples;
+            anyRotation |= t->rotation != 0;
         }
     const uint8_t zetaSamples = zeta ? zeta->samples : 0;
     if (zetaSamples && samples && zetaSamples != samples) {
@@ -189,8 +191,12 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
         e.rasterSamples_ = zetaSamples;
     }
     e.samples_ = std::max<uint8_t>(samples ? samples : zetaSamples, 1);
-    if (const RotatedRefusal turn = passRotation(pass, e.rot_); turn != RotatedRefusal::None)
-        return refused(rotatedRefusalText(turn));
+    if (__builtin_expect(anyRotation, 0)) {
+        if (const RotatedRefusal turn = passRotation(pass, e.rot_); turn != RotatedRefusal::None)
+            return refused(rotatedRefusalText(turn));
+    } else {
+        e.rot_ = {};
+    }
     if (e.rot_.turned() && e.rasterSamples_ > e.samples_)
         return refused("a turned pass beside a depth/stencil of more samples than its colour: no form built");
     if (const char *layered = layeredRefusal(pass, e.samples_, e.rot_.turned()))
@@ -211,13 +217,26 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
     };
     const bool hidden = !zeta && pass.hiddenZeta;
     bool blockLinear = zeta != nullptr || hidden || layers > 1, pitchTarget = false;
-    for (uint32_t j = 0; j < pass.count && j < 8; j++)
-        if (const Texture *t = pass.color[j].texture; t && !backed(*t)) {
+    uint8_t baseScratchMask = 0, pitchMask = 0;
+    bool needsColorCheck = false;
+    for (uint32_t j = 0; j < colorCount; j++) {
+        const Texture *t = pass.color[j].texture;
+        if (!t)
+            continue;
+        needsColorCheck |= !t->renderable;
+        if (backed(*t)) {
+            baseScratchMask |= uint8_t(1u << j);
+        } else {
             if (t->blockLinear || t->shadowTarget || (pass.arrayedStorageMask >> j & 1))
                 blockLinear = true;
             else
                 pitchTarget = true;
+            if (!t->blockLinear)
+                pitchMask |= uint8_t(1u << j);
+            if (t->shadowTarget || t->zetaPages || t->zeta || shortOf(*t))
+                baseScratchMask |= uint8_t(1u << j);
         }
+    }
     blockLinear |= !pitchTarget;
     // the device's backings: those the last passes asked the same of with no lock, else under the device's lock once a
     // pass however many attachments need one (the compression thread trims them under it)
@@ -256,63 +275,63 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
             backings_.push_back(b);
         }
     }
-    uint8_t scratchMask = 0;
-    for (uint32_t j = 0; j < pass.count && j < 8; ++j)
-        if (const Texture *t = pass.color[j].texture; t && (backed(*t) || t->shadowTarget || t->zetaPages || t->zeta ||
-                                                            shortOf(*t) || (blockLinear && !t->blockLinear)))
-            scratchMask |= uint8_t(1u << j);
-    const auto scratchTags =
-        transientColorTags(scratchMask, pass.metalDraws ? kTransientColorTag : kDriverPassColorTag);
-    for (uint32_t j = 0; j < pass.count && j < 8; j++) {
-        const Texture *t = pass.color[j].texture;
-        if (!t)
-            continue;
-        // a depth texture as a colour attachment: a view of its colour twin (zeta_colour.h)
-        const uint32_t depthColour = t->zeta && t->samples <= 1 ? depthAsColourFormat(t->format) : 0;
-        if (t->zeta && !depthColour)
-            return refused("a depth/stencil texture as a colour attachment the driver keeps no bits of: a "
-                           "multisampled one, or of a format with no colour twin");
-        if (!t->renderable && !t->shadowTarget && !depthColour)
-            return refused("a colour attachment the driver does not render to (pass.fmt's at record)");
-        const bool isBacked = backed(*t);
-        const bool mixed = blockLinear && !t->blockLinear && !isBacked;
-        const bool needsShadow =
-            (!isBacked && (t->shadowTarget || t->zetaPages || depthColour || shortOf(*t))) || mixed;
-        if (!needsShadow && !isBacked)
-            continue;
-        Texture ownCopy;
-        const Texture &own = depthColour ? (ownCopy = zetaColourView(*t, depthColour)) : *t;
-        if (needsShadow) {  // rendered through a pool image (end(): copied in before, back after)
-            SWITCH_METAL_DIAGNOSTIC(dev_->stats.xrPlaneShadows += t->xrPlane != 0);
-            if (mixed) {
-                SWITCH_METAL_DIAGNOSTIC(dev_->stats.rtMixed++);
-            } else if (t->shadowTarget) {
-                SWITCH_METAL_DIAGNOSTIC(dev_->stats.rtUnaligned++);
-                SWITCH_METAL_DIAGNOSTIC(dev_->stats.rtUnalignedPitch = t->pitch);
-                SWITCH_METAL_DIAGNOSTIC(dev_->stats.rtUnalignedVa = uint32_t(t->va & 255));
+    const uint8_t scratchMask = baseScratchMask | (blockLinear ? pitchMask : uint8_t(0));
+    if (scratchMask || needsColorCheck) {
+        const auto scratchTags =
+            scratchMask ? transientColorTags(scratchMask, pass.metalDraws ? kTransientColorTag : kDriverPassColorTag)
+                        : std::array<uint32_t, 8>{};
+        for (uint32_t j = 0; j < colorCount; j++) {
+            const Texture *t = pass.color[j].texture;
+            if (!t)
+                continue;
+            // a depth texture as a colour attachment: a view of its colour twin (zeta_colour.h)
+            const uint32_t depthColour = t->zeta && t->samples <= 1 ? depthAsColourFormat(t->format) : 0;
+            if (t->zeta && !depthColour)
+                return refused("a depth/stencil texture as a colour attachment the driver keeps no bits of: a "
+                               "multisampled one, or of a format with no colour twin");
+            if (!t->renderable && !t->shadowTarget && !depthColour)
+                return refused("a colour attachment the driver does not render to (pass.fmt's at record)");
+            const bool isBacked = backed(*t);
+            const bool mixed = blockLinear && !t->blockLinear && !isBacked;
+            const bool needsShadow =
+                (!isBacked && (t->shadowTarget || t->zetaPages || depthColour || shortOf(*t))) || mixed;
+            if (!needsShadow && !isBacked)
+                continue;
+            Texture ownCopy;
+            const Texture &own = depthColour ? (ownCopy = zetaColourView(*t, depthColour)) : *t;
+            if (needsShadow) {  // rendered through a pool image (end(): copied in before, back after)
+                SWITCH_METAL_DIAGNOSTIC(dev_->stats.xrPlaneShadows += t->xrPlane != 0);
+                if (mixed) {
+                    SWITCH_METAL_DIAGNOSTIC(dev_->stats.rtMixed++);
+                } else if (t->shadowTarget) {
+                    SWITCH_METAL_DIAGNOSTIC(dev_->stats.rtUnaligned++);
+                    SWITCH_METAL_DIAGNOSTIC(dev_->stats.rtUnalignedPitch = t->pitch);
+                    SWITCH_METAL_DIAGNOSTIC(dev_->stats.rtUnalignedVa = uint32_t(t->va & 255));
+                }
+                // a zeta's view takes plain memory: gpu.x1.ce_compressed proved the copy engine over compressed BGRA8 and
+                // RGBA16Float texels, not over a zeta's depth bits and stencil
+                Texture *b =
+                    backing(shortOf(*t) ? layered(own) : own, scratchTags[j], blockLinear,
+                            !own.zetaPages && (dev_->storageCompressedOk() || !(pass.storageMask >> j & 1)), true);
+                if (!b || !b->renderable)
+                    return refused(kNoMemory);
+                e.pass_.color[j].texture = b;
+                e.shadowOf_[j] = t;
+                e.shadowMask_ |= uint8_t(1u << j);
+                backings_.push_back(b);
+                continue;
             }
-            // a zeta's view takes plain memory: gpu.x1.ce_compressed proved the copy engine over compressed BGRA8 and
-            // RGBA16Float texels, not over a zeta's depth bits and stencil
-            Texture *b = backing(shortOf(*t) ? layered(own) : own, scratchTags[j], blockLinear,
-                                 !own.zetaPages && (dev_->storageCompressedOk() || !(pass.storageMask >> j & 1)), true);
-            if (!b || !b->renderable)
+            // back it for this pass
+            const bool plainShape = layers == 1 && !e.rot_.turned() && own.layers == 1;
+            Texture *b = backing(plainShape ? own : layered(planeShaped(own, e.rot_)), scratchTags[j], blockLinear,
+                                 layers == 1 && (dev_->storageCompressedOk() || !(pass.storageMask >> j & 1)));
+            if (!b)
                 return refused(kNoMemory);
             e.pass_.color[j].texture = b;
-            e.shadowOf_[j] = t;
-            e.shadowMask_ |= uint8_t(1u << j);
+            e.memoryless_[j] = true;
+            e.memorylessMask_ |= uint8_t(1u << j);
             backings_.push_back(b);
-            continue;
         }
-        // back it for this pass
-        const bool plainShape = layers == 1 && !e.rot_.turned() && own.layers == 1;
-        Texture *b = backing(plainShape ? own : layered(planeShaped(own, e.rot_)), scratchTags[j], blockLinear,
-                             layers == 1 && (dev_->storageCompressedOk() || !(pass.storageMask >> j & 1)));
-        if (!b)
-            return refused(kNoMemory);
-        e.pass_.color[j].texture = b;
-        e.memoryless_[j] = true;
-        e.memorylessMask_ |= uint8_t(1u << j);
-        backings_.push_back(b);
     }
     if (hidden) {
         Texture *b = backing(e.hiddenZetaShape(pass), 0, false, true);
@@ -359,16 +378,6 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
         zcullHeld = dev_->zcullCarry_.findPersistent(zeta->va, dev_->channelGeneration());
         zcullFromPersistent = zcullHeld.zetaVa != 0;
     }
-    for (uint32_t j = 0; j < e.pass_.count && j < 8; ++j) {
-        if (const Texture *texture = e.pass_.color[j].texture)
-            use(*texture, true);
-        if (const Texture *shadow = e.shadowOf_[j])
-            noteArenaKind(shadow->storageRange().arena);
-    }
-    if (const Texture *texture = e.pass_.depthStencil.texture)
-        use(*texture, true);
-    if (e.zetaShadowOf_)
-        noteArenaKind(e.zetaShadowOf_->storageRange().arena);
     // the render area: from the origin, the smallest attachment's extent, each axis within the pass's target size where it
     // names one (m2v render_pass.rs `area`); Metal's default viewport and scissor cover it (render_state.rs `metal_defaults`)
     // (a separate pair's stencil is an attachment of its own extent, as an M4 Max counts it)
@@ -380,8 +389,46 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
     };
     minExtent(zeta);
     minExtent(pass.separate.stencil);
-    for (uint32_t j = 0; j < pass.count && j < 8; j++)
-        minExtent(e.pass_.color[j].texture);
+    // DontCare can become a clear after later draws establish readBits_. Treat its deferred prologue write like Clear.
+    bool hasStoredDontCare = false, hasStoredClear = false, hasNarrowable = false, volatileColor = false;
+    for (uint32_t j = 0; j < colorCount; ++j) {
+        const ColorAttachment &a = e.pass_.color[j];
+        const Texture *texture = a.texture;
+        const Texture *shadow = e.shadowOf_[j];
+        if (texture) {
+            use(*texture, true);
+            minExtent(texture);
+            if (a.load != ColorAttachment::Load) {
+                e.attachmentWrites_.rop |= uint8_t(1u << j);
+                e.clearableMask_ |= uint8_t(1u << j);
+                // a target the pass does not load starts over: no earlier rung-2 blend is under what it draws (rule fetch.blend)
+                if (const Texture *orig = pass.color[j].texture;
+                    orig && __atomic_load_n(&orig->ropBlendSerial, __ATOMIC_RELAXED) != 0)
+                    __atomic_store_n(&orig->ropBlendSerial, uint64_t(0), __ATOMIC_RELAXED);
+                if (shadow && shadow != pass.color[j].texture &&
+                    __atomic_load_n(&shadow->ropBlendSerial, __ATOMIC_RELAXED) != 0)
+                    __atomic_store_n(&shadow->ropBlendSerial, uint64_t(0), __ATOMIC_RELAXED);
+            }
+            if (!shadow && texture->storageRange().gpuVolatile)
+                volatileColor = true;
+            const bool mem = e.memoryless_[j];
+            if (a.load == ColorAttachment::Clear) {
+                hasStoredClear |= a.store && !mem;
+                hasNarrowable |= clearSeenOnlyByDraws(a.store, e.samples_, false, e.pass_.drawn);
+            } else if (a.load == ColorAttachment::DontCare) {
+                if (mem)
+                    hasNarrowable |= clearSeenOnlyByDraws(a.store, e.samples_, false, e.pass_.drawn);
+                else
+                    hasStoredDontCare |= a.store;
+            }
+        }
+        if (shadow)
+            noteArenaKind(shadow->storageRange().arena);
+    }
+    if (const Texture *texture = e.pass_.depthStencil.texture)
+        use(*texture, true);
+    if (e.zetaShadowOf_)
+        noteArenaKind(e.zetaShadowOf_->storageRange().arena);
     if (e.rot_.turned())
         frameArea(pass, e.rot_, e.areaW_, e.areaH_);
     if (pass.width)
@@ -420,29 +467,6 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
                 dev_->zcullCarry_.noteWanted(zeta->va);
         } else if (!pass.depthStencil.clearDepth && zask.on && zask.depth) {
             dev_->zcullCarry_.noteWanted(zeta->va);
-        }
-    }
-    // DontCare can become a clear after later draws establish readBits_. Treat its deferred prologue write like Clear.
-    bool hasStoredDontCare = false, hasStoredClear = false, hasNarrowable = false, volatileColor = false;
-    for (uint32_t j = 0; j < pass.count && j < 8; j++) {
-        const ColorAttachment &a = e.pass_.color[j];
-        if (!a.texture)
-            continue;
-        if (a.load != ColorAttachment::Load) {
-            e.attachmentWrites_.rop |= uint8_t(1u << j);
-            e.clearableMask_ |= uint8_t(1u << j);
-        }
-        if (!e.shadowOf_[j] && a.texture->storageRange().gpuVolatile)
-            volatileColor = true;
-        const bool mem = e.memoryless_[j];
-        if (a.load == ColorAttachment::Clear) {
-            hasStoredClear |= a.store && !mem;
-            hasNarrowable |= clearSeenOnlyByDraws(a.store, e.samples_, false, e.pass_.drawn);
-        } else if (a.load == ColorAttachment::DontCare) {
-            if (mem)
-                hasNarrowable |= clearSeenOnlyByDraws(a.store, e.samples_, false, e.pass_.drawn);
-            else
-                hasStoredDontCare |= a.store;
         }
     }
     e.passHasVolatileColor_ = volatileColor;
@@ -484,8 +508,15 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
         e.viewport_[7] = ch << 16;
         e.viewportDirty_ = true;
         e.views_.viewports = 1;
+        e.sc_[0] = 0;
+        e.sc_[1] = 0;
+        e.sc_[2] = e.areaW_;
+        e.sc_[3] = e.areaH_;
+        e.scissor_[0] = e.areaW_ << 16;
+        e.scissor_[1] = e.areaH_ << 16;
+        e.scissorDirty_ = true;
+        e.views_.scissors = 1;
     }
-    e.setScissor(0, 0, e.areaW_, e.areaH_);
     e.extrasAtBegin_ = extrasLive_;
     if (extrasLive_) {
         heldSegment_.lose();
@@ -494,12 +525,6 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
         heldSegment_.passBoundary();
     }
     extrasLive_ = nullptr;
-    // a target the pass does not load starts over: no earlier rung-2 blend is under what it draws (rule fetch.blend)
-    for (uint32_t j = 0; j < pass.count && j < 8; j++)
-        if (pass.color[j].texture && pass.color[j].load != ColorAttachment::Load)
-            for (const Texture *t : {static_cast<const Texture *>(pass.color[j].texture), e.shadowOf_[j]})
-                if (t && __atomic_load_n(&t->ropBlendSerial, __ATOMIC_RELAXED) != 0)
-                    __atomic_store_n(&t->ropBlendSerial, uint64_t(0), __ATOMIC_RELAXED);
     passes++;
     inRender_ = true;
     return &e;

@@ -182,6 +182,7 @@ bool RenderEncoder::draw(uint32_t primitive, uint32_t first, uint32_t count, uin
     if (!pl)
         return true;  // m2v drops a draw without a pipeline (parity 0006) the same way
     bool ordered = false;
+    PrecomputedDrawGeometry pre;
     if (__builtin_expect((pl->fetchBits | pl->storageBits) != 0, 0)) {
         DrawFormHint hint;
         if (count && instances) {
@@ -190,17 +191,20 @@ bool RenderEncoder::draw(uint32_t primitive, uint32_t first, uint32_t count, uin
             const PixelBox limit = {x[0], y[0], x[1], y[1]};
             hint.ropBox = limit;
             hint.hasRopBox = true;
+            pre.vp0Limit = limit;
+            pre.hasVp0Limit = true;
             const bool wantDisjoint = pl->storageBits && instances == 1 && (primitive == 3 || primitive == 4) &&
                                       count >= (primitive == 3 ? 6u : 4u) && count <= WrittenRegion::kMaxVertices;
             const bool wantTightBox = pl->caTransform && __atomic_load_n(&pl->fetchFree, __ATOMIC_ACQUIRE) != nullptr;
             if (wantDisjoint || wantTightBox) {
                 const DrawGeometry g = geometry(*pl, primitive, first, count, limit);
                 if (g.bounded) {
-                    WrittenRegion::Analysis analysis = geometryCache_.analysis(
-                        g, bindingRevision_, cb_->geometryBudget_, &cb_->scratch_->geometryPool);
-                    hint.ropBox = analysis.cachedBox();
+                    pre.geomPipe = pl;
+                    pre.analysis.emplace(geometryCache_.analysis(g, bindingRevision_, cb_->geometryBudget_,
+                                                                 &cb_->scratch_->geometryPool));
+                    hint.ropBox = pre.analysis->cachedBox();
                     if (wantDisjoint)
-                        hint.disjointQuads = WrittenRegion::nonOverlappingQuads(analysis, primitive == 3);
+                        hint.disjointQuads = WrittenRegion::nonOverlappingQuads(*pre.analysis, primitive == 3);
                 }
             }
         }
@@ -224,7 +228,7 @@ bool RenderEncoder::draw(uint32_t primitive, uint32_t first, uint32_t count, uin
         if (!count || !instances)
             return true;
     }
-    if (!prepare(pl, primitive, first, first, count, false, why))
+    if (!prepare(pl, primitive, first, first, count, false, why, pre.hasVp0Limit ? &pre : nullptr))
         return skippedDraw();
     const MixedDraw mixed = __builtin_expect(rasterSamples_ <= samples_, 1) ? MixedDraw::Whole : mixedForm(*emitted_);
     const bool split = splitsSamples(mixed);

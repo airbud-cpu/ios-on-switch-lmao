@@ -4,6 +4,9 @@
 #include "bound_texture.h"
 #include "draw_check.h"
 #include "xr_pools.h"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 @implementation SwitchMetalRenderEncoder (Bindings)
 
@@ -93,6 +96,34 @@ static inline void copyBytes16(uint8_t *__restrict dst, const void *__restrict s
 {
     const auto *s = static_cast<const uint8_t *>(src);
     if (__builtin_expect(length <= 256u && (length & 15u) == 0u && length != 0u, 1)) {
+#if defined(__aarch64__)
+        if (length == 64u) {
+            const uint8x16_t v0 = vld1q_u8(s);
+            const uint8x16_t v1 = vld1q_u8(s + 16);
+            const uint8x16_t v2 = vld1q_u8(s + 32);
+            const uint8x16_t v3 = vld1q_u8(s + 48);
+            vst1q_u8(dst, v0);
+            vst1q_u8(dst + 16, v1);
+            vst1q_u8(dst + 32, v2);
+            vst1q_u8(dst + 48, v3);
+            return;
+        }
+        if (length == 256u) {
+            for (uint32_t off = 0; off < 256u; off += 64u) {
+                const uint8x16_t v0 = vld1q_u8(s + off);
+                const uint8x16_t v1 = vld1q_u8(s + off + 16);
+                const uint8x16_t v2 = vld1q_u8(s + off + 32);
+                const uint8x16_t v3 = vld1q_u8(s + off + 48);
+                vst1q_u8(dst + off, v0);
+                vst1q_u8(dst + off + 16, v1);
+                vst1q_u8(dst + off + 32, v2);
+                vst1q_u8(dst + off + 48, v3);
+            }
+            return;
+        }
+        for (uint32_t off = 0; off < length; off += 16u)
+            vst1q_u8(dst + off, vld1q_u8(s + off));
+#else
         for (uint32_t off = 0; off < length; off += 16u) {
             uint64_t lo, hi;
             memcpy(&lo, s + off, 8);
@@ -100,6 +131,7 @@ static inline void copyBytes16(uint8_t *__restrict dst, const void *__restrict s
             memcpy(dst + off, &lo, 8);
             memcpy(dst + off + 8, &hi, 8);
         }
+#endif
         return;
     }
     if (length)

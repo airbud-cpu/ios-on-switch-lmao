@@ -171,9 +171,8 @@ void Device::plainFree(Backing &b, DeferredFrees &deferred)
 Texture *Device::lastBacking(const Texture &m, uint32_t tag, bool blockLinear, bool compression, bool copied)
 {
     const uint64_t epoch = backingEpoch_.load(std::memory_order_acquire);
-    for (const BackingAsk &ask : asks_) {
-        if (ask.epoch != epoch || !ask.same(m, tag, blockLinear, compression, copied, kindProbes()))
-            continue;
+    const uint8_t probed = kindProbes();
+    const auto takeHit = [&](const BackingAsk &ask) -> Texture * {
         Backing *b = ask.backing;
         const uint64_t closed = closedCount_.load(std::memory_order_relaxed);
         // Once this command buffer has published lastClosed == closed, trimBackings sees backingStale == false until
@@ -184,6 +183,19 @@ Texture *Device::lastBacking(const Texture &m, uint32_t tag, bool blockLinear, b
         b->lastClosed.store(closed, std::memory_order_seq_cst);
         // a trim moves the epoch before it reads the stamps: one that began since reads ours or is seen here
         return backingEpoch_.load(std::memory_order_seq_cst) == epoch ? &b->texture : nullptr;
+    };
+    const uint32_t hint = lastHitAsk_.load(std::memory_order_relaxed) & uint32_t(asks_.size() - 1);
+    if (const BackingAsk &ask = asks_[hint];
+        ask.epoch == epoch && ask.same(m, tag, blockLinear, compression, copied, probed))
+        return takeHit(ask);
+    for (uint32_t i = 0; i < asks_.size(); ++i) {
+        if (i == hint)
+            continue;
+        const BackingAsk &ask = asks_[i];
+        if (ask.epoch != epoch || !ask.same(m, tag, blockLinear, compression, copied, probed))
+            continue;
+        lastHitAsk_.store(i, std::memory_order_relaxed);
+        return takeHit(ask);
     }
     return nullptr;
 }
@@ -206,7 +218,9 @@ Texture *Device::backing(std::unique_lock<gm20b::Mutex> &l, DeferredFrees &defer
             lastBackings_[tag] = b;
         ask.backing = b;
         ask.epoch = backingEpoch_.load(std::memory_order_relaxed);
-        asks_[nextAsk_++ % asks_.size()] = ask;
+        const uint32_t slot = nextAsk_++ & uint32_t(asks_.size() - 1);
+        asks_[slot] = ask;
+        lastHitAsk_.store(slot, std::memory_order_relaxed);
         return &b->texture;
     };
     const auto matches = [&](const Backing *b) {

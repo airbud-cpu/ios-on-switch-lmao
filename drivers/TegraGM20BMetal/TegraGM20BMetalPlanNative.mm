@@ -18,12 +18,75 @@ struct NativePlanSink {
     const uint64_t *viewArrays;
     uint32_t *namedBytesChunk;
 
+    void renderBufferBatch(uint32_t stage, const gm20b::BufferSnapshots &table, uint32_t from, uint32_t to,
+                           gm20b::StateCursor &cursor, bool own)
+    {
+        const auto *entries = table.entriesData(own);
+        const auto &toEntry = entries[to];
+        const bool hasOld = from != gm20b::kNoSnapshot;
+        const uint32_t edited =
+            hasOld ? (to == from + 1 ? toEntry.changed : gm20b::BufferSnapshots::kAllSlots) : toEntry.bound;
+        if (!hasOld && !edited)
+            return;
+        const auto *chunks = table.chunksData(own);
+        const auto &toHeader = toEntry.header;
+        const auto &fromHeader = entries[hasOld ? from : to].header;
+        uint32_t slots =
+            hasOld ? gm20b::slotsToCompare(edited, from, 31, cursor) : (edited & gm20b::firstSlots<uint32_t>(31));
+        if (!slots)
+            return;
+        SWITCH_METAL_ENCODE_SPAN(Apply);
+        const uint32_t stageIdx = stage - 1;
+        const bool hasTouchedStrides = stage == 1 && render->hasTouchedStrides();
+        uint32_t movedBits = 0;
+        uint32_t cachedChunkIdx = UINT32_MAX;
+        const gm20b::Buffer *cachedChunk = nullptr;
+        uint32_t appliedCount = 0;
+        for (; slots; slots &= slots - 1) {
+            const uint32_t slot = uint32_t(__builtin_ctz(slots));
+            const auto &cur = chunks[toHeader[slot >> 2]][slot & 3];
+            if (cur.source == gm20b::BufferBinding::Source::Unset ||
+                (hasOld && cur == chunks[fromHeader[slot >> 2]][slot & 3]))
+                continue;
+            if (__builtin_expect(cur.source == gm20b::BufferBinding::Source::Bytes &&
+                                     (stage != 1 || (!hasTouchedStrides && cur.stride == gm20b::kStaticStride)),
+                                 1)) {
+                ++appliedCount;
+                SWITCH_METAL_ENCODE_SPAN(Uniforms);
+                if (__builtin_expect(cur.chunk != cachedChunkIdx, 0)) {
+                    cachedChunkIdx = cur.chunk;
+                    cachedChunk = &bytesChunks[cachedChunkIdx];
+                    if (__builtin_expect(!namedBytesChunk || *namedBytesChunk != cachedChunkIdx, 0)) {
+                        commands.use(*cachedChunk, false);
+                        if (namedBytesChunk)
+                            *namedBytesChunk = cachedChunkIdx;
+                    }
+                }
+                if (__builtin_expect(!cachedChunk->wc, 0))
+                    commands.clean(cachedChunk->cpu + cur.offset, std::max<uint32_t>((cur.length + 255) & ~255u, 256));
+                const uint8_t *cpu = cur.shadow
+                                         ? shadowData + cur.shadow - 1
+                                         : (stage == 1 && cachedChunk->wc ? nullptr : cachedChunk->cpu + cur.offset);
+                if (render->setNamedBytesBatched(stageIdx, slot, cachedChunk->va + cur.offset, cur.length, cpu,
+                                                 cachedChunk->va))
+                    movedBits |= 1u << slot;
+            } else {
+                buffer(stage, slot, cur);
+            }
+        }
+        if (movedBits)
+            render->finishBuffersMoved(stageIdx, movedBits);
+        if (appliedCount)
+            SWITCH_METAL_ENCODE_COUNT(Applied, appliedCount);
+    }
+
     void buffer(uint32_t stage, uint32_t slot, const gm20b::BufferBinding &binding)
     {
         SWITCH_METAL_ENCODE_SPAN(Apply);
         SWITCH_METAL_ENCODE_COUNT(Applied);
         if (__builtin_expect(binding.source == gm20b::BufferBinding::Source::Bytes && stage != 3, 1)) {
-            if (stage == 1)
+            if (stage == 1 &&
+                __builtin_expect(binding.stride != gm20b::kStaticStride || render->hasTouchedStrides(), 0))
                 render->setVertexStride(slot, binding.stride);
             SWITCH_METAL_ENCODE_SPAN(Uniforms);
             const gm20b::Buffer &chunk = bytesChunks[binding.chunk];

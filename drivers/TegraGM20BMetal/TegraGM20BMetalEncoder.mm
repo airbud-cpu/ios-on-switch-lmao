@@ -15,24 +15,30 @@
 #include "xr_pools.h"
 #include "zeta_colour.h"
 
+static inline void beginEncoder(__unsafe_unretained SwitchMetalCommandBuffer *cb,
+                                __unsafe_unretained SwitchMetalEncoder *e)
+{
+    if (cb->_active)
+        [(SwitchMetalEncoder *)cb->_active endEncoding];  // Metal: one encoder at a time
+    if (!cb->_recordStartTicks)
+        cb->_recordStartTicks = mach_absolute_time();
+    if (cb->_commandLog)
+        cb->_directIneligible = true;
+    cb->_renderSlots.reset();
+    e->_device = cb->_device;
+    e->_cb = cb;
+    cb->_active = e;
+    cb->_encOpen = false;
+    cb->_encAt = cb->_plan.size();  // its first command is the next one recorded
+    cb->_encOpen = true;
+    cb->_encFailed = false;
+}
+
 @implementation SwitchMetalCommandBuffer (Encoders)
 
 - (void)begin:(__unsafe_unretained SwitchMetalEncoder *)e
 {
-    if (_active)
-        [(SwitchMetalEncoder *)_active endEncoding];  // Metal: one encoder at a time
-    if (!_recordStartTicks)
-        _recordStartTicks = mach_absolute_time();
-    if (_commandLog)
-        _directIneligible = true;
-    _renderSlots.reset();
-    e->_device = _device;
-    e->_cb = self;
-    _active = e;
-    _encOpen = false;
-    _encAt = _plan.size();  // its first command is the next one recorded
-    _encOpen = true;
-    _encFailed = false;
+    beginEncoder(self, e);
 }
 
 static NSUInteger (*gRetainCountIMP)(id, SEL) = nullptr;
@@ -103,7 +109,7 @@ static void resetRenderEncoder(__unsafe_unretained SwitchMetalRenderEncoder *e)
         if (!_commandLog)
             _recycledRenderEncoder = e;
     }
-    [self begin:e];
+    beginEncoder(self, e);
     if (!_commandLog) {
         const uint32_t passAt = uint32_t(_passes.size());
         SwitchMetalPass *fastFacts = _passes.prepareBack();
@@ -332,7 +338,7 @@ static void resetRenderEncoder(__unsafe_unretained SwitchMetalRenderEncoder *e)
     _directIneligible = true;
     SwitchMetalBlitEncoder *e =
         (__bridge_transfer SwitchMetalBlitEncoder *)gm20bPoolNew([SwitchMetalBlitEncoder class]);
-    [self begin:e];
+    beginEncoder(self, e);
     [self record:cmd(OpBlit)];
     return (id<MTLBlitCommandEncoder>)e;
 }
@@ -351,7 +357,7 @@ static void resetRenderEncoder(__unsafe_unretained SwitchMetalRenderEncoder *e)
     SwitchMetalComputeEncoder *e =
         (__bridge_transfer SwitchMetalComputeEncoder *)gm20bPoolNew([SwitchMetalComputeEncoder class]);
     e->_type = type;
-    [self begin:e];
+    beginEncoder(self, e);
     Cmd m = cmd(OpCompute);
     m.a = uint32_t(type);
     [self record:m];

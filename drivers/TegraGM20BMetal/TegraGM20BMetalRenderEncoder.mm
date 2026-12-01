@@ -233,7 +233,8 @@ static void forwardCall(SwitchMetalEncoder *e, SEL selector, const void *argumen
     }
     if (changed && (_hasForms || (_cubicMask[0] | _cubicMask[1]) || gm20b::anySlot(_rawSrgbTextures[0]) ||
                     gm20b::anySlot(_rawSrgbTextures[1]) ||
-                    (drawn && (drawn->writtenSlots || drawn->fetchBits || drawn->rec->shaderTests.flags)) ||
+                    (drawn && (drawn->writtenSlots || (drawn->fetchBits && drawn->depthFormat && !drawn->storageBits) ||
+                               drawn->rec->shaderTests.flags)) ||
                     cb->_passes.own(_passAt).xrPlaneBinds))
         [self prepareDrawnRecord];
 }

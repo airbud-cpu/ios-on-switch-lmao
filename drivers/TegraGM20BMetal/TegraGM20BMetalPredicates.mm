@@ -144,6 +144,8 @@ void answerZero(id object, NSInvocation *invocation)
 gm20b::shapes::TextureShape textureShape(MTLTextureDescriptor *d)
 {
     static const SEL rotation = NSSelectorFromString(@"rotation");
+    static std::atomic<const void *> rotationYes{nullptr};
+    static std::atomic<const void *> rotationNo{nullptr};
     gm20b::shapes::TextureShape s;
     s.type = uint32_t(d.textureType);
     s.format = uint32_t(d.pixelFormat);
@@ -155,7 +157,17 @@ gm20b::shapes::TextureShape textureShape(MTLTextureDescriptor *d)
     s.levels = d.mipmapLevelCount;
     s.samples = d.sampleCount;
     s.array = d.arrayLength;
-    s.rotation = [d respondsToSelector:rotation] ? ((NSUInteger (*)(id, SEL))objc_msgSend)(d, rotation) : 0;
+    const void *cls = (__bridge const void *)object_getClass(d);
+    bool hasRotation;
+    if (cls == rotationYes.load(std::memory_order_relaxed)) {
+        hasRotation = true;
+    } else if (cls == rotationNo.load(std::memory_order_relaxed)) {
+        hasRotation = false;
+    } else {
+        hasRotation = [d respondsToSelector:rotation];
+        (hasRotation ? rotationYes : rotationNo).store(cls, std::memory_order_relaxed);
+    }
+    s.rotation = hasRotation ? ((NSUInteger (*)(id, SEL))objc_msgSend)(d, rotation) : 0;
     return s;
 }
 

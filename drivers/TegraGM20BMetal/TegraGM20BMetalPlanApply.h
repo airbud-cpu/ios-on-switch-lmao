@@ -12,6 +12,13 @@ template <typename Sink>
 struct HasInlineScissor<Sink, std::void_t<decltype(std::declval<Sink &>().inlineScissor(
                                   uint32_t{}, uint32_t{}, uint32_t{}, uint32_t{}, bool{}))>> : std::true_type {};
 
+template <typename Sink, typename = void> struct HasRenderBufferBatch : std::false_type {};
+
+template <typename Sink>
+struct HasRenderBufferBatch<Sink, std::void_t<decltype(std::declval<Sink &>().renderBufferBatch(
+                                      uint32_t{}, std::declval<const BufferSnapshots &>(), uint32_t{}, uint32_t{},
+                                      std::declval<StateCursor &>(), bool{}))>> : std::true_type {};
+
 // Of a table's `count` slots, those worth comparing: the ones edited since the applied snapshot `from`, every one where
 // none was applied (kNoSnapshot)
 template <typename Mask> Mask slotsToCompare(const Mask &edited, uint32_t from, size_t count, StateCursor &cursor)
@@ -31,6 +38,12 @@ template <typename Sink>
 void applyBuffers(const BufferSnapshots &table, uint32_t from, uint32_t to, uint32_t stage, StateCursor &cursor,
                   Sink &sink, bool own = false)
 {
+    if constexpr (HasRenderBufferBatch<Sink>::value) {
+        if (stage <= 2) {
+            sink.renderBufferBatch(stage, table, from, to, cursor, own);
+            return;
+        }
+    }
     const auto *entries = table.entriesData(own);
     const auto &toEntry = entries[to];
     const bool hasOld = from != kNoSnapshot;

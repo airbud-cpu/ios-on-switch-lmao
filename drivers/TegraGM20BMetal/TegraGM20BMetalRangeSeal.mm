@@ -85,8 +85,7 @@ bool SwitchMetalRangeEncode::storeOverlappingPlanes()
 // its draws bind as storage are taken where that layout holds them (gm20b::RenderEncoder::takeStorage)
 static bool storageLaidOut(SwitchMetalCommandBuffer *cb, gm20b::RenderEncoder &open, size_t next, bool own)
 {
-    gm20b::PassDesc b;
-    b.mayFetch = false;
+    SwitchMetalPassStorageMasks b;
     passStorageMasks(cb, next, b, own);
     if (!open.mayFetch() && b.mayFetch)
         return false;
@@ -121,20 +120,22 @@ bool SwitchMetalRangeEncode::endEncoder(size_t at)
         const auto &nextHeader = own ? cb->_plan.ownBegin(at + 1) : cb->_plan.begin(at + 1);
         const SwitchMetalPass &openPass = own ? cb->_passes.own(openHeader.pass) : cb->_passes[openHeader.pass];
         const SwitchMetalPass &nextPass = own ? cb->_passes.own(nextHeader.pass) : cb->_passes[nextHeader.pass];
-        const bool coalesceClears = !(ahead_ && at + 1 >= gm20bAheadStepUntil()) && isClearOnlyPassHeader(openHeader) &&
-                                    isClearOnlyPassHeader(nextHeader);
-        if (!re_->turned() && canFusePassHeaders(openPass, nextPass, coalesceClears) &&
-            !gm20bGroupedPass(cb, renderBegin_, to_) && !gm20bGroupedPass(cb, at + 1, to_) && !counters_->at(at) &&
-            !counters_->at(at + 1)) {
-            // the next pass's facts are the next boundary's first pass's
-            const gm20b::FusionPass first =
-                fusedAt_ == renderBegin_ ? fused_ : fusionPass(cb, renderBegin_, own, &fresh_, &standInFresh_);
-            fused_ = fusionPass(cb, at + 1, own, &fresh_, &standInFresh_);
-            fusedAt_ = at + 1;
-            if (gm20b::canFusePasses(first, fused_) && fusionTestedLaidOut(cb, renderBegin_, at + 1, own) &&
-                storageLaidOut(cb, *re_, at + 1, own)) {
-                continuing_ = true;
-                return true;
+        if (!re_->turned() && openPass.colorMask == nextPass.colorMask && openPass.depth == nextPass.depth &&
+            (!(openPass.colorMask & 1u) || openPass.color[0].texture == nextPass.color[0].texture)) {
+            const bool coalesceClears = !(ahead_ && at + 1 >= gm20bAheadStepUntil()) &&
+                                        isClearOnlyPassHeader(openHeader) && isClearOnlyPassHeader(nextHeader);
+            if (canFusePassHeaders(openPass, nextPass, coalesceClears) && !gm20bGroupedPass(cb, renderBegin_, to_) &&
+                !gm20bGroupedPass(cb, at + 1, to_) && !counters_->at(at) && !counters_->at(at + 1)) {
+                // the next pass's facts are the next boundary's first pass's
+                const gm20b::FusionPass first =
+                    fusedAt_ == renderBegin_ ? fused_ : fusionPass(cb, renderBegin_, own, &fresh_, &standInFresh_);
+                fused_ = fusionPass(cb, at + 1, own, &fresh_, &standInFresh_);
+                fusedAt_ = at + 1;
+                if (gm20b::canFusePasses(first, fused_) && fusionTestedLaidOut(cb, renderBegin_, at + 1, own) &&
+                    storageLaidOut(cb, *re_, at + 1, own)) {
+                    continuing_ = true;
+                    return true;
+                }
             }
         }
     }
