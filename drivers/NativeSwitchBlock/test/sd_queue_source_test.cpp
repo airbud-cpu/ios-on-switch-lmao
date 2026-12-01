@@ -98,6 +98,7 @@ TEST(SdQueueSource, PickAndRaise)
     EXPECT_THAT(trimStep, Not(HasSubstr("saveTrimCursor(")));
     EXPECT_THAT(driver(), HasSubstr("kTrimQuietLitNs = 15000000000ULL"));
     const std::string worker = body("void NativeSwitchBlock::worker(");
+    EXPECT_THAT(worker, HasSubstr("switchSdAllowFlushReads(now, self->flushBeganNs)"));
     EXPECT_THAT(worker, HasSubstr("self->pickReadLocked(&sectors, &count)"));
     EXPECT_THAT(worker, HasSubstr("self->startFlushAsyncLocked()"));
     EXPECT_THAT(worker, HasSubstr("self->pollFlushAsyncLocked()"));

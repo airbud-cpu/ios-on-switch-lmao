@@ -42,6 +42,7 @@ struct Request {
     bool shared = false;  // the files window's, else the root window's
     bool done = false;
     bool replay = false;  // the kernel's boot replay read it (switchSdClassOf, switchSdAgeReplay)
+    bool fua = false;
 };
 
 enum class Rule {

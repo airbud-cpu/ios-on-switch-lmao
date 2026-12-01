@@ -621,10 +621,7 @@ class NativeSwitchBlock : public IOService {
     bool writesDirty = false;            // under queueLock: writes completed since last successful flush
     bool flushPending = false;           // under queueLock: CMD49 sent, waiting on CMD48 bit-0 clear
     bool flushRetried = false;
-    uint64_t flushDeadlineNs = 0, flushPollAtNs = 0;
-#if SWITCH_SD_STATS
-    uint64_t flushBeganNs = 0;
-#endif
+    uint64_t flushDeadlineNs = 0, flushPollAtNs = 0, flushBeganNs = 0;
     uint32_t flushWaitMs = kSdFlushCacheSleepMs;
     uint32_t activeWrites = 0;  // under queueLock: write slots currently executing in the pipeline
     // Erase-based trim (cards without discard): the map and the quiet-period timer, under queueLock.
@@ -3173,9 +3170,7 @@ void NativeSwitchBlock::startFlushAsyncLocked()
 #if SWITCH_STATS_IO
     prevIrqNs = 0;
 #endif
-#if SWITCH_SD_STATS
     const uint64_t began = switch_now_ns();
-#endif
     IOLockUnlock(queueLock);
     const ExtRegBus cacheBus{this, true};
     bool retried = false;
@@ -3206,9 +3201,7 @@ void NativeSwitchBlock::startFlushAsyncLocked()
         flushDeadlineNs = now + kSdFlushCacheLimitNs;
         flushWaitMs = kSdFlushCacheSleepMs;
         flushPollAtNs = now + static_cast<uint64_t>(flushWaitMs) * 1000000ULL;
-#if SWITCH_SD_STATS
         flushBeganNs = began;
-#endif
         return;
     }
     logFlushFailure(flush);
@@ -3479,8 +3472,9 @@ void NativeSwitchBlock::worker(void *context, wait_result_t)
                 self->waitForPipeline(SwitchSdWaitMode::kHardwareOnly);
                 continue;
             }
+            const bool allowFlushReads = switchSdAllowFlushReads(now, self->flushBeganNs);
             const uint32_t seenTier0Gen = __atomic_load_n(&self->tier0ReadGen, __ATOMIC_ACQUIRE);
-            if (self->queuedReads[0] && !hasPrepared && !self->pipe.stashed) {
+            if (allowFlushReads && self->queuedReads[0] && !hasPrepared && !self->pipe.stashed) {
                 uint32_t sectors = 0;
                 uint32_t count = 0;
                 if (Request *readChain = self->pickReadLocked(&sectors, &count)) {
@@ -3515,7 +3509,7 @@ void NativeSwitchBlock::worker(void *context, wait_result_t)
                 IOLockUnlock(self->queueLock);
                 continue;
             }
-            const bool wakeOnSubmit = !hasPrepared && !self->pipe.stashed;
+            const bool wakeOnSubmit = allowFlushReads && !hasPrepared && !self->pipe.stashed;
             if (wakeOnSubmit)
                 __atomic_store_n(&self->pipeWaiting, true, __ATOMIC_RELEASE);
             IOLockUnlock(self->queueLock);

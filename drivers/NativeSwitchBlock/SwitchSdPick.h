@@ -24,16 +24,24 @@ constexpr unsigned kSwitchSdPickClasses = 4;
 constexpr uint64_t kSwitchSdStarveNs = 100000000;  // 100 ms
 constexpr uint64_t kSwitchSdShareNs = 50000000;    // 50 ms
 constexpr uint32_t kSwitchSdShareChains = 8;
-constexpr uint64_t kSwitchSdSyncGraceNs = 40000000;      // 40 ms
-constexpr uint64_t kSwitchSdSyncEscalateNs = 120000000;  // 120 ms
-constexpr uint64_t kSwitchSdSyncShareNs = 10000000;      // 10 ms
+constexpr uint64_t kSwitchSdSyncGraceNs = 40000000;            // 40 ms
+constexpr uint64_t kSwitchSdSyncEscalateNs = 120000000;        // 120 ms
+constexpr uint64_t kSwitchSdSyncUrgentNs = 200000000;          // 200 ms
+constexpr uint64_t kSwitchSdSyncShareNs = 10000000;            // 10 ms
+constexpr uint64_t kSwitchSdSyncFastShareNs = 5000000;         // 5 ms
 constexpr uint32_t kSwitchSdSyncShareChains = 2;
+constexpr uint64_t kSwitchSdMetaWriteGraceNs = 60000000;       // 60 ms vs tier-0 reads
+constexpr uint64_t kSwitchSdMetaWriteTier1GraceNs = 20000000;  // 20 ms vs tier-1 reads
+constexpr uint64_t kSwitchSdMetaWriteEscalateNs = 120000000;   // 120 ms -> 1:1
+constexpr uint64_t kSwitchSdMetaWriteUrgentNs = 200000000;     // 200 ms -> 2:1
+constexpr uint32_t kSwitchSdWriteBurstLimit = 2;
 
 struct SwitchSdPickState {
     uint64_t lowerDueNs;  // a passed-over head may go first again from here
     uint32_t passes;      // chains taken ahead of the head since it last went first
-    uint64_t syncDueNs;   // an awaited pre-barrier write may share with tier-0 reads from here
-    uint32_t syncPasses;  // rank-0 chains taken ahead of an awaited write since its last turn
+    uint64_t syncDueNs;   // an awaited/aged write may share with reads from here
+    uint32_t syncPasses;  // higher-rank read chains taken ahead of an aged write since its last turn
+    uint32_t syncBurst;   // consecutive urgent aged-write chains taken since the last read turn
 };
 
 template <typename Request> struct SwitchSdPicked {
@@ -77,6 +85,17 @@ template <typename Request> inline Request *switchSdBlocker(Request *head, const
 
 // How far a better request's rank is lent down the requests that hold it back before the pick gives up on it.
 constexpr unsigned kSwitchSdLendHops = 4;
+
+template <typename Request>
+inline auto switchSdIsFua(const Request *r, int) -> decltype(r->fua)
+{
+    return r->fua;
+}
+
+template <typename Request> inline bool switchSdIsFua(const Request *, ...)
+{
+    return false;
+}
 
 template <typename Request> inline bool switchSdIsAwaitedWrite(const Request *r, const uint64_t awaitedBeforeNs[2])
 {
@@ -127,56 +146,117 @@ inline SwitchSdPicked<Request> switchSdPick(Request *head, const uint64_t awaite
             firstRank = rank;
         }
     }
-    if (firstRank == 0u && !switchSdIsAwaitedWrite(first, awaitedBeforeNs) &&
-        (awaitedBeforeNs[0] || awaitedBeforeNs[1])) {
-        uint64_t maxWaited = 0;
-        bool aged[2] = {false, false};
-        for (unsigned w = 0; w < 2u; ++w) {
-            const uint64_t began = syncBeganNs
-                                       ? syncBeganNs[w]
-                                       : (awaitedBeforeNs[w] && awaitedBeforeNs[w] <= now ? awaitedBeforeNs[w] : 0);
-            if (awaitedBeforeNs[w] && began && now >= began && now - began >= kSwitchSdSyncGraceNs) {
-                aged[w] = true;
-                if (now - began > maxWaited)
-                    maxWaited = now - began;
+    if (!first->write && firstRank <= 2u) {
+        Request *writeCandidate = nullptr;
+        Request *writePrev = nullptr;
+        uint32_t shareChains = kSwitchSdSyncShareChains;
+        uint64_t shareNs = kSwitchSdSyncShareNs;
+        uint32_t burstLimit = 1u;
+
+        if (firstRank == 0u && (awaitedBeforeNs[0] || awaitedBeforeNs[1])) {
+            uint64_t maxWaited = 0;
+            bool aged[2] = {false, false};
+            for (unsigned w = 0; w < 2u; ++w) {
+                const uint64_t began = syncBeganNs
+                                           ? syncBeganNs[w]
+                                           : (awaitedBeforeNs[w] && awaitedBeforeNs[w] <= now ? awaitedBeforeNs[w] : 0);
+                if (awaitedBeforeNs[w] && began && now >= began && now - began >= kSwitchSdSyncGraceNs) {
+                    aged[w] = true;
+                    if (now - began > maxWaited)
+                        maxWaited = now - began;
+                }
+            }
+            if (aged[0] || aged[1]) {
+                for (Request *before = nullptr, *r = head; r; before = r, r = r->next) {
+                    if (aged[r->shared ? 1u : 0u] && switchSdIsAwaitedWrite(r, awaitedBeforeNs)) {
+                        writeCandidate = r;
+                        writePrev = before;
+                        break;
+                    }
+                }
+                if (writeCandidate) {
+                    if (maxWaited >= kSwitchSdSyncUrgentNs) {
+                        shareChains = 1u;
+                        shareNs = kSwitchSdSyncFastShareNs;
+                        burstLimit = kSwitchSdWriteBurstLimit;
+                    } else if (maxWaited >= kSwitchSdSyncEscalateNs) {
+                        shareChains = 1u;
+                        shareNs = kSwitchSdSyncFastShareNs;
+                    }
+                }
             }
         }
-        if (aged[0] || aged[1]) {
-            Request *syncCandidate = nullptr;
-            Request *syncPrev = nullptr;
+
+        // APFS tx_flush writes dirty metadata blocks and the checkpoint superblock before calling synchronize(), so
+        // awaitedBeforeNs is 0 during both phases. Share with higher-rank reads once a Tier-0/1 or FUA write ages past
+        // its grace window, lending to any older write blocking it so tx_flush cannot stall for seconds.
+        if (!writeCandidate) {
             for (Request *before = nullptr, *r = head; r; before = r, r = r->next) {
-                if (aged[r->shared ? 1u : 0u] && switchSdIsAwaitedWrite(r, awaitedBeforeNs)) {
-                    syncCandidate = r;
-                    syncPrev = before;
-                    break;
+                if (!r->write)
+                    continue;
+                const bool fua = switchSdIsFua(r, 0);
+                if (r->klass > 1u && !fua)
+                    continue;
+                if (switchSdRank(r, awaitedBeforeNs, urgentBeforeNs) <= firstRank)
+                    continue;
+                const uint64_t waited = now >= r->queuedNs ? now - r->queuedNs : 0;
+                const uint64_t grace =
+                    firstRank == 2u ? kSwitchSdMetaWriteTier1GraceNs
+                                    : (fua ? kSwitchSdSyncGraceNs : kSwitchSdMetaWriteGraceNs);
+                if (waited < grace)
+                    continue;
+                writeCandidate = r;
+                writePrev = before;
+                if (firstRank == 2u) {
+                    shareChains = 1u;
+                    shareNs = kSwitchSdSyncFastShareNs;
+                    burstLimit = waited >= kSwitchSdMetaWriteEscalateNs ? kSwitchSdWriteBurstLimit : 1u;
+                } else if (waited >= kSwitchSdMetaWriteUrgentNs) {
+                    shareChains = 1u;
+                    shareNs = kSwitchSdSyncFastShareNs;
+                    burstLimit = kSwitchSdWriteBurstLimit;
+                } else if (waited >= kSwitchSdMetaWriteEscalateNs) {
+                    shareChains = 1u;
+                    shareNs = kSwitchSdSyncFastShareNs;
                 }
+                break;
             }
-            if (syncCandidate) {
-                Request *goPrev = nullptr;
-                Request *const go = switchSdResolveBlocker(head, syncCandidate, syncPrev, &goPrev);
-                if (go && go != first) {
-                    // Once a synchronize barrier has waited past the UI-burst grace window, interleave its pre-barrier
-                    // writes with tier-0 reads so APFS tx_flush cannot stall behind a continuous read stream.
-                    const uint32_t shareChains = maxWaited >= kSwitchSdSyncEscalateNs ? 1u : kSwitchSdSyncShareChains;
-                    if (now >= state->syncDueNs || state->syncPasses >= shareChains) {
-                        state->syncDueNs = now + kSwitchSdSyncShareNs;
-                        state->syncPasses = 0;
-                        if (go == head) {
-                            state->lowerDueNs = now + kSwitchSdShareNs;
-                            state->passes = 0;
-                        }
-                        return {go, goPrev, go != head, go == head};
+        }
+
+        if (writeCandidate) {
+            Request *goPrev = nullptr;
+            Request *const go = switchSdResolveBlocker(head, writeCandidate, writePrev, &goPrev);
+            if (go && go != first) {
+                const bool burst = state->syncBurst > 0 && state->syncBurst < burstLimit;
+                const bool due = (state->syncBurst < burstLimit || now >= state->syncDueNs) &&
+                                 (now >= state->syncDueNs || state->syncPasses >= shareChains);
+                if (burst || due) {
+                    state->syncDueNs = now + shareNs;
+                    state->syncPasses = 0;
+                    ++state->syncBurst;
+                    if (go == head) {
+                        state->lowerDueNs = now + kSwitchSdShareNs;
+                        state->passes = 0;
                     }
-                    ++state->syncPasses;
+                    return {go, goPrev, go != head, go == head};
                 }
+                state->syncBurst = 0;
+                ++state->syncPasses;
+            } else {
+                state->syncPasses = 0;
+                state->syncBurst = 0;
             }
+        } else {
+            state->syncPasses = 0;
+            state->syncBurst = 0;
         }
     } else {
         state->syncPasses = 0;
+        state->syncBurst = 0;
     }
     if (first == head)
         return {head, nullptr, false, false};
-    if (now - head->queuedNs >= kSwitchSdStarveNs &&
+    if (now >= head->queuedNs && now - head->queuedNs >= kSwitchSdStarveNs &&
         (now >= state->lowerDueNs || state->passes >= kSwitchSdShareChains)) {
         state->lowerDueNs = now + kSwitchSdShareNs;
         state->passes = 0;

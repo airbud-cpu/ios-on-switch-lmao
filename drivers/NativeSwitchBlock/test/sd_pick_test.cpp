@@ -377,6 +377,92 @@ TEST(SdPick, AgedSyncBarrierSharesWithTierZeroReadsBehindLowerHead)
     EXPECT_EQ(switchSdPick(q.data(), bgSync, t1, &state, noUrgent, bgSync).first, &q[1]);
     EXPECT_EQ(switchSdPick(q.data(), bgSync, t1 + kMs, &state, noUrgent, bgSync).first, &q[2]);
     EXPECT_EQ(switchSdPick(q.data(), bgSync, t1 + 2 * kMs, &state, noUrgent, bgSync).first, &q[1]);
+    const uint64_t t2 = 10 + kSwitchSdSyncUrgentNs;
+    q[0].queuedNs = t2 - kMs;
+    state = {};
+    EXPECT_EQ(switchSdPick(q.data(), bgSync, t2, &state, noUrgent, bgSync).first, &q[1]);
+    EXPECT_EQ(switchSdPick(q.data(), bgSync, t2 + kMs, &state, noUrgent, bgSync).first, &q[1]);
+    EXPECT_EQ(switchSdPick(q.data(), bgSync, t2 + 2 * kMs, &state, noUrgent, bgSync).first, &q[2]);
+    EXPECT_EQ(switchSdPick(q.data(), bgSync, t2 + 3 * kMs, &state, noUrgent, bgSync).first, &q[1]);
+}
+
+TEST(SdPick, AgedMetaWriteAndFuaShareBehindReads)
+{
+    std::vector<Request> q(4);
+    q[0] = {&q[1], 100, 8, 2, false, false, 0, 0, false, 0};     // older Tier-2 read at head
+    q[1] = {&q[2], 200, 8, 3, true, false, 1, 1, false, 0};      // older Tier-3 write blocking q[2]
+    q[2] = {&q[3], 300, 8, 1, true, false, 10, 2, false, 0};     // Tier-1 APFS metadata write (no sync yet)
+    q[3] = {nullptr, 400, 8, 1, false, false, 12, 3, false, 0};  // Tier-1 read (rank 2 < write rank 3)
+    SwitchSdPickState state = {};
+    // Before Tier-1 grace, the Tier-1 read still wins.
+    EXPECT_EQ(switchSdPick(q.data(), kNoSync, 10 + kSwitchSdMetaWriteTier1GraceNs - 1, &state).first, &q[3]);
+    // Past Tier-1 grace, q[2] lends to blocking older write q[1] and shares 1:1 with Tier-1 reads.
+    const uint64_t tTier1 = 10 + kSwitchSdMetaWriteTier1GraceNs;
+    q[0].queuedNs = tTier1 - kMs;
+    EXPECT_EQ(switchSdPick(q.data(), kNoSync, tTier1, &state).first, &q[1]);
+    EXPECT_EQ(switchSdPick(q.data(), kNoSync, tTier1 + kMs, &state).first, &q[3]);
+    EXPECT_EQ(switchSdPick(q.data(), kNoSync, tTier1 + 2 * kMs, &state).first, &q[1]);
+
+    // Against Tier-0 reads: stays behind during UI burst grace, then shares 1:2 -> 1:1 -> 2:1.
+    q[3].klass = 0;
+    state = {};
+    EXPECT_EQ(switchSdPick(q.data(), kNoSync, 10 + kSwitchSdMetaWriteGraceNs - 1, &state).first, &q[3]);
+    const uint64_t t0 = 10 + kSwitchSdMetaWriteGraceNs;
+    q[0].queuedNs = t0 - kMs;
+    EXPECT_EQ(switchSdPick(q.data(), kNoSync, t0, &state).first, &q[1]);
+    EXPECT_EQ(switchSdPick(q.data(), kNoSync, t0 + kMs, &state).first, &q[3]);
+    EXPECT_EQ(switchSdPick(q.data(), kNoSync, t0 + 2 * kMs, &state).first, &q[3]);
+    EXPECT_EQ(switchSdPick(q.data(), kNoSync, t0 + 3 * kMs, &state).first, &q[1]);
+    const uint64_t tUrgent = 10 + kSwitchSdMetaWriteUrgentNs;
+    q[0].queuedNs = tUrgent - kMs;
+    state = {};
+    EXPECT_EQ(switchSdPick(q.data(), kNoSync, tUrgent, &state).first, &q[1]);
+    EXPECT_EQ(switchSdPick(q.data(), kNoSync, tUrgent + kMs, &state).first, &q[1]);
+    EXPECT_EQ(switchSdPick(q.data(), kNoSync, tUrgent + 2 * kMs, &state).first, &q[3]);
+
+    // A FUA write shares at kSwitchSdSyncGraceNs even at lower class.
+    q[0].queuedNs = 0;
+    q[2].klass = 2;
+    q[2].fua = true;
+    state = {};
+    EXPECT_EQ(switchSdPick(q.data(), kNoSync, 10 + kSwitchSdSyncGraceNs - 1, &state).first, &q[3]);
+    EXPECT_EQ(switchSdPick(q.data(), kNoSync, 10 + kSwitchSdSyncGraceNs, &state).first, &q[1]);
+}
+
+TEST(SdPick, PreBarrierMetaWritesDoNotStarveUnderContinuousReadFlood)
+{
+    // Models APFS tx_flush:1185 (awaitedBeforeNs == 0): 20 older Tier-2 reads + 50 scattered 4 KiB Tier-1 metadata
+    // writes under a saturated stream of alternating Tier-0 and Tier-1 reads.
+    std::vector<Arrival> load = scattered(20, kMs, 64, 2, false, 41);
+    const auto writes = scattered(50, 2 * kMs, 8, 1, true, 42);
+    for (Arrival w : writes) {
+        w.at += 2 * kMs;
+        load.push_back(w);
+    }
+    for (int i = 0; i < 2000; ++i) {
+        load.push_back({static_cast<uint64_t>(i) * 700 * kUs, 30000000 + static_cast<uint64_t>(i) * 977, 32,
+                        static_cast<uint8_t>(i & 1), false});
+    }
+    const Result after = run(Rule::kNew, load, false, 0);
+    std::printf("pre-barrier tx_flush:1185 under read flood: worst tier-1 write %.1f ms, worst tier-0 read %.1f ms\n",
+                after.worstByClass[1] / 1e6, after.worstByClass[0] / 1e6);
+    EXPECT_LT(after.worstByClass[1], 350 * kMs);
+}
+
+TEST(SdPick, SuperblockWriteBehindBackgroundWritesDoesNotStarve)
+{
+    // Models APFS tx_flush:1280 superblock write right after barrier 1: 30 Tier-3 background writes followed by 1
+    // Tier-1 superblock write (awaitedBeforeNs == 0) under a continuous Tier-0 + Tier-1 read flood.
+    std::vector<Arrival> load = scattered(30, 2 * kMs, 8, 3, true, 43);
+    load.push_back({3 * kMs, 90000000, 8, 1, true});
+    for (int i = 0; i < 1500; ++i) {
+        load.push_back({static_cast<uint64_t>(i) * 700 * kUs, 30000000 + static_cast<uint64_t>(i) * 977, 32,
+                        static_cast<uint8_t>(i & 1), false});
+    }
+    const Result after = run(Rule::kNew, load, false, 0);
+    std::printf("superblock write behind 30 bg writes: worst tier-1 %.1f ms, worst tier-3 %.1f ms\n",
+                after.worstByClass[1] / 1e6, after.worstByClass[3] / 1e6);
+    EXPECT_LT(after.worstByClass[1], 250 * kMs);
 }
 
 TEST(SdPick, PickReadOnlyRespectsRawOrdering)
