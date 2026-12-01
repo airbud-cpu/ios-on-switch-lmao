@@ -129,6 +129,13 @@ __attribute__((objc_externally_retained)) inline void planSplitPrograms(SwitchMe
             encoder.addSplitCandidates(cand, draws, pixels, owner);
             added = true;
         }
+        if (const auto *variants = __atomic_load_n(&cand->variantTable, __ATOMIC_ACQUIRE)) {
+            for (const auto &vp : variants->pipelines)
+                if (vp && __atomic_load_n(&vp->splitSource, __ATOMIC_ACQUIRE)) {
+                    encoder.addSplitCandidates(vp.get(), draws, pixels, owner);
+                    added = true;
+                }
+        }
     };
     const auto addPass = [&](size_t passAt, uint32_t areaW, uint32_t areaH, bool turned, bool ownRead) {
         const void *lastPipe = nullptr, *lastNative = nullptr, *lastVar = nullptr;

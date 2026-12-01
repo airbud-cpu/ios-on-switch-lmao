@@ -65,11 +65,12 @@ __attribute__((noinline)) static void reportBytesOom(__unsafe_unretained SwitchM
     failCommandBuffer(cb, @"no GPU memory for setBytes", MTLCommandBufferErrorOutOfMemory);
 }
 
+constexpr NSUInteger kShadowedVertexBytes = 4096;  // covers Metal's 4 KiB setVertexBytes limit for CA geometry analysis
+
 void recordBytes(__unsafe_unretained SwitchMetalCommandBuffer *cb, Cmd m, const void *bytes, NSUInteger length,
                  bool shadow)
 {
-    constexpr NSUInteger kShadowed = 1024;  // a Core Animation draw's vertices and its transform
-    if (shadow && length <= kShadowed) {
+    if (shadow && length <= kShadowedVertexBytes) {
         m.shadow = uint32_t(cb->_shadow.size() + 1);
         cb->_shadow.appendBytes(static_cast<const uint8_t *>(bytes), length);
     }
@@ -167,8 +168,7 @@ __attribute__((always_inline)) static inline void bindBytes(__unsafe_unretained 
             e->_bufBound[kStage - 1] &= ~bit;
         uint32_t shadowOff = 0;
         if constexpr (kStage == 1) {
-            constexpr NSUInteger kShadowed = 1024;
-            if (__builtin_expect(shadow && length <= kShadowed, 0)) {
+            if (__builtin_expect(shadow && length <= kShadowedVertexBytes, 0)) {
                 shadowOff = uint32_t(cb->_shadow.size() + 1);
                 cb->_shadow.appendBytes(static_cast<const uint8_t *>(bytes), length);
             }

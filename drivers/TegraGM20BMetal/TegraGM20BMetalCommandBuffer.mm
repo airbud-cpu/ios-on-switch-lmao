@@ -269,7 +269,9 @@ static void emitDrawBindingUses(const SwitchMetalCommandPlan &plan, const gm20b:
             for (uint32_t slots = record.rootSlots[stage]; slots; slots &= slots - 1) {
                 const auto &binding = plan.buffers[stage].current()[__builtin_ctz(slots)];
                 if (binding.source == gm20b::BufferBinding::Source::Buffer && binding.object)
-                    emit(binding.object, uint8_t(gm20b::ResourceUse::Read | gm20b::ResourceUse::Write),
+                    emit(binding.object,
+                         uint8_t(gm20b::ResourceUse::Read |
+                                 (native->writesMemory[stage] ? gm20b::ResourceUse::Write : 0)),
                          slotOf(binding.object));
             }
     }

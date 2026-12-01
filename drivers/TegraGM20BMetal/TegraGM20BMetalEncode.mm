@@ -316,7 +316,13 @@ bool SwitchMetalRangeEncode::resources(size_t from, size_t to)
     const auto visitBuffer = [&](const SwitchMetalRangeResource &use) {
         pitchBuffer(use);
         cleanBuffer(use);
-        useBuffer(rc, (__bridge SwitchMetalBuffer *)use.object, use.access & gm20b::ResourceUse::Write);
+        const bool write = (use.access & gm20b::ResourceUse::Write) != 0;
+        const bool explicitWrite = write && (use.access & gm20b::ResourceUse::Explicit) != 0;
+        if (explicitWrite)
+            rc->namingResources(false);
+        useBuffer(rc, (__bridge SwitchMetalBuffer *)use.object, write);
+        if (explicitWrite)
+            rc->namingResources(true);
     };
     const auto isNativePlane = [](const gm20b::Texture &t) {
         return t.nativePlane != ~0u || (t.luma && t.luma->nativePlane != ~0u) ||
@@ -366,7 +372,12 @@ bool SwitchMetalRangeEncode::resources(size_t from, size_t to)
         }
         if (!nativePlane) {
             cleanBuffer(use);
+            const bool explicitWrite = writes && (use.access & gm20b::ResourceUse::Explicit) != 0;
+            if (explicitWrite)
+                rc->namingResources(false);
             useTexture(rc, texture, writes);
+            if (explicitWrite)
+                rc->namingResources(true);
         }
     };
     const auto visitHeap = [&](const SwitchMetalRangeResource &use) {
@@ -440,7 +451,13 @@ bool SwitchMetalRangeEncode::resources(size_t from, size_t to)
             if (!isNativePlane(texture->_raw))
                 return;
             cleanBuffer(use);
-            useTexture(rc, texture, use.access & gm20b::ResourceUse::Write);
+            const bool writes = (use.access & gm20b::ResourceUse::Write) != 0;
+            const bool explicitWrite = writes && (use.access & gm20b::ResourceUse::Explicit) != 0;
+            if (explicitWrite)
+                rc->namingResources(false);
+            useTexture(rc, texture, writes);
+            if (explicitWrite)
+                rc->namingResources(true);
         });
     }
     rc->namingResources(false);

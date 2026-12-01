@@ -411,3 +411,52 @@ TEST_F(SplitRecords, SmallBoundedQuadInFullScissorSkipsSplitPrologue)
     EXPECT_EQ(drawQuad(16.f), 0u);
     EXPECT_EQ(drawQuad(256.f), 1u);
 }
+
+TEST_F(SplitRecords, ManyAlternatingTextureWritesAndNamingResourcesDoNotPoisonSplits)
+{
+    gm20b::RuntimeRecord glassRecord = shapeRecord(0x4c33d27bde9b894bull);
+    glassRecord.splitRecord.uboCount = 1;
+    glassRecord.splitRecord.uboCbuf[0] = 1;
+    std::string why;
+    gm20b::Pipeline *glass = dev.addRecord(glassRecord, false, why);
+    ASSERT_NE(glass, nullptr) << why;
+
+    gm20b::Texture scratchTex;
+    ASSERT_TRUE(dev.createTexture(64, 64, 115, scratchTex));
+
+    gm20b::CommandBuffer *cb = dev.begin();
+    ASSERT_NE(cb, nullptr);
+    cb->forceSplit(true);
+    cb->namingResources(true);
+    cb->use(uniforms, true);
+    cb->use(target, true);
+    cb->use(scratchTex, true);
+    cb->namingResources(false);
+
+    const char *refused = nullptr;
+    for (int i = 0; i < 40; ++i) {
+        gm20b::PassDesc pass;
+        pass.color[0].texture = (i & 1) ? &scratchTex : &target;
+        pass.color[0].load = gm20b::ColorAttachment::Clear;
+        pass.count = 1;
+        gm20b::RenderEncoder *e = cb->render(pass);
+        ASSERT_NE(e, nullptr);
+        e->end();
+    }
+    gm20b::PassDesc glassPass;
+    glassPass.color[0].texture = &target;
+    glassPass.color[0].load = gm20b::ColorAttachment::Load;
+    glassPass.count = 1;
+    gm20b::RenderEncoder *e = cb->render(glassPass);
+    ASSERT_NE(e, nullptr);
+    e->setViewport(0, 0, 256, 256, 0, 1);
+    e->setScissor(0, 0, 256, 256);
+    e->setPipeline(glass);
+    e->setBuffer(2, 1, &uniforms, 0x1000);
+    ASSERT_TRUE(e->draw(kStrip, 0, 4, 1, 0, &refused)) << (refused ? refused : "?");
+    e->end();
+    EXPECT_EQ(cb->splitRecords().size(), 1u);
+    uint32_t seqno = 0;
+    EXPECT_TRUE(cb->commit(seqno));
+    dev.destroyTexture(scratchTex);
+}

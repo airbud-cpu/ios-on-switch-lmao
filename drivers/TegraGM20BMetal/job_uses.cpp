@@ -184,7 +184,7 @@ void CommandBuffer::use(const Buffer &buffer, bool write, bool noted)
     // Ahead of the memo: a buffer named once is written again after a release, which then has host-visible data to flush
     publication_.wrote(write && buffer.hostVisible);
     // ahead of the memo too: a buffer named written by a draw that writes nothing is written by a later one
-    if (write && noted) {
+    if (write && noted && !namingResources_) {
         scratch_->bufferWrites.note(buffer.va, buffer.length);
         if (inRender_)
             passBufferWrites_ = true;
@@ -238,10 +238,11 @@ void CommandBuffer::use(const Texture &texture, bool write)
     const auto range = texture.storageRange();
     if (write) {
         publication_.wrote(range.hostVisible || (texture.import && !texture.import->id) || texture.callerPages);
-        if (!namingResources_)
+        if (!namingResources_) {
             scratch_->zcullPlanes.wrote(range.va ? range.va : texture.va, range.bytes ? range.bytes : 1);
-        if (range.va || texture.va)
-            scratch_->textureWrites.note(range.va ? range.va : texture.va, range.bytes ? range.bytes : 1);
+            if (range.va || texture.va)
+                scratch_->textureWrites.note(range.va ? range.va : texture.va, range.bytes ? range.bytes : 1);
+        }
     }
     if (named_.named(&texture, texture.va, range.bytes, texture.import, write)) {
         noteArenaKind(range.arena);
