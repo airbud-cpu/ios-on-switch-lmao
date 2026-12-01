@@ -96,14 +96,17 @@ FirstUse firstUse(SwitchMetalCommandBuffer *cb, size_t from, size_t to, SwitchMe
         attachment(pass.depth, 0);
         const uint32_t areaWidth = gm20b::renderAreaSide(uint32_t(pass.width), smallestWidth),
                        areaHeight = gm20b::renderAreaSide(uint32_t(pass.height), smallestHeight);
-        for (const SwitchMetalPass::Color &c : pass.color)
-            if (c.texture == t && c.level == 0 &&
+        for (const SwitchMetalPass::Color &c : pass.color) {
+            __unsafe_unretained SwitchMetalTexture *ct = (SwitchMetalTexture *)c.texture;
+            if (ownerOf(ct) == t && !ct->_levelsBase && !ct->_slicesBase && c.level == 0 && c.slice == 0 &&
+                ct->_raw.width == x.width && ct->_raw.height == x.height &&
                 gm20b::firstPassWritesAll(
                     x.width, x.height, x.chain ? x.chain->layout.levels : 1,
                     x.type == gm20b::fx::kTexThreeD ? x.depth : x.layers, c.load == MTLLoadActionClear,
                     c.store == MTLStoreActionStore || c.store == MTLStoreActionStoreAndMultisampleResolve,
                     access & gm20b::ResourceUse::Sample, areaWidth, areaHeight))
                 return FirstUse::ClearsAll;
+        }
         return FirstUse::Other;
     }
     return FirstUse::None;

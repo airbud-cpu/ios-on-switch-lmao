@@ -1176,6 +1176,17 @@ void ComputeEncoder::end()
 #endif
     if (dispatched_)
         computeRelease(p_);
+#if SWITCH_METAL_DIAGNOSTICS
+    if (dispatched_ && cb_.drawTimes_) {
+        TimedLabel l;
+        l.kind = TimedKind::Compute;
+        const uint32_t index = dev_.drawTimes_.reserve(*cb_.drawTimes_, l);
+        if (index != kNoMark) {
+            room(kTimedMarkWords);
+            dev_.emitDrawTime(p_, index);
+        }
+    }
+#endif
     cb_.computeReleased_ = true;
     cb_.loops_.closeSegment(stream());
     dev_.push_.head = uint64_t(reinterpret_cast<uint8_t *>(p_.at) - dev_.push_.bo.cpu);

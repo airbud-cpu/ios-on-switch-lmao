@@ -360,3 +360,54 @@ TEST(SplitRecordsTiledCache, TailTiledCacheFlushSkippedAfterFlushedDrawPass)
     tiledDev.destroyBuffer(tiledUniforms);
     tiledDev.destroyTexture(tiledTarget);
 }
+
+TEST_F(SplitRecords, SmallBoundedQuadInFullScissorSkipsSplitPrologue)
+{
+    gm20b::RuntimeRecord rec = shapeRecord(0x618b45175101cd2bull);
+    rec.keyString = "samples=1 c0=115:15:0 ds=0/0 a0=31:0:0:16:1:1 ";
+    rec.pipeline.vertexSlot = 0;
+    rec.pipeline.vertexStride = 16;
+    rec.splitRecord.thresholdPixels = 10000;
+    std::string why;
+    gm20b::Pipeline *pl = dev.addRecord(rec, true, why);
+    ASSERT_NE(pl, nullptr) << why;
+    ASSERT_TRUE(pl->caTransform && pl->positionComponents == 4);
+
+    const float matrix[16] = {
+        2.f / 256.f, 0.f,          0.f, 0.f,  //
+        0.f,         -2.f / 256.f, 0.f, 0.f,  //
+        0.f,         0.f,          1.f, 0.f,  //
+        -1.f,        1.f,          0.f, 1.f,
+    };
+    const auto drawQuad = [&](float side) {
+        const float quad[16] = {
+            0.f,  0.f,  0.f, 1.f,  //
+            side, 0.f,  0.f, 1.f,  //
+            0.f,  side, 0.f, 1.f,  //
+            side, side, 0.f, 1.f,
+        };
+        gm20b::CommandBuffer *cb = dev.begin();
+        EXPECT_NE(cb, nullptr);
+        gm20b::PassDesc pass;
+        pass.color[0].texture = &target;
+        pass.color[0].load = gm20b::ColorAttachment::Clear;
+        pass.count = 1;
+        gm20b::RenderEncoder *e = cb->render(pass);
+        EXPECT_NE(e, nullptr);
+        e->setViewport(0, 0, 256, 256, 0, 1);
+        e->setScissor(0, 0, 256, 256);
+        e->setPipeline(pl);
+        e->setBytes(1, 0, quad, sizeof quad);
+        e->setBytes(1, 2, matrix, sizeof matrix);
+        e->setBuffer(2, 1, &uniforms, 0x1040);
+        const char *refused = nullptr;
+        EXPECT_TRUE(e->draw(kStrip, 0, 4, 1, 0, &refused)) << (refused ? refused : "?");
+        e->end();
+        const size_t splits = cb->splitRecords().size();
+        uint32_t seqno = 0;
+        EXPECT_TRUE(cb->commit(seqno));
+        return splits;
+    };
+    EXPECT_EQ(drawQuad(16.f), 0u);
+    EXPECT_EQ(drawQuad(256.f), 1u);
+}

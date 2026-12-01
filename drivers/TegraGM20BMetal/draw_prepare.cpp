@@ -510,7 +510,7 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
         const bool reusePre =
             !indexed && pre && pre->analysis && pre->geomPipe && pre->vp0Limit.x0 == limit.x0 &&
             pre->vp0Limit.y0 == limit.y0 && pre->vp0Limit.x1 == limit.x1 && pre->vp0Limit.y1 == limit.y1 &&
-            (needCover || splitBase->writeBits || (splitBase->fetchBits & ~splitBase->storageBits)) &&
+            (needCover || hasSplit || splitBase->writeBits || (splitBase->fetchBits & ~splitBase->storageBits)) &&
             (pre->geomPipe == splitBase || (pre->geomPipe->caTransform == splitBase->caTransform &&
                                             pre->geomPipe->positionComponents == splitBase->positionComponents &&
                                             pre->geomPipe->positionOffset == splitBase->positionOffset &&
@@ -520,7 +520,7 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
             geometryAnalysis.emplace(*pre->analysis);
         } else {
             DrawGeometry g;
-            if (needCover || splitBase->writeBits || (splitBase->fetchBits & ~splitBase->storageBits))
+            if (needCover || hasSplit || splitBase->writeBits || (splitBase->fetchBits & ~splitBase->storageBits))
                 g = geometry(*splitBase, primitive, first, indexed ? drawIndexCount_ : count, limit);
             else
                 g.limit = limit;

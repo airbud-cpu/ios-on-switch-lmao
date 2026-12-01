@@ -177,8 +177,9 @@ Pipeline *RenderEncoder::splitTwin(Pipeline *pl, WrittenRegion::Analysis &analys
     if (cb_->forceWholePrograms_)
         return whole(SplitWhole::Forced);
 #endif
-    // priced by its pixel limit, as the pass's plan admitted its state (TegraGM20BMetalSplitPlan.h): no vertex is read
-    const PixelBox box = analysis.geometry().limit;
+    PixelBox box;
+    if (!analysis.bounds(box))
+        box = analysis.geometry().limit;
     bool forced = false;
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
     forced = cb_->splitForced_;

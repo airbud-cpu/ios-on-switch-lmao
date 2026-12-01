@@ -151,4 +151,60 @@ TEST(GM20BFacadeFreshBuffer, FullTextureReplaceRegionDiscardsFreshWithoutFillBli
     switch_ios::test::ExpectPassesInFreshProcess(fullTextureReplaceRegionDiscardsFreshWithoutFillBlit);
 }
 
+void freshTextureClearedThroughPixelFormatViewSkipsFillBlit()
+{
+    const std::string pack = harness::writePack(harness::packKey(MTLPixelFormatBGRA8Unorm));
+    id<MTLDevice> device = harness::open(pack);
+    ASSERT_NE(device, nil);
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:64
+                                                                                 height:64
+                                                                              mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+
+    // Make one private texture, use it, and release it so the next texture of the same size reuses a dirty span.
+    uint64_t va = 0;
+    @autoreleasepool {
+        id<MTLTexture> first = [device newTextureWithDescriptor:td];
+        ASSERT_NE(first, nil);
+        va = ((SwitchMetalTexture *)first)->_raw.va;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = first;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
+        commitAndWait(cb);
+    }
+
+    id<MTLTexture> reused = nil;
+    for (int tries = 0; tries < 8 && !reused; tries++) {
+        id<MTLTexture> made = [device newTextureWithDescriptor:td];
+        ASSERT_NE(made, nil);
+        if (((SwitchMetalTexture *)made)->_raw.va == va)
+            reused = made;
+    }
+    ASSERT_NE(reused, nil);
+    id<MTLTexture> srgbView = [reused newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
+    ASSERT_NE(srgbView, nil);
+
+    const uint64_t filledBefore = filled(device, @"filled");
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = srgbView;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
+    commitAndWait(cb);
+    EXPECT_EQ(filled(device, @"filled"), filledBefore);
+}
+
+TEST(GM20BFacadeFreshBuffer, FreshTextureClearedThroughPixelFormatViewSkipsFillBlit)
+{
+    switch_ios::test::ExpectPassesInFreshProcess(freshTextureClearedThroughPixelFormatViewSkipsFillBlit);
+}
+
 }  // namespace
