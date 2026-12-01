@@ -282,6 +282,13 @@ struct Display {
     void observeLatchedSeq(uint64_t, uint64_t)
     {}
 
+    bool blockUiReplace = false;
+
+    bool planeBlocksUiReplace() const
+    {
+        return blockUiReplace;
+    }
+
     void noteLatchedUnderflow(uint32_t latched)
     {
         notedUnderflow |= latched;
@@ -604,6 +611,41 @@ TEST(ScanoutStart, AnUnderflowRunFromASlotIsOneLineAndHoldsNothing)
     d.frameEnd(false);
     EXPECT_EQ(d.underflowRun, 0u);
     EXPECT_TRUE(d.directScanChosen());
+}
+
+TEST(ScanoutStart, MergedPendingSwapHoldsNextFlipInsteadOfSuperseding)
+{
+    Display d;
+    d.layouts[Display::kSlot0 + 1] = d.layouts[Display::kSlot0];
+    d.presentEntry(Display::kSlot0);
+    d.frameEnd(true);
+    d.flipRequest = 50;
+    d.presentEntry(Display::kSlot0 + 1);
+    ASSERT_EQ(d.ring.pending, Display::kSlot0 + 1);
+    EXPECT_EQ(d.entryPendingSeq[Display::kSlot0 + 1], 50u);
+    d.entrySeq[Display::kSlot0 + 1] = 51;
+    d.flipRequest = 52;
+    d.presentEntry(Display::kSlot0);
+    EXPECT_EQ(d.ring.pending, Display::kSlot0 + 1);
+    EXPECT_EQ(d.ring.superseded, Display::kNoBuffer);
+    EXPECT_EQ(d.ring.held, Display::kSlot0);
+    EXPECT_EQ(d.entrySeq[Display::kSlot0], 52u);
+}
+
+TEST(ScanoutStart, PlaneBlocksUiReplaceHoldsNextFlipInsteadOfDualSupersede)
+{
+    Display d;
+    d.layouts[Display::kSlot0 + 1] = d.layouts[Display::kSlot0];
+    d.presentEntry(Display::kSlot0);
+    d.frameEnd(true);
+    d.flipRequest = 60;
+    d.presentEntry(Display::kSlot0 + 1);
+    d.blockUiReplace = true;
+    d.flipRequest = 61;
+    d.presentEntry(Display::kSlot0);
+    EXPECT_EQ(d.ring.pending, Display::kSlot0 + 1);
+    EXPECT_EQ(d.ring.superseded, Display::kNoBuffer);
+    EXPECT_EQ(d.ring.held, Display::kSlot0);
 }
 
 }  // namespace

@@ -238,6 +238,11 @@ struct Display {
         return sets[id >= 0 ? id : Commits::kSlots];
     }
 
+    bool planeMayReplace() const
+    {
+        return true;
+    }
+
 #include "../SwitchLandscapeState.h"
 #include "../SwitchDisplayBandwidthDisplay.h"
 #include "../SwitchOverlayRegisters.h"

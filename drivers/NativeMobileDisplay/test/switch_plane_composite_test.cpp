@@ -370,6 +370,11 @@ struct NativeLegacyDisplay : OSObject {
     void landscapeAbandonWant()
     {}
 
+    bool planeMayReplace() const
+    {
+        return true;
+    }
+
 #include "../SwitchDisplayBandwidthDisplay.h"
 #include "../SwitchOverlayRegisters.h"
 #include "../SwitchPlaneAdmissionDrop.h"

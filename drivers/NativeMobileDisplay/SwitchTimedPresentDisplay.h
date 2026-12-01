@@ -36,7 +36,7 @@ void noteUnphasedTaken(const OriginalLegacySwapRequest *request)
 #endif
 }
 
-bool presentNotDue(const OriginalLegacySwapRequest *request)
+bool presentNotDue(const OriginalLegacySwapRequest *request, bool observeOnly = false)
 {
     uint64_t requested = 0;
     memcpy(&requested, reinterpret_cast<const unsigned char *>(request) + swapRequestedPresentation, sizeof(requested));
@@ -51,6 +51,8 @@ bool presentNotDue(const OriginalLegacySwapRequest *request)
         nowAbsolute, nowContinuous,        phaseBase,       measuredPeriod ? measuredPeriod : vsyncInterval,
         horizon,     submittedAt(request), kPhasedOrdinary, measuredPeriod != 0};
     const auto decision = switch_timed_present::decide(requested, clock);
+    if (observeOnly)
+        return !switch_timed_present::due(decision);
     headHeldForTime = !switch_timed_present::due(decision);
 #if SWITCH_FRAME_TIMELINE
     unphasedRequest = decision == switch_timed_present::Decision::OrdinaryUnphased ? request : nullptr;

@@ -626,8 +626,8 @@ TEST(AuditRemediationSource, TeardownFreesProbeTablesRelbufLoopSharedVtablesAndS
     EXPECT_TRUE(code().has("sharedPatchedClientVtable("));
     EXPECT_TRUE(method("void stopRotation()").has("switch_dma_free(&probeTables);"));
     EXPECT_TRUE(method("void free() override").has("switch_dma_free(&probeTables);"));
-    EXPECT_TRUE(method("void stop(IOService *provider) override").has("stopRelbufLoop();"));
-    EXPECT_TRUE(method("void free() override").has("stopRelbufLoop();"));
+    EXPECT_TRUE(method("void stop(IOService *provider) override").has("stopPresentWorker();"));
+    EXPECT_TRUE(method("void free() override").has("stopPresentWorker();"));
     EXPECT_TRUE(method("void stopCopyLoop()").before("copySource->disable();", "copyLoop->removeEventSource("));
     EXPECT_TRUE(method("void stopGpuCopy()").before("done->disable();", "loop->removeEventSource(done);"));
     EXPECT_TRUE(

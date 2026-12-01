@@ -1081,6 +1081,11 @@ struct Display : OSObject {
     void observeLatchedSeq(uint64_t, uint64_t)
     {}
 
+    bool planeBlocksUiReplace() const
+    {
+        return false;
+    }
+
 #include "../SwitchScanoutStart.h"
 #include "../SwitchCompletionFlipDisplay.h"
 #include "../SwitchCompletionFlipFilter.h"

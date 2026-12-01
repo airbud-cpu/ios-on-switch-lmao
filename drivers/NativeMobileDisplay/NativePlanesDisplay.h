@@ -137,6 +137,38 @@ bool planeWindowIdle() const
 #include "SwitchPlaneSlots.h"
 
 // --- Window B's registers ------------------------------------------------------------------------------------------------
+bool planeMayReplace() const
+{
+    return !planeLatch.requested() || ring.superseded == kNoBuffer;
+}
+
+bool planeBlocksUiReplace() const
+{
+    if (planeLatch.superseded >= 0)
+        return true;
+    if (planeNextSet && planeLatch.requested() && ring.pending != kNoBuffer &&
+        planeSetOf(planeLatch.armed).seq != entrySeq[ring.pending])
+        return true;
+    return false;
+}
+
+bool unshownMergeBusy() const
+{
+    if (planeRecoveryWaits())
+        return planeRecoveryTarget.pendingSeq && planeRecoveryTarget.seq > planeRecoveryTarget.pendingSeq;
+    if (!planeRecoveryStuck && planeLatch.requested()) {
+        const PlaneSet &armed = planeSetOf(planeLatch.armed);
+        return armed.pendingSeq && armed.seq > armed.pendingSeq;
+    }
+    if (!planeRecoveryStuck && planeHeldSet)
+        return planeHeld.pendingSeq && planeHeld.seq > planeHeld.pendingSeq;
+    if (ring.held != kNoBuffer)
+        return entryPendingSeq[ring.held] && entrySeq[ring.held] > entryPendingSeq[ring.held];
+    if (ring.pending != kNoBuffer)
+        return entryPendingSeq[ring.pending] && entrySeq[ring.pending] > entryPendingSeq[ring.pending];
+    return false;
+}
+
 // Window B is (or may be) scanning: the live registers (CSC, filters) must not change now.
 #include "SwitchOverlayRegisters.h"
 

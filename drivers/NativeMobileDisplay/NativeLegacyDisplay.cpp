@@ -4157,6 +4157,12 @@ public:
         }
 #endif
         if (!pd.uiNew) {
+            if (latchRetire &&
+                (ring.superseded != kNoBuffer || planeLatch.superseded >= 0 ||
+                 (pd.planeChange ? (planeHeldSet || ring.held != kNoBuffer) : unshownMergeBusy()))) {
+                deferHead(request, "a pending flip already holds a superseded or merged swap");
+                return;
+            }
             scanReturnKick(request, switch_display::ScanReturn::kUnchanged);
             kickPlaneOnly(request, pd, mach_absolute_time());
             return;
@@ -4166,8 +4172,8 @@ public:
         // Every surface is held (one scanned, one asked for, and with three a replaced one not yet known to be untaken, or a flip
         // out with two), or the controller is unclocked during SC7: the frame end that settles a latch, or the resume, kicks again.
         const bool direct = directScanChosen() && !gpuBypass && !landscapeRunHoldsCopy() && directCandidate(pd.ui);
-        const bool noSurface = doubleBuffer && (direct ? ring.held != kNoBuffer || ring.superseded != kNoBuffer
-                                                       : ring.target() == kNoBuffer);
+        const bool noSurface = doubleBuffer && (ring.held != kNoBuffer || ring.superseded != kNoBuffer ||
+                                                (!direct && ring.target() == kNoBuffer));
         if (noSurface || hwSuspended) {
             if (noSurface && !kickDeferred) {
                 flipWaits = flipWaits + 1;
@@ -5473,6 +5479,11 @@ public:
             if (snapError == -16 || snapError == SWITCH_GPU_BACKING_STALE)
                 return deferSource(request, planeShownUi);
             return false;
+        }
+        if (entry == ring.pending || entry == ring.superseded || entry == ring.held) {
+            planeNextSet = false;
+            deferHead(request, "direct slot is still pending");
+            return true;
         }
         if (presentDirectVisible(request, entry, width, height, kickAt)) {
             tegra_gm20b_scanout_presented(ticksNs(kickAt));

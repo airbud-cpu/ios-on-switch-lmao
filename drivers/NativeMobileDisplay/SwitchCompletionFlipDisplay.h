@@ -97,7 +97,10 @@ bool completionFlipMay(int entry)
         return false;
     if (ring.held != kNoBuffer || ring.superseded != kNoBuffer)
         return false;
-    return ring.pending == kNoBuffer || (ring.replace && sameLayout(entry, ring.pending));
+    if (ring.pending == kNoBuffer)
+        return true;
+    const bool pendingMerged = entryPendingSeq[ring.pending] && entrySeq[ring.pending] > entryPendingSeq[ring.pending];
+    return ring.replace && sameLayout(entry, ring.pending) && !pendingMerged && !planeBlocksUiReplace();
 }
 
 // Before the offer: its completion may run on another CPU before the offer returns. True when armed.

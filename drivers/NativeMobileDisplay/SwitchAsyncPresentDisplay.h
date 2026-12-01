@@ -176,6 +176,25 @@ void startPresentWorker()
         panic("SwitchDisplay: cannot start async present worker");
 }
 
+void drainStaleResults()
+{
+    AsyncPresentResult stale = {};
+    AsyncPresentResult failed[4] = {};
+    unsigned failedCount = 0;
+    while (asyncPresent->fromWorker.pop(stale)) {
+        if (stale.kind == AsyncPresentResult::kPrepared) {
+            releaseAsyncResultRefs(stale);
+        } else if (stale.kind == AsyncPresentResult::kOfferFailed && failedCount < 4) {
+            failed[failedCount++] = stale;
+        }
+    }
+    publishDirectSlotPins();
+    if (!__atomic_load_n(&asyncPresent->stopping, __ATOMIC_ACQUIRE)) {
+        for (unsigned i = 0; i < failedCount; ++i)
+            handleAsyncOfferFailed(failed[i]);
+    }
+}
+
 void cancelAsyncPreparing()
 {
     if (!asyncPresent)
@@ -190,12 +209,7 @@ void cancelAsyncPreparing()
         releaseAsyncResultRefs(asyncPresent->preparedResult);
         asyncPresent->hasPreparedResult = false;
     }
-    AsyncPresentResult stale = {};
-    while (asyncPresent->fromWorker.pop(stale)) {
-        if (stale.kind == AsyncPresentResult::kPrepared)
-            releaseAsyncResultRefs(stale);
-    }
-    publishDirectSlotPins();
+    drainStaleResults();
 }
 
 // Worker never acquires IOMFB's gate, so draining workerLoop is deadlock-free from either gated or ungated callers.
@@ -212,11 +226,7 @@ void drainPresentWorker()
             },
             this);
     }
-    AsyncPresentResult stale = {};
-    while (asyncPresent->fromWorker.pop(stale)) {
-        if (stale.kind == AsyncPresentResult::kPrepared)
-            releaseAsyncResultRefs(stale);
-    }
+    drainStaleResults();
     if (__atomic_exchange_n(&asyncPresent->directSlotReleaseWanted, false, __ATOMIC_ACQ_REL))
         releaseIdleDirectReadsWorker();
 }
@@ -574,7 +584,7 @@ void tryPipelineNextSwap()
     const OriginalLegacySwapRequest *request = firstUntaken();
     if (!request || !isValidated(request) || asyncPresent->pipeline.ownsRequest(request))
         return;
-    if (presentNotDue(request))
+    if (presentNotDue(request, true))
         return;
     const unsigned char *bytes = reinterpret_cast<const unsigned char *>(request);
     const uint32_t updated = native_planes::wordAt(bytes, swapUpdated);
@@ -742,6 +752,14 @@ bool dispatchPreparedResult()
                 (void)deferSource(res.request, planeShownUi);
                 return true;
             }
+        } else if (res.directEntry == ring.pending || res.directEntry == ring.superseded ||
+                   res.directEntry == ring.held) {
+            planeNextSet = false;
+            asyncPresent->pipeline.releasePreparing();
+            publishDirectSlotPins();
+            releaseAsyncResultRefs(res);
+            deferHead(res.request, "direct slot is still pending");
+            return true;
         } else {
             const bool directVisible = res.directVisible || directSlotVisible(res.directEntry);
             const bool frameVisible =

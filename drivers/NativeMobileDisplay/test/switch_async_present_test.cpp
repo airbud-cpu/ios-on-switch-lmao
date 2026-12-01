@@ -242,8 +242,16 @@ TEST(AsyncPresentDisplaySource, WarmFastPathAndFailureCancelHoldInvariants)
     EXPECT_TRUE(dispatch.has("res.directVisible || directSlotVisible(res.directEntry)"));
     EXPECT_TRUE(dispatch.has("pipelined && asyncPresent->preparedResult.directAllowed"));
     const CodeText pipeline = Block(asyncSrc, "void tryPipelineNextSwap()");
+    EXPECT_TRUE(pipeline.has("presentNotDue(request, true)"));
     EXPECT_TRUE(pipeline.has("warmDirectSlot("));
     EXPECT_TRUE(pipeline.has("pinnedDirectSlot("));
+    const CodeText cancel = Block(asyncSrc, "void cancelAsyncPreparing()");
+    EXPECT_TRUE(cancel.has("drainStaleResults();"));
+    const CodeText drainWorker = Block(asyncSrc, "void drainPresentWorker()");
+    EXPECT_TRUE(drainWorker.has("drainStaleResults();"));
+    const CodeText stale = Block(asyncSrc, "void drainStaleResults()");
+    EXPECT_TRUE(stale.has("AsyncPresentResult::kOfferFailed"));
+    EXPECT_TRUE(stale.has("handleAsyncOfferFailed("));
     const CodeText idleRelease = Block(asyncSrc, "void scheduleIdleDirectReadRelease()");
     EXPECT_TRUE(idleRelease.before("publishDirectSlotPins();", "releaseIdleDirectReadsWorker();"));
     EXPECT_TRUE(idleRelease.has("slotWorkerPending"));

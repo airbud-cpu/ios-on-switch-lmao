@@ -4,7 +4,10 @@ void presentEntry(int i)
 {
     if (presentedByCompletion(i))
         return;
-    const bool mayReplace = ring.pending == kNoBuffer || sameLayout(i, ring.pending);
+    const bool pendingMerged = ring.pending != kNoBuffer && entryPendingSeq[ring.pending] &&
+                               entrySeq[ring.pending] > entryPendingSeq[ring.pending];
+    const bool mayReplace =
+        ring.pending == kNoBuffer || (sameLayout(i, ring.pending) && !pendingMerged && !planeBlocksUiReplace());
     const TegraScanoutRing::Ready how = ring.ready(i, mayReplace);
     publishDirectSlotPins();
     entrySeq[i] = entryPendingSeq[i] = seqOf(flipRequest);
