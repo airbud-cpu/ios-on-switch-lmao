@@ -4400,6 +4400,13 @@ public:
         if (stats)
             stMap.add(mach_absolute_time() - mapAt);
         const void *sourceAddress = reinterpret_cast<const void *>(source->getVirtualAddress());
+        PE_Video video = {};
+        if (!hwRotate && (PE_current_console(&video) || video.v_baseAddr != bootMapping->getPhysicalAddress() ||
+                          !native_legacy_video_mode(video))) {
+            releaseSource();
+            native_legacy_transfer_observed(kIOReturnNotReady, request, 0);
+            return true;
+        }
         if (asyncCopy) {
             const bool layoutOk =
                 hwRotate
@@ -4434,13 +4441,6 @@ public:
         if (stats) {
             stGpu.add(gpu);
             stCache.add(cache);
-        }
-        PE_Video video = {};
-        if (!hwRotate && (PE_current_console(&video) || video.v_baseAddr != bootMapping->getPhysicalAddress() ||
-                          !native_legacy_video_mode(video))) {
-            releaseSource();
-            native_legacy_transfer_observed(kIOReturnNotReady, request, 0);
-            return true;
         }
         if (hwRotate
                 ? !native_legacy_block_layout(reinterpret_cast<volatile void *>(drawSurface()->getVirtualAddress()),
