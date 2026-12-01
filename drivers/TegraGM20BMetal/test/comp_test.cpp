@@ -18,6 +18,7 @@
 
 #include "../pack/nvdec_comp.h"
 #include "../comp.h"
+#include "../comp_pool.h"
 
 namespace {
 
@@ -411,5 +412,66 @@ TEST(GM20BComp, SizeClassesTakeAnyGranule)
     EXPECT_EQ(gm20b::sizeClassBytes(1, 4096), 4096u);
     EXPECT_EQ(gm20b::sizeClassBytes(9 * 65536, 65536), 10u * 65536);
     EXPECT_EQ(gm20b::sizeClassBytes(7296u << 10, gm20b::kCompGranule), gm20b::compClassBytes(7296u << 10));
+}
+
+TEST(GM20BComp, CompPoolSuballocatesByKindAlignsAndCoalesces)
+{
+    gm20b::CompPool pool;
+    const gm20b::Bo c32a{1, 0x1000000, 1u << 20, nullptr};
+    const gm20b::Bo c32b{2, 0x2000000, 1u << 20, nullptr};
+    const gm20b::Bo c64{3, 0x3000000, 1u << 20, nullptr};
+    const uint32_t idxA = pool.addChunk(c32a, gm20b::kCompKindC32, 10, 1000);
+    const uint32_t idxB = pool.addChunk(c32b, gm20b::kCompKindC32, 10, 1000);
+    pool.addChunk(c64, gm20b::kCompKindC64, 10, 1000);
+    EXPECT_TRUE(pool.hasKind(gm20b::kCompKindC32));
+    EXPECT_TRUE(pool.hasKind(gm20b::kCompKindC64));
+    EXPECT_FALSE(pool.hasKind(gm20b::kCompKindZF32));
+
+    gm20b::CompSpan s0, s1, s2, s64;
+    ASSERT_TRUE(pool.alloc(gm20b::kCompKindC32, 12000, 1, s0));
+    EXPECT_EQ(s0.chunk, idxA);
+    EXPECT_EQ(s0.offset, 0u);
+    EXPECT_EQ(s0.bytes, 12288u);
+    EXPECT_EQ(s0.va, c32a.va);
+
+    // Prefers partially-used chunk A over empty chunk B and honors 16 KiB alignment.
+    ASSERT_TRUE(pool.alloc(gm20b::kCompKindC32, 8192, 16384, s1));
+    EXPECT_EQ(s1.chunk, idxA);
+    EXPECT_EQ(s1.offset, 16384u);
+    EXPECT_EQ(s1.bytes, 16384u);
+    EXPECT_EQ(s1.va, c32a.va + 16384u);
+
+    // C64 allocations never land in C32 chunks.
+    ASSERT_TRUE(pool.alloc(gm20b::kCompKindC64, 65536, 4096, s64));
+    EXPECT_EQ(s64.va, c64.va);
+
+    // Releasing s0 and s1 coalesces chunk A back to a full 1 MiB span.
+    uint32_t emptied = UINT32_MAX;
+    ASSERT_TRUE(pool.release(s0, 11, 2000, &emptied));
+    EXPECT_EQ(emptied, UINT32_MAX);
+    ASSERT_TRUE(pool.release(s1, 12, 3000, &emptied));
+    EXPECT_EQ(emptied, idxA);
+    ASSERT_TRUE(pool.alloc(gm20b::kCompKindC32, 1u << 20, 4096, s2));
+    EXPECT_EQ(s2.offset, 0u);
+    EXPECT_EQ(s2.bytes, 1u << 20);
+
+    // Shortage eviction frees empty chunk B while keeping in-use chunk A and C64 intact.
+    std::vector<gm20b::Bo> evicted;
+    const uint64_t freed = pool.takeEmptyForShortage({2u << 20, gm20b::kCompKindZF32}, false, 0, evicted);
+    EXPECT_EQ(freed, 1u << 20);
+    ASSERT_EQ(evicted.size(), 1u);
+    EXPECT_EQ(evicted[0].handle, c32b.handle);
+    EXPECT_EQ(pool.liveChunkCount(gm20b::kCompKindC32), 1u);
+    EXPECT_EQ(pool.liveChunkCount(gm20b::kCompKindC64), 1u);
+
+    // Idle eviction drops chunk A once released and stale, keeping in-use C64 live.
+    ASSERT_TRUE(pool.release(s2, 13, 4000));
+    evicted.clear();
+    pool.takeIdle(13 + gm20b::kCompIdleCommits + 1, 5000, true, evicted);
+    ASSERT_EQ(evicted.size(), 1u);
+    EXPECT_EQ(evicted[0].handle, c32a.handle);
+    EXPECT_EQ(pool.liveChunkCount(gm20b::kCompKindC32), 0u);
+    EXPECT_EQ(pool.liveChunkCount(gm20b::kCompKindC64), 1u);
+    EXPECT_EQ(idxB, 1u);
 }
 }  // namespace

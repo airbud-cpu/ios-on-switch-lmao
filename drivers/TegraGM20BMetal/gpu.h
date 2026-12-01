@@ -581,6 +581,8 @@ public:
     // Private render targets on compressed memory (private_comp.h): made when compressed memory of the size is
     // ready
     bool createCompressedTexture(uint32_t width, uint32_t height, uint32_t format, uint32_t kind, Texture &t);
+    bool createHeapCompressedTexture(const TextureAsk &ask, uint32_t kind, Texture &t);
+    void compPrearmHeap();
     // createOwnedZeta's zeta of `bytes` on compressed memory of kind `kind` where some of its size is ready, lock_ held
     bool createCompressedZeta(uint64_t bytes, uint32_t kind, Texture &t);
     bool privateCompressed(const Texture &t);
@@ -2490,6 +2492,22 @@ private:
     // Compressed backings (comp.cpp), lock_ held: the compressible kind a backing of this shape takes (0: none or
     // compression off); a backing on compressed memory made off this thread, or nullptr after asking compThread_ for some
     CompQueue comp_;
+    CompPool compPool_;
+
+    uint64_t compChunkBytes() const
+    {
+        return role_ == Role::RenderServer ? (4ull << 20) : (2ull << 20);
+    }
+
+    uint64_t compChunkMaxAlloc() const
+    {
+        return role_ == Role::RenderServer ? (4ull << 20) : (1ull << 20);
+    }
+
+    void compAskChunk(uint32_t kind, uint64_t bytes);
+    void compWarmRenderServer();
+    bool compAvailableLocked(uint64_t bytes, uint32_t kind, uint64_t align = kCompTileAlign) const;
+    void compReturnUnused(const PrivateComp &comp);
     // made off the render thread on a thread of its own, started at the first ask: the kernel zeroes the pages a free left
     // dirty and clears the comptags at the bind, which takes milliseconds for a full-screen target, and no other thread (the
     // pool's grower included, which a render thread may wait for) waits behind it
@@ -2550,10 +2568,11 @@ private:
     std::unordered_map<const Texture *, PrivateComp> privateComp_;
     // Compressed memory of `kind` holding `bytes`, taken from what comp_ made; false (and asked for) where none is
     // ready or a debug probe holds private textures plain, lock_ held
-    bool takeCompressed(uint64_t bytes, uint32_t kind, Bo &bo);
-    // `t` laid out as `ask` on memory `bo` of kind ask.compressKind (createLaidOut), recorded as a private compressed
+    bool takeCompressed(uint64_t bytes, uint32_t kind, PrivateComp &out, uint64_t align = kCompPoolDefaultAlign,
+                        bool preferPool = false);
+    // `t` laid out as `ask` on memory `comp` of kind ask.compressKind (createLaidOut), recorded as a private compressed
     // texture, lock_ held
-    void noteCompressed(const TextureAsk &ask, const Bo &bo, uint64_t bytes, Texture &t);
+    void noteCompressed(const TextureAsk &ask, const PrivateComp &comp, uint64_t bytes, Texture &t);
     // written under lock_, read without it by the counters
     std::atomic<uint64_t> privateMade_{0};
     void releasePrivateCompressed(const Texture &t, DeferredFrees &deferred);  // lock_ held

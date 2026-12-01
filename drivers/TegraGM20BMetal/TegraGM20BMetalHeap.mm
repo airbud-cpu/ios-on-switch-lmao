@@ -53,6 +53,10 @@ id<MTLBuffer> makeArenaBuffer(SwitchMetalHeap *h, NSUInteger length, MTLResource
     gm20b::Buffer raw{};
     if (!gRM->raw->arenaBuffer(h->_arena - 1, length, raw, offset))
         return nil;
+    if (!offset && h->_used.load(std::memory_order_relaxed) + gRM->raw->arenaUsed(h->_arena - 1) > h->_descriptor.size) {
+        gRM->raw->destroyBuffer(raw);
+        return nil;
+    }
     raw.hostVisible = h->_descriptor.storageMode != MTLStorageModePrivate;
     if (raw.hostVisible) {
         gm20b::HostAccess access;
@@ -103,6 +107,10 @@ id<MTLTexture> makeArenaTexture(SwitchMetalHeap *h, MTLTextureDescriptor *d, con
     gm20b::Texture raw{};
     if (!gRM->raw->arenaTexture({h->_arena - 1, offset}, ask, raw))
         return nil;
+    if (!offset && h->_used.load(std::memory_order_relaxed) + gRM->raw->arenaUsed(h->_arena - 1) > h->_descriptor.size) {
+        gRM->raw->destroyTexture(raw);
+        return nil;
+    }
     if (ask.kind == gm20b::TextureAsk::Plain && !keepExtendedRange(d, raw, false)) {
         os_log_error(gm20bLog(),
                      "SwitchMetal: %{public}s: no memory or texture header for a heap's %lux%lu format %lu texture's "
@@ -385,8 +393,33 @@ void gm20bHeapForget(SwitchMetalHeap *heap, uint64_t va)
         return nil;
     bool blockLinear;
     gm20b::TextureAsk ask;
-    if (_arena && arenaKind(_descriptor.storageMode, blockLinear) && heapTextureAsk(d, blockLinear, ask))
+    if (_arena && arenaKind(_descriptor.storageMode, blockLinear) && heapTextureAsk(d, blockLinear, ask)) {
+        if (blockLinear && matchingOptions(self, d.resourceOptions) && !gm20b::decodedFormat(uint32_t(d.pixelFormat)) &&
+            d.pixelFormat != MTLPixelFormatX32_Stencil8 && !ask.standIn) {
+            if (const uint32_t compKind = privateCompressedKind(d)) {
+                const MTLSizeAndAlign need = [(id<MTLDevice>)_device heapTextureSizeAndAlignWithDescriptor:d];
+                if (need.size) {
+                    if (![self gm20bTake:need.size])
+                        return nil;
+                    SwitchMetalTexture *t = [SwitchMetalTexture new];
+                    t->_device = _device;
+                    t->_descriptor = [d copy];
+                    t->_kind = SwitchMetalTexturePool;
+                    if (gRM->raw->createHeapCompressedTexture(ask, compKind, t->_raw)) {
+                        t->_gm20bOk = true;
+                        t->_heap = self;
+                        t->_heapBytes = need.size;
+                        const gm20b::Texture::StorageRange storage = t->_raw.storageRange();
+                        gm20bHeapHold(self, {storage.bytes ? storage.va : t->_raw.va,
+                                             storage.bytes ? storage.bytes : 1, false, false});
+                        return swizzled((id<MTLTexture>)t, d.swizzle);
+                    }
+                    _used.fetch_sub(need.size, std::memory_order_relaxed);
+                }
+            }
+        }
         return makeArenaTexture(self, d, ask);
+    }
     const MTLSizeAndAlign need = [(id<MTLDevice>)_device heapTextureSizeAndAlignWithDescriptor:d];
     if (![self gm20bTake:need.size])
         return nil;
@@ -434,6 +467,8 @@ void gm20bHeapForget(SwitchMetalHeap *heap, uint64_t va)
         return nil;
     h->_members = std::make_shared<gm20b::HeapMembers>(h->_arena ? h->_arena - 1 : gm20b::HeapMembers::kNoArena,
                                                        d.storageMode != MTLStorageModePrivate);
+    if (d.type == MTLHeapTypeAutomatic && d.storageMode == MTLStorageModePrivate && d.size >= gm20b::kCompGranule)
+        gRM->raw->compPrearmHeap();
     return (id<MTLHeap>)h;
 }
 

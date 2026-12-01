@@ -255,10 +255,11 @@ inline bool readyStale(uint64_t commits, uint64_t madeAt, uint64_t now, uint64_t
 struct CompWant {
     uint64_t bytes = 0;
     uint32_t kind = 0;
+    bool chunk = false;
 
     bool operator==(const CompWant &o) const
     {
-        return bytes == o.bytes && kind == o.kind;
+        return bytes == o.bytes && kind == o.kind && chunk == o.chunk;
     }
 };
 
@@ -290,12 +291,19 @@ struct CompQueue {
     // Not to be asked for: asked already or made at least as large, or refused for a shortage nothing has eased since
     bool asked(const CompWant &w) const
     {
+        if (w.chunk) {
+            return std::any_of(wanted.begin(), wanted.end(),
+                               [&](const CompWant &x) {
+                                   return x.chunk && x.kind == w.kind && x.bytes >= w.bytes;
+                               }) ||
+                   std::find(refused.begin(), refused.end(), w) != refused.end();
+        }
         const auto covers = [&](uint64_t bytes, uint32_t kind) {
             return kind == w.kind && bytes >= w.bytes;
         };
         return std::any_of(wanted.begin(), wanted.end(),
                            [&](const CompWant &x) {
-                               return covers(x.bytes, x.kind);
+                               return !x.chunk && covers(x.bytes, x.kind);
                            }) ||
                std::any_of(ready.begin(), ready.end(),
                            [&](const CompBo &b) {

@@ -448,4 +448,33 @@ TEST_F(DevicePrivateComp, CompMakeDropsDeviceLockDuringBindCompressedAndSetAdd)
     }
 }
 
+TEST(DeviceRenderServerComp, PrewarmsC32AndC64ChunksForFirstFrameSuballocation)
+{
+    kernel_model::model = {};
+    kernel_model::model.infoFlags |= TegraGM20BInfoCompression;
+    gm20b::Device dev;
+    std::string why;
+    ASSERT_TRUE(dev.open(harness::emptyPack().c_str(), 0, why, gm20b::Device::Role::RenderServer)) << why;
+    const uint64_t handlesAfterOpen = kernel_model::model.nextHandle;
+    const size_t freedAfterOpen = kernel_model::model.freed.size();
+
+    gm20b::Texture a, b, fp16;
+    ASSERT_TRUE(dev.createCompressedTexture(256, 256, kBGRA8, gm20b::kCompKindC32, a));
+    ASSERT_TRUE(dev.createCompressedTexture(256, 256, kBGRA8, gm20b::kCompKindC32, b));
+    ASSERT_TRUE(dev.createCompressedTexture(256, 256, kRGBA16F, gm20b::kCompKindC64, fp16));
+    EXPECT_TRUE(a.comptags);
+    EXPECT_TRUE(b.comptags);
+    EXPECT_TRUE(fp16.comptags);
+    EXPECT_NE(a.va, b.va);
+    EXPECT_EQ(a.va & ~(gm20b::kCompTileAlign - 1), a.va);
+    EXPECT_EQ(b.va & ~(gm20b::kCompTileAlign - 1), b.va);
+    EXPECT_EQ(fp16.va & ~(gm20b::kCompTileAlign - 1), fp16.va);
+    EXPECT_EQ(kernel_model::model.nextHandle, handlesAfterOpen) << "first-frame targets sub-allocate with zero BoAllocs";
+
+    dev.destroyTexture(a);
+    dev.destroyTexture(b);
+    dev.destroyTexture(fp16);
+    EXPECT_EQ(kernel_model::model.freed.size(), freedAfterOpen) << "sub-allocated spans return to the pool chunk";
+}
+
 }  // namespace

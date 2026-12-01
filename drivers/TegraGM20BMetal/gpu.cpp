@@ -403,6 +403,13 @@ Device::~Device()
         reapNativeSurfaces(nativeBos, true);
         for (const Bo &bo : nativeBos)
             deferred.add({bo});
+        std::vector<Bo> compBos;
+        compPool_.takeAll(compBos);
+        for (const Bo &bo : compBos) {
+            SWITCH_METAL_DIAGNOSTIC(stats.compHeld--);
+            SWITCH_METAL_DIAGNOSTIC(stats.compHeldBytes -= bo.bytes);
+            deferred.add({bo});
+        }
     }
     if (const uint32_t ch = channel_.load(std::memory_order_relaxed))
         k_.closeChannel(ch);
@@ -560,6 +567,7 @@ void Device::warmRenderServer()
         uint32_t chunk;
         newChunk(sizes_.chunk, false, l, chunk);
     }
+    compWarmRenderServer();
     warm();
 #if SWITCH_METAL_DIAGNOSTICS
     os_log(gm20b::log(), "SwitchMetal: shader heap %llu KB, each program placed at its state's first use",
@@ -730,6 +738,7 @@ bool Device::init(std::string &err, bool asyncPackWindow)
         uint32_t chunk;
         newChunk(sizes_.chunk, false, l, chunk);
     }
+    compWarmRenderServer();
     return true;
 }
 

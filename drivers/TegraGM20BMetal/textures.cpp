@@ -404,7 +404,7 @@ bool Device::createLaidOut(const TextureAsk &ask, Texture &t, const ArenaAt *at)
     DeferredFrees deferred(*this);
     std::unique_lock<gm20b::Mutex> l(lock_);
     Span owned;
-    Bo comp;
+    PrivateComp comp;
     const bool compressed = ask.compressKind && !at && !zeta && takeCompressed(bytes, ask.compressKind, comp);
     const bool placed = compressed || (at     ? arenaSpan(l, *at, bytes, align, kind, t)
                                        : zeta ? tiledAlloc(l, zChunks_[z], kind, bytes, align, owned)
@@ -418,7 +418,7 @@ bool Device::createLaidOut(const TextureAsk &ask, Texture &t, const ArenaAt *at)
     if (!(t.tic = allocTic())) {
         Lease *none = nullptr;
         if (compressed)
-            compReadyPush(comp, ask.compressKind);
+            compReturnUnused(comp);
         else if (zeta && !at)
             tiledFree(zChunks_[z], owned, deferred);
         else

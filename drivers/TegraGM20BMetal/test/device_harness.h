@@ -178,6 +178,12 @@ struct DeviceHarness {
         return d.comp_.ready.size();
     }
 
+    static uint32_t compPoolChunks(Device &d, uint32_t kind = 0)
+    {
+        std::lock_guard<gm20b::Mutex> l(d.lock_);
+        return d.compPool_.liveChunkCount(kind);
+    }
+
     // Plain private textures wanting compressed memory (private_comp.h)
     static size_t wanting(Device &d)
     {
