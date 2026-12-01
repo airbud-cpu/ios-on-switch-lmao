@@ -3761,7 +3761,6 @@ public:
         stopCompletionFlip();
         stopVsync();
         flushSourceMappingCache();
-        stopRelbufLoop();
         columnScanCleanup();
         windowProbeCleanup();
         dcClassCleanup();
@@ -3879,7 +3878,6 @@ public:
         }
         __atomic_store_n(&primary, false, __ATOMIC_RELEASE);
         IOMobileFramebufferLegacy::stop(provider);
-        stopRelbufLoop();
         if (IOMemoryMap *boot = __atomic_exchange_n(&bootMapping, nullptr, __ATOMIC_ACQ_REL))
             boot->release();
         scanAddresses[0] = 0;
@@ -6133,14 +6131,6 @@ public:
         unsigned off = 0;
         PE_parse_boot_argn("switch-no-sleep", &off, sizeof(off));
         return off == 0;
-    }
-
-    static void stopRelbufLoop()
-    {
-#if SWITCH_IPSW_KIND_24B119
-        if (IOWorkLoop *loop = __atomic_exchange_n(&relbufLoop, nullptr, __ATOMIC_ACQ_REL))
-            loop->release();
-#endif
     }
 
     static constexpr unsigned kMaxPatchedClientVtables = 4;

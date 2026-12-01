@@ -72,11 +72,16 @@ inline IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *lock)
     switch_test_may_block("IOSimpleLockLockDisableInterrupt");
     lock->held = true;
     ++switch_test_spinlocks_held;
+    ++switch_test_spinlock_acquires;
+    switch_test_spinlock_ops = 0;
     return true;
 }
 
 inline void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *lock, IOInterruptState)
 {
+    if (switch_test_spinlock_ops > switch_test_max_spinlock_ops)
+        switch_test_max_spinlock_ops = switch_test_spinlock_ops;
+    switch_test_spinlock_ops = 0;
     lock->held = false;
     --switch_test_spinlocks_held;
 }
