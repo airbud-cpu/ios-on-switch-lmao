@@ -94,6 +94,7 @@ struct Arrival {
 struct Sync {
     uint64_t at;
     bool shared;
+    uint8_t klass = 0;
 };
 
 struct Result {
@@ -102,6 +103,7 @@ struct Result {
     uint64_t lowerWorstNs = 0;  // one request of the background, queued to done
     uint64_t worstByClass[4] = {};
     uint64_t replayWorstNs = 0;  // one boot replay read, queued to done
+    uint64_t syncWorstNs = 0;    // one synchronize barrier, began to completed
     uint64_t endNs = 0;
     size_t maxDepth = 0;
     bool ordered = true;      // no read started while an older overlapping write was still queued, and the reverse
@@ -178,6 +180,7 @@ private:
 
     struct Barrier {
         uint64_t target, beganNs;
+        uint8_t klass = 0;
         uint64_t endsAt = kNever;  // set once the count is reached
     };
 
@@ -222,25 +225,41 @@ private:
         });
     }
 
-    uint64_t newestBeganNs(bool shared) const
+    uint64_t newestBeganNs(bool shared, uint8_t maxKlass = 3) const
     {
         for (auto it = fences[shared].waiting.rbegin(); it != fences[shared].waiting.rend(); ++it) {
-            if (it->endsAt > now)
+            if (it->endsAt > now && it->klass <= maxKlass)
                 return it->beganNs;
         }
         return 0;
     }
 
+    uint64_t oldestWaitingNs(bool shared) const
+    {
+        for (const Barrier &b : fences[shared].waiting) {
+            if (b.endsAt == kNever)
+                return b.beganNs;
+        }
+        return 0;
+    }
+
     // SwitchSdWriteFence::awaitedBeforeNs() of each window.
-    void awaited(uint64_t out[2]) const
+    void awaited(uint64_t out[2], uint64_t urgent[2], uint64_t syncBegan[2]) const
     {
         for (int w = 0; w < 2; ++w) {
-            if (!fencing)
+            if (!fencing) {
                 out[w] = syncWaiting ? ~0ULL : 0;
-            else if (awaitAll)
+                urgent[w] = out[w];
+                syncBegan[w] = 0;
+            } else if (awaitAll) {
                 out[w] = waiting(false) || waiting(true) ? ~0ULL : 0;
-            else
+                urgent[w] = out[w];
+                syncBegan[w] = 0;
+            } else {
                 out[w] = newestBeganNs(w == 1);
+                urgent[w] = newestBeganNs(w == 1, 0);
+                syncBegan[w] = oldestWaitingNs(w == 1);
+            }
         }
     }
 
@@ -273,8 +292,9 @@ private:
     {
         now = at;
         if (plannedAt < planned.size() && planned[plannedAt].at == at) {
-            Fence &fence = fences[planned[plannedAt++].shared];
-            fence.waiting.push_back({fence.submitted, at});
+            const Sync sync = planned[plannedAt++];
+            Fence &fence = fences[sync.shared];
+            fence.waiting.push_back({fence.submitted, at, sync.klass});
             endSyncs(fence);
         } else if (uiNext == at) {
             const uint64_t lba = 40000000 + random() % 20000000;
@@ -320,6 +340,7 @@ private:
             for (uint64_t i = 0; i < barrier.target; ++i)
                 result.fenced = result.fenced && fence.writes[i]->done;
             ++result.syncsEnded;
+            result.syncWorstNs = std::max(result.syncWorstNs, now - barrier.beganNs);
             barrier.endsAt = now + wakeNs;
         }
     }
@@ -422,9 +443,12 @@ private:
             first = oldFirst(head, queuedReads, now, &prev);
         } else {
             uint64_t awaitedBeforeNs[2];
-            awaited(awaitedBeforeNs);
+            uint64_t urgentBeforeNs[2];
+            uint64_t syncBeganNs[2];
+            awaited(awaitedBeforeNs, urgentBeforeNs, syncBeganNs);
             switchSdAgeReplay(head, now, queuedReads, queuedReplay);
-            const SwitchSdPicked<Request> picked = switchSdPick(head, awaitedBeforeNs, now, &state);
+            const SwitchSdPicked<Request> picked =
+                switchSdPick(head, awaitedBeforeNs, now, &state, urgentBeforeNs, syncBeganNs);
             first = picked.first;
             prev = picked.prev;
         }

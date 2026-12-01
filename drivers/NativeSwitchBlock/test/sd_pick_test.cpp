@@ -357,6 +357,28 @@ TEST(SdPick, TierZeroReadsPassPreBarrierTierThreeWrites)
     EXPECT_EQ(switchSdPick(q.data(), bgSync, kMs, &state, bgSync).first, &q[2]);
 }
 
+TEST(SdPick, AgedSyncBarrierSharesWithTierZeroReadsBehindLowerHead)
+{
+    std::vector<Request> q(3);
+    q[0] = {&q[1], 100, 8, 2, false, false, 1, 0, false, 0};    // older Tier-2 read at head
+    q[1] = {&q[2], 200, 8, 3, true, false, 5, 1, false, 0};     // pre-barrier Tier-3 write
+    q[2] = {nullptr, 300, 8, 0, false, false, 7, 2, false, 0};  // Tier-0 read
+    SwitchSdPickState state = {};
+    const uint64_t bgSync[2] = {10, 0};
+    const uint64_t noUrgent[2] = {0, 0};
+    EXPECT_EQ(switchSdPick(q.data(), bgSync, 10 + kSwitchSdSyncGraceNs - 1, &state, noUrgent, bgSync).first, &q[2]);
+    const uint64_t t0 = 10 + kSwitchSdSyncGraceNs;
+    EXPECT_EQ(switchSdPick(q.data(), bgSync, t0, &state, noUrgent, bgSync).first, &q[1]);
+    EXPECT_EQ(switchSdPick(q.data(), bgSync, t0 + kMs, &state, noUrgent, bgSync).first, &q[2]);
+    EXPECT_EQ(switchSdPick(q.data(), bgSync, t0 + 2 * kMs, &state, noUrgent, bgSync).first, &q[2]);
+    EXPECT_EQ(switchSdPick(q.data(), bgSync, t0 + 3 * kMs, &state, noUrgent, bgSync).first, &q[1]);
+    const uint64_t t1 = 10 + kSwitchSdSyncEscalateNs;
+    q[0].queuedNs = t1 - kMs;  // keep head below kSwitchSdStarveNs to isolate sync 1:1 sharing
+    EXPECT_EQ(switchSdPick(q.data(), bgSync, t1, &state, noUrgent, bgSync).first, &q[1]);
+    EXPECT_EQ(switchSdPick(q.data(), bgSync, t1 + kMs, &state, noUrgent, bgSync).first, &q[2]);
+    EXPECT_EQ(switchSdPick(q.data(), bgSync, t1 + 2 * kMs, &state, noUrgent, bgSync).first, &q[1]);
+}
+
 TEST(SdPick, PickReadOnlyRespectsRawOrdering)
 {
     std::vector<Request> q(4);

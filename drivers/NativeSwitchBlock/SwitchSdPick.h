@@ -24,10 +24,16 @@ constexpr unsigned kSwitchSdPickClasses = 4;
 constexpr uint64_t kSwitchSdStarveNs = 100000000;  // 100 ms
 constexpr uint64_t kSwitchSdShareNs = 50000000;    // 50 ms
 constexpr uint32_t kSwitchSdShareChains = 8;
+constexpr uint64_t kSwitchSdSyncGraceNs = 40000000;      // 40 ms
+constexpr uint64_t kSwitchSdSyncEscalateNs = 120000000;  // 120 ms
+constexpr uint64_t kSwitchSdSyncShareNs = 10000000;      // 10 ms
+constexpr uint32_t kSwitchSdSyncShareChains = 2;
 
 struct SwitchSdPickState {
     uint64_t lowerDueNs;  // a passed-over head may go first again from here
     uint32_t passes;      // chains taken ahead of the head since it last went first
+    uint64_t syncDueNs;   // an awaited pre-barrier write may share with tier-0 reads from here
+    uint32_t syncPasses;  // rank-0 chains taken ahead of an awaited write since its last turn
 };
 
 template <typename Request> struct SwitchSdPicked {
@@ -72,12 +78,38 @@ template <typename Request> inline Request *switchSdBlocker(Request *head, const
 // How far a better request's rank is lent down the requests that hold it back before the pick gives up on it.
 constexpr unsigned kSwitchSdLendHops = 4;
 
+template <typename Request> inline bool switchSdIsAwaitedWrite(const Request *r, const uint64_t awaitedBeforeNs[2])
+{
+    if (!r->write)
+        return false;
+    const uint64_t awaited = awaitedBeforeNs[r->shared ? 1u : 0u];
+    return awaited != 0 && r->queuedNs <= awaited;
+}
+
+template <typename Request>
+inline Request *switchSdResolveBlocker(Request *head, Request *candidate, Request *before, Request **outPrev)
+{
+    Request *go = candidate;
+    Request *goPrev = before;
+    for (unsigned hops = 0; go; ++hops) {
+        Request *blockerPrev = nullptr;
+        Request *const blocker = switchSdBlocker(head, go, &blockerPrev);
+        if (!blocker)
+            break;
+        go = hops < kSwitchSdLendHops ? blocker : nullptr;
+        goPrev = blockerPrev;
+    }
+    *outPrev = goPrev;
+    return go;
+}
+
 // The oldest request of the best rank goes first. One that may not pass an older request lends its rank to the oldest
 // request holding it back, and that one's own oldest blocker in turn, until one may go: a tier-0 page-in behind a
 // tier-3 write it overlaps, or a write a synchronize waits for behind older writes, does not wait for the share turn.
 template <typename Request>
 inline SwitchSdPicked<Request> switchSdPick(Request *head, const uint64_t awaitedBeforeNs[2], uint64_t now,
-                                            SwitchSdPickState *state, const uint64_t urgentBeforeNs[2] = nullptr)
+                                            SwitchSdPickState *state, const uint64_t urgentBeforeNs[2] = nullptr,
+                                            const uint64_t syncBeganNs[2] = nullptr)
 {
     Request *first = head;
     Request *prev = nullptr;
@@ -87,21 +119,60 @@ inline SwitchSdPicked<Request> switchSdPick(Request *head, const uint64_t awaite
         const unsigned rank = switchSdRank(candidate, awaitedBeforeNs, urgentBeforeNs);
         if (rank >= firstRank)
             continue;
-        Request *go = candidate;
-        Request *goPrev = before;
-        for (unsigned hops = 0; go; ++hops) {
-            Request *blockerPrev = nullptr;
-            Request *const blocker = switchSdBlocker(head, go, &blockerPrev);
-            if (!blocker)
-                break;
-            go = hops < kSwitchSdLendHops ? blocker : nullptr;
-            goPrev = blockerPrev;
-        }
+        Request *goPrev = nullptr;
+        Request *const go = switchSdResolveBlocker(head, candidate, before, &goPrev);
         if (go) {
             first = go;
             prev = goPrev;
             firstRank = rank;
         }
+    }
+    if (firstRank == 0u && !switchSdIsAwaitedWrite(first, awaitedBeforeNs) &&
+        (awaitedBeforeNs[0] || awaitedBeforeNs[1])) {
+        uint64_t maxWaited = 0;
+        bool aged[2] = {false, false};
+        for (unsigned w = 0; w < 2u; ++w) {
+            const uint64_t began = syncBeganNs
+                                       ? syncBeganNs[w]
+                                       : (awaitedBeforeNs[w] && awaitedBeforeNs[w] <= now ? awaitedBeforeNs[w] : 0);
+            if (awaitedBeforeNs[w] && began && now >= began && now - began >= kSwitchSdSyncGraceNs) {
+                aged[w] = true;
+                if (now - began > maxWaited)
+                    maxWaited = now - began;
+            }
+        }
+        if (aged[0] || aged[1]) {
+            Request *syncCandidate = nullptr;
+            Request *syncPrev = nullptr;
+            for (Request *before = nullptr, *r = head; r; before = r, r = r->next) {
+                if (aged[r->shared ? 1u : 0u] && switchSdIsAwaitedWrite(r, awaitedBeforeNs)) {
+                    syncCandidate = r;
+                    syncPrev = before;
+                    break;
+                }
+            }
+            if (syncCandidate) {
+                Request *goPrev = nullptr;
+                Request *const go = switchSdResolveBlocker(head, syncCandidate, syncPrev, &goPrev);
+                if (go && go != first) {
+                    // Once a synchronize barrier has waited past the UI-burst grace window, interleave its pre-barrier
+                    // writes with tier-0 reads so APFS tx_flush cannot stall behind a continuous read stream.
+                    const uint32_t shareChains = maxWaited >= kSwitchSdSyncEscalateNs ? 1u : kSwitchSdSyncShareChains;
+                    if (now >= state->syncDueNs || state->syncPasses >= shareChains) {
+                        state->syncDueNs = now + kSwitchSdSyncShareNs;
+                        state->syncPasses = 0;
+                        if (go == head) {
+                            state->lowerDueNs = now + kSwitchSdShareNs;
+                            state->passes = 0;
+                        }
+                        return {go, goPrev, go != head, go == head};
+                    }
+                    ++state->syncPasses;
+                }
+            }
+        }
+    } else {
+        state->syncPasses = 0;
     }
     if (first == head)
         return {head, nullptr, false, false};

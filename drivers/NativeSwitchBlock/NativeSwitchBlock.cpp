@@ -149,7 +149,7 @@ constexpr uint64_t kDiscardSectors = 1u << 21;
 constexpr uint32_t kSdDiscardArgument = 1;
 constexpr uint64_t kDiscardLimitNs = 1500000000ULL;
 constexpr unsigned kUnmapEveryChains = 8;
-constexpr unsigned kSyncDeferChains = 8;
+constexpr unsigned kSyncDeferChains = 2;
 constexpr uint64_t kUnmapRefusal = switch_refusal_key("SwitchSD", "discard");
 // A card without discard (SwitchSdTrim.h): the AUs APFS unmapped are erased later, one command of at most kTrimRunMs of
 // specified busy at a time, only once System Boot Complete has come and the queue has been quiet for kTrimQuietNs
@@ -2961,8 +2961,11 @@ Request *NativeSwitchBlock::pickLocked(uint32_t *chainSectors, uint32_t *chainCo
                                          writes(windowOf(true)).awaitedBeforeNs()};
     const uint64_t urgentBeforeNs[2] = {writes(windowOf(false)).awaitedBeforeNs(0),
                                         writes(windowOf(true)).awaitedBeforeNs(0)};
+    const uint64_t syncBeganNs[2] = {writes(windowOf(false)).oldestWaitingNs(),
+                                     writes(windowOf(true)).oldestWaitingNs()};
     switchSdAgeReplay(head, pickNs, queuedReads, queuedReplay);
-    const SwitchSdPicked<Request> picked = switchSdPick(head, awaitedBeforeNs, pickNs, &pickState, urgentBeforeNs);
+    const SwitchSdPicked<Request> picked =
+        switchSdPick(head, awaitedBeforeNs, pickNs, &pickState, urgentBeforeNs, syncBeganNs);
     Request *const prev = picked.prev;
     Request *first = picked.first;
 #if SWITCH_SD_STATS
@@ -3241,7 +3244,7 @@ void NativeSwitchBlock::pollFlushAsyncLocked()
         return;
     }
     if (flush.step == SwitchSdFlushStep::kStillPending && now < flushDeadlineNs) {
-        if (flushWaitMs < 16u)
+        if (flushWaitMs < 4u)
             flushWaitMs *= 2u;
         flushPollAtNs = now + static_cast<uint64_t>(flushWaitMs) * 1000000ULL;
         return;
@@ -3270,7 +3273,7 @@ void NativeSwitchBlock::drainFlushForSuspendLocked()
         if (switch_now_ns() >= flushDeadlineNs)
             break;
         IOSleep(flushWaitMs);
-        if (flushWaitMs < 16u)
+        if (flushWaitMs < 4u)
             flushWaitMs *= 2u;
         flush = switchSdFlushPoll(extInfo.perf, cacheBus);
     }

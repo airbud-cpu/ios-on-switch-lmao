@@ -81,7 +81,10 @@ TEST(SdQueueSource, PickAndRaise)
     EXPECT_THAT(pick, HasSubstr("writes(windowOf(true)).awaitedBeforeNs()"));
     EXPECT_THAT(pick, HasSubstr("writes(windowOf(false)).awaitedBeforeNs(0)"));
     EXPECT_THAT(pick, HasSubstr("writes(windowOf(true)).awaitedBeforeNs(0)"));
-    EXPECT_THAT(pick, HasSubstr("switchSdPick(head, awaitedBeforeNs, pickNs, &pickState, urgentBeforeNs)"));
+    EXPECT_THAT(pick, HasSubstr("writes(windowOf(false)).oldestWaitingNs()"));
+    EXPECT_THAT(pick, HasSubstr("writes(windowOf(true)).oldestWaitingNs()"));
+    EXPECT_THAT(pick,
+                HasSubstr("switchSdPick(head, awaitedBeforeNs, pickNs, &pickState, urgentBeforeNs, syncBeganNs)"));
     const std::string syncFn = body("IOReturn NativeSwitchBlock::synchronize(");
     EXPECT_THAT(
         syncFn,
