@@ -102,6 +102,18 @@ uint64_t Device::growChunk(const std::vector<Chunk> &chunks, uint64_t cap, uint6
     return role_ == Role::Client ? chunkSize(chunks, cap, 0, align) : cap;
 }
 
+uint64_t Device::growWatermark(const std::vector<Chunk> &chunks, uint64_t cap, uint64_t align) const
+{
+    if (role_ != Role::Client)
+        return cap;
+    uint64_t largest = 0;
+    for (const Chunk &ch : chunks)
+        if (ch.park == ChunkPark::Live && ch.memory && !ch.dedicated)
+            largest = std::max(largest, ch.bytes);
+    const uint64_t first = (cap / kClientFirstShare + align - 1) & ~(align - 1);
+    return std::clamp(largest, first, cap);
+}
+
 bool Device::growAheadRoom(uint64_t chunk)
 {
     if (role_ != Role::Client)
@@ -247,7 +259,8 @@ bool Device::poolAlloc(std::unique_lock<gm20b::Mutex> &l, uint64_t bytes, Span &
                 poolFree_ -= bytes;
                 s = {c, offset, bytes, ch.bo.va + offset, static_cast<uint8_t *>(ch.memory) + offset};
                 const uint64_t next = growChunk(chunks_, sizes_.chunk, pageSize());
-                if (poolFree_ < next && !growing_ && grower_.joinable() &&
+                const uint64_t watermark = growWatermark(chunks_, sizes_.chunk, pageSize());
+                if (poolFree_ < watermark && !growing_ && grower_.joinable() &&
                     growAheadRoom(next)) {  // the next chunk, off this thread
                     growing_ = true;
                     grow_.notify_one();
@@ -707,7 +720,8 @@ bool Device::tiledAlloc(std::unique_lock<gm20b::Mutex> &l, std::vector<Chunk> &c
                 ch.used += bytes;
                 s = {c, at, bytes, ch.bo.va + at, static_cast<uint8_t *>(ch.memory) + at};
                 const uint64_t next = growChunk(chunks, sizes_.blChunk, kBlAlign);
-                if (grower_.joinable() && !tiledWanted(chunks) && tiledFreeBytes(chunks) < next &&
+                const uint64_t watermark = growWatermark(chunks, sizes_.blChunk, kBlAlign);
+                if (grower_.joinable() && !tiledWanted(chunks) && tiledFreeBytes(chunks) < watermark &&
                     growAheadRoom(next)) {
                     tiledWanted_.push_back({&chunks, kind});  // the next chunk, off this thread
                     grow_.notify_one();

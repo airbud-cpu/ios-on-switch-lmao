@@ -191,6 +191,13 @@ TEST(ClientChunkMemory, AClientGrowsAheadFromItsSecondStallOnlyBelowEightyPercen
         }
         EXPECT_EQ(h.chunkCount, room ? 3u : 2u)
             << (room ? "one chunk ahead of need" : "no chunk ahead at 80% of its limit");
+        if (room) {
+            buffers.emplace_back();
+            ASSERT_TRUE(dev.createBuffer(kSmall, buffers.back()));
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            ASSERT_TRUE(dev.held(h, true));
+            EXPECT_EQ(h.chunkCount, 3u) << "doubling must not cascade past one chunk ahead";
+        }
         for (gm20b::Buffer &b : buffers)
             dev.destroyBuffer(b);
     }

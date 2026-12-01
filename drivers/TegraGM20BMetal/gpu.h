@@ -2366,6 +2366,7 @@ private:
     void startGrower();
     void clientStalled();
     uint64_t growChunk(const std::vector<Chunk> &chunks, uint64_t cap, uint64_t align) const;
+    uint64_t growWatermark(const std::vector<Chunk> &chunks, uint64_t cap, uint64_t align) const;
     bool growAheadRoom(uint64_t chunk);
     static bool readFootprint(uint64_t &footprint, uint64_t &available);
     // Written by the submitting thread alone (the submit worker, which runs every move too), each a load and a store; a
