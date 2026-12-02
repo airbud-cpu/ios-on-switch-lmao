@@ -86,7 +86,7 @@ passMemorylessHints(SwitchMetalCommandBuffer *cb, size_t begin, size_t end, size
                               curPass.depthResolve != nil || curPass.stencilResolve != nil ||
                               curPass.shaderTestsDepth || curPass.testsStencil || curPass.testsHiddenZeta))
             touchedZeta = true;
-        if (!curHeader.hasZeroDraw) {
+        if (!curHeader.hasZeroDraw && !curHeader.hasNonDraw) {
             const void *lastPipe = nullptr, *lastNative = nullptr, *lastVar = nullptr, *lastDs = nullptr;
             uint32_t lastDsSet = 0;
             bool haveLast = false;

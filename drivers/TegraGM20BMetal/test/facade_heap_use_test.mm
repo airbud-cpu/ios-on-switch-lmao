@@ -655,4 +655,74 @@ TEST_F(FacadeHeapUse, UntouchedMemorylessColorAttachmentsElideCTBindingThroughFa
     }
 }
 
+TEST_F(FacadeHeapUse, IndirectExecuteCommandsKeepsMemorylessColorAttachmentsBound)
+{
+    @autoreleasepool {
+        id<MTLDevice> dev = facade::device();
+        auto makeMem = [&](MTLPixelFormat fmt) {
+            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                                         width:64
+                                                                                        height:64
+                                                                                     mipmapped:NO];
+            d.storageMode = MTLStorageModeMemoryless;
+            d.usage = MTLTextureUsageRenderTarget;
+            return [dev newTextureWithDescriptor:d];
+        };
+        id<MTLTexture> c1 = makeMem(MTLPixelFormatRGBA16Float);
+        id<MTLTexture> c2 = makeMem(MTLPixelFormatR32Float);
+        ASSERT_NE(c1, nil);
+        ASSERT_NE(c2, nil);
+
+        MTLIndirectCommandBufferDescriptor *icbDesc = [MTLIndirectCommandBufferDescriptor new];
+        icbDesc.commandTypes = MTLIndirectCommandTypeDraw;
+        icbDesc.inheritBuffers = YES;
+        icbDesc.inheritPipelineState = YES;
+        id<MTLIndirectCommandBuffer> icb = [dev newIndirectCommandBufferWithDescriptor:icbDesc
+                                                                       maxCommandCount:1
+                                                                               options:MTLResourceStorageModeShared];
+        ASSERT_NE(icb, nil);
+
+        const size_t before = kernel_model::model.jobs.size();
+        id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = target;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rp.colorAttachments[1].texture = c1;
+        rp.colorAttachments[1].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[1].storeAction = MTLStoreActionDontCare;
+        rp.colorAttachments[2].texture = c2;
+        rp.colorAttachments[2].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[2].storeAction = MTLStoreActionDontCare;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        [enc executeCommandsInBuffer:icb withRange:NSMakeRange(0, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        ASSERT_EQ(cb.status, MTLCommandBufferStatusCompleted);
+        ASSERT_GT(kernel_model::model.jobs.size(), before);
+
+        const std::vector<uint32_t> &words = kernel_model::model.jobs.back().words;
+        std::vector<uint32_t> ctSelects;
+        for (size_t at = 0; at < words.size();) {
+            const uint32_t h = words[at++], form = h >> 29, count = (h >> 16) & 0x1fff, subc = (h >> 13) & 7,
+                           method = (h & 0xfff) << 2;
+            if (!h)
+                continue;
+            if (form == 4) {
+                if (subc == 0 && method == NVB197_SET_CT_SELECT)
+                    ctSelects.push_back(count);
+                continue;
+            }
+            for (uint32_t i = 0; i < count && at < words.size(); i++, at++) {
+                const uint32_t m = form == 3 ? method : form == 5 && i ? method + 4 : method + 4 * (form == 1 ? i : 0);
+                if (subc == 0 && m == NVB197_SET_CT_SELECT)
+                    ctSelects.push_back(words[at]);
+            }
+        }
+        ASSERT_FALSE(ctSelects.empty());
+        EXPECT_EQ(ctSelects.back() & 0xfu, 3u);
+    }
+}
+
 }  // namespace
