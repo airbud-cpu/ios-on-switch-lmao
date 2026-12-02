@@ -2775,9 +2775,11 @@ host_test(
         "switch_sfi_overlay_test.cpp",
     ],
     data = [
+        "//kernel/xnu-10063.141.1/osfmk:kern/sched_prim.c",
         "//kernel/xnu-10063.141.1/osfmk:kern/sfi.c",
         "//kernel/xnu-10063.141.1/osfmk:kern/sfi.h",
         "//kernel/xnu-10063.141.1/osfmk:kern/thread_policy.c",
+        "//kernel/xnu-12377.121.6/osfmk:kern/sched_prim.c",
         "//kernel/xnu-12377.121.6/osfmk:kern/sfi.c",
         "//kernel/xnu-12377.121.6/osfmk:kern/sfi.h",
         "//kernel/xnu-12377.121.6/osfmk:kern/thread_policy.c",

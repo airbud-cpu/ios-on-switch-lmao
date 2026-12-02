@@ -16,7 +16,7 @@ using testing::HasSubstr;
 constexpr uint32_t kMaxClass = SWITCH_SFI_CLASS_RUNAWAY_MITIGATION + 1;
 constexpr uint64_t kMinWindow = 500;
 
-TEST(SwitchSfiOverlay, FocalKernelAndOptedOutClassesAreNeverThrottled)
+TEST(SwitchSfiOverlay, FocalKernelOptedOutAndUiHelperClassesAreNeverThrottled)
 {
     EXPECT_EQ(switch_sfi_interactive_offtime(SWITCH_SFI_CLASS_UNSPECIFIED), 0u);
     EXPECT_EQ(switch_sfi_interactive_offtime(SWITCH_SFI_CLASS_KERNEL), 0u);
@@ -26,15 +26,18 @@ TEST(SwitchSfiOverlay, FocalKernelAndOptedOutClassesAreNeverThrottled)
     EXPECT_EQ(switch_sfi_interactive_offtime(SWITCH_SFI_CLASS_LEGACY_FOCAL), 0u);
     EXPECT_EQ(switch_sfi_interactive_offtime(SWITCH_SFI_CLASS_USER_INITIATED_FOCAL), 0u);
     EXPECT_EQ(switch_sfi_interactive_offtime(SWITCH_SFI_CLASS_USER_INTERACTIVE_FOCAL), 0u);
+    EXPECT_EQ(switch_sfi_interactive_offtime(SWITCH_SFI_CLASS_DEFAULT_NONFOCAL), 0u);
+    EXPECT_EQ(switch_sfi_interactive_offtime(SWITCH_SFI_CLASS_LEGACY_NONFOCAL), 0u);
+    EXPECT_EQ(switch_sfi_interactive_offtime(SWITCH_SFI_CLASS_USER_INITIATED_NONFOCAL), 0u);
+    EXPECT_EQ(switch_sfi_interactive_offtime(SWITCH_SFI_CLASS_USER_INTERACTIVE_NONFOCAL), 0u);
 
     EXPECT_EQ(switch_sfi_interactive_offtime(SWITCH_SFI_CLASS_MAINTENANCE), SWITCH_SFI_OFFTIME_BG_USECS);
     EXPECT_EQ(switch_sfi_interactive_offtime(SWITCH_SFI_CLASS_DARWIN_BG), SWITCH_SFI_OFFTIME_BG_USECS);
     EXPECT_EQ(switch_sfi_interactive_offtime(SWITCH_SFI_CLASS_APP_NAP), SWITCH_SFI_OFFTIME_BG_USECS);
     EXPECT_EQ(switch_sfi_interactive_offtime(SWITCH_SFI_CLASS_RUNAWAY_MITIGATION), SWITCH_SFI_OFFTIME_BG_USECS);
     EXPECT_EQ(switch_sfi_interactive_offtime(SWITCH_SFI_CLASS_UTILITY), SWITCH_SFI_OFFTIME_UTILITY_USECS);
-    EXPECT_EQ(switch_sfi_interactive_offtime(SWITCH_SFI_CLASS_USER_INITIATED_NONFOCAL),
-              SWITCH_SFI_OFFTIME_NONFOCAL_USECS);
-    EXPECT_EQ(switch_sfi_interactive_offtime(SWITCH_SFI_CLASS_DEFAULT_NONFOCAL), SWITCH_SFI_OFFTIME_NONFOCAL_USECS);
+    EXPECT_EQ(switch_sfi_interactive_offtime(SWITCH_SFI_CLASS_MANAGED_NONFOCAL), SWITCH_SFI_OFFTIME_MANAGED_USECS);
+    EXPECT_GE(SWITCH_SFI_WINDOW_USECS - SWITCH_SFI_OFFTIME_BG_USECS, 20000u);
 }
 
 TEST(SwitchSfiOverlay, ComposePassthroughWhenInteractiveOff)
@@ -50,7 +53,7 @@ TEST(SwitchSfiOverlay, ComposePassthroughWhenInteractiveOff)
     EXPECT_EQ(effWindow, 30000u);
     EXPECT_EQ(eff[SWITCH_SFI_CLASS_DARWIN_BG], 12000u);
     EXPECT_EQ(eff[SWITCH_SFI_CLASS_USER_INTERACTIVE_FOCAL], 4000u);
-    EXPECT_EQ(eff[SWITCH_SFI_CLASS_USER_INITIATED_NONFOCAL], 0u);
+    EXPECT_EQ(eff[SWITCH_SFI_CLASS_MANAGED_NONFOCAL], 0u);
 }
 
 TEST(SwitchSfiOverlay, PreWindowExternalOfftimeDoesNotLeakIntoInteractiveMode)
@@ -64,7 +67,9 @@ TEST(SwitchSfiOverlay, PreWindowExternalOfftimeDoesNotLeakIntoInteractiveMode)
 
     EXPECT_EQ(effWindow, SWITCH_SFI_WINDOW_USECS);
     EXPECT_EQ(eff[SWITCH_SFI_CLASS_USER_INTERACTIVE_FOCAL], 0u);
-    EXPECT_EQ(eff[SWITCH_SFI_CLASS_USER_INITIATED_NONFOCAL], SWITCH_SFI_OFFTIME_NONFOCAL_USECS);
+    EXPECT_EQ(eff[SWITCH_SFI_CLASS_USER_INITIATED_NONFOCAL], 0u);
+    EXPECT_EQ(eff[SWITCH_SFI_CLASS_MANAGED_NONFOCAL], SWITCH_SFI_OFFTIME_MANAGED_USECS);
+    EXPECT_EQ(eff[SWITCH_SFI_CLASS_UTILITY], SWITCH_SFI_OFFTIME_UTILITY_USECS);
     EXPECT_EQ(eff[SWITCH_SFI_CLASS_DARWIN_BG], SWITCH_SFI_OFFTIME_BG_USECS);
 }
 
@@ -96,6 +101,7 @@ TEST(SwitchSfiOverlay, BothKernelsGuardPromotionsAndDemoteNonFocalIo)
         const std::string sfiC = SourceText(base + "sfi.c");
         const std::string sfiH = SourceText(base + "sfi.h");
         const std::string tpC = SourceText(base + "thread_policy.c");
+        const std::string spC = SourceText(base + "sched_prim.c");
 
         EXPECT_THAT(sfiH, HasSubstr("void switch_sfi_set_interactive(bool active);")) << tree;
         EXPECT_THAT(sfiH, HasSubstr("bool switch_sfi_should_demote_io(void *thread);")) << tree;
@@ -123,6 +129,17 @@ TEST(SwitchSfiOverlay, BothKernelsGuardPromotionsAndDemoteNonFocalIo)
         EXPECT_THAT(demoteIo, HasSubstr("TASK_CONTROL_APPLICATION")) << tree;
         EXPECT_THAT(demoteIo, HasSubstr("TASK_FOREGROUND_APPLICATION")) << tree;
         EXPECT_THAT(demoteIo, HasSubstr("task_coalition_focal_count(task) > 0")) << tree;
+        EXPECT_THAT(demoteIo, HasSubstr("thep_darwinbg")) << tree;
+        EXPECT_THAT(demoteIo, HasSubstr("THREAD_QOS_UTILITY")) << tree;
+        EXPECT_THAT(demoteIo, HasSubstr("tep_sfi_managed")) << tree;
+
+        const std::string threadUnblock = Body(spC, "\nthread_unblock(");
+        ASSERT_FALSE(threadUnblock.empty()) << tree;
+        const size_t sfiGuard = threadUnblock.find("thread->sfi_wait_class == SFI_CLASS_UNSPECIFIED");
+        const size_t calloutWake = threadUnblock.find("cthread->callout_woke_thread = TRUE;");
+        ASSERT_NE(sfiGuard, std::string::npos) << tree;
+        ASSERT_NE(calloutWake, std::string::npos) << tree;
+        EXPECT_LT(sfiGuard, calloutWake) << tree;
 
         const std::string userPromo = Body(tpC, "\nthread_recompute_user_promotion_locked(");
         ASSERT_FALSE(userPromo.empty()) << tree;

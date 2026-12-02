@@ -31,11 +31,17 @@ enum {
     SWITCH_SFI_CLASS_RUNAWAY_MITIGATION = 0x11,
 };
 
-#define SWITCH_SFI_WINDOW_USECS           20000ULL
-#define SWITCH_SFI_OFFTIME_BG_USECS       17000ULL
-#define SWITCH_SFI_OFFTIME_UTILITY_USECS  16000ULL
-#define SWITCH_SFI_OFFTIME_NONFOCAL_USECS 15000ULL
+#define SWITCH_SFI_WINDOW_USECS          50000ULL
+#define SWITCH_SFI_OFFTIME_BG_USECS      30000ULL
+#define SWITCH_SFI_OFFTIME_UTILITY_USECS 25000ULL
+#define SWITCH_SFI_OFFTIME_MANAGED_USECS 20000ULL
 
+/*
+ * Only throttle background, utility, and SFI-managed non-focal classes, matching
+ * XNU's own CLPC policy. Non-focal default/user-initiated/user-interactive classes
+ * host SpringBoard helpers (WidgetRenderer, iconservicesagent, chronod, widget
+ * extensions) and must never be force-idled during UI interaction.
+ */
 static inline uint64_t switch_sfi_interactive_offtime(uint32_t class_id)
 {
     switch (class_id) {
@@ -47,11 +53,7 @@ static inline uint64_t switch_sfi_interactive_offtime(uint32_t class_id)
     case SWITCH_SFI_CLASS_UTILITY:
         return SWITCH_SFI_OFFTIME_UTILITY_USECS;
     case SWITCH_SFI_CLASS_MANAGED_NONFOCAL:
-    case SWITCH_SFI_CLASS_DEFAULT_NONFOCAL:
-    case SWITCH_SFI_CLASS_LEGACY_NONFOCAL:
-    case SWITCH_SFI_CLASS_USER_INITIATED_NONFOCAL:
-    case SWITCH_SFI_CLASS_USER_INTERACTIVE_NONFOCAL:
-        return SWITCH_SFI_OFFTIME_NONFOCAL_USECS;
+        return SWITCH_SFI_OFFTIME_MANAGED_USECS;
     default:
         return 0;
     }

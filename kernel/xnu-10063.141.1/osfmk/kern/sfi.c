@@ -626,7 +626,24 @@ switch_sfi_should_demote_io(void *thread_ptr)
 	default:
 		break;
 	}
-	return true;
+	int thread_qos = thread->effective_policy.thep_qos;
+	if (thread->effective_policy.thep_darwinbg ||
+	    thread_qos == THREAD_QOS_MAINTENANCE ||
+	    thread_qos == THREAD_QOS_BACKGROUND ||
+	    thread_qos == THREAD_QOS_UTILITY) {
+		return true;
+	}
+	int latency_qos = task->effective_policy.tep_latency_qos;
+	if (latency_qos != 0 && (latency_qos - 1) >= 4 && (latency_qos - 1) <= 5) {
+		return true;
+	}
+	if (task->effective_policy.tep_sfi_managed &&
+	    (thread_qos == THREAD_QOS_UNSPECIFIED ||
+	    thread_qos == THREAD_QOS_LEGACY ||
+	    thread_qos == THREAD_QOS_USER_INITIATED)) {
+		return true;
+	}
+	return false;
 }
 
 bool
