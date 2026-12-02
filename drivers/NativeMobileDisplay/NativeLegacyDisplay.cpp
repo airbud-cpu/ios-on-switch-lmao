@@ -245,7 +245,7 @@ extern "C" __attribute__((weak)) bool switch_sched_render_window(uint64_t *, int
 extern "C" __attribute__((weak)) void switch_sched_render_swapped(void)
 {}
 
-#if SWITCH_RECORDER
+#if SWITCH_RECORDER && SWITCH_FRAME_TIMELINE
 // XNU kernel/switch/recorder (--//kernel:recorder): a present six periods or more late freezes the ring into a dump.
 extern "C" __attribute__((weak)) void switch_recorder_late_frame(uint64_t)
 {}
