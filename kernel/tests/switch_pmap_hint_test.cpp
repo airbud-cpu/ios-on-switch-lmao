@@ -397,7 +397,31 @@ TEST(SwitchPmapHintSource, DualXnuAndSwitchWiring)
         EXPECT_NE(pmapC.find("switch_pmap_hint_promote_locked("), std::string::npos);
         EXPECT_NE(pmapC.find("switch_pmap_hint_set_ng_locked("), std::string::npos);
         EXPECT_NE(pmapC.find("switch_pmap_pv_unfold_hints("), std::string::npos);
+        EXPECT_NE(pmapC.find("switch_pmap_pv_unfold_hints_ex("), std::string::npos);
         EXPECT_NE(pmapC.find("switch_pmap_hint_preempt_safe("), std::string::npos);
+
+        // Regression guards: PV unfold never pins/destroys pmaps or drops inflight_disconnect;
+        // arm_fast_fault_internal never re-promotes live hinted blocks; arm_clear_fast_fault asserts !HINT.
+        EXPECT_EQ(pmapC.find("switch_pmap_try_ref"), std::string::npos);
+        EXPECT_EQ(pmapC.find("switch_pmap_drop_ref"), std::string::npos);
+        const std::string unfoldEx = Between(pmapC, "switch_pmap_pv_unfold_hints_ex(",
+                                             "\nstatic MARK_AS_PMAP_TEXT void\nswitch_pmap_pv_unfold_hints(");
+        EXPECT_FALSE(unfoldEx.empty());
+        EXPECT_EQ(unfoldEx.find("inflight_disconnect"), std::string::npos);
+        EXPECT_EQ(unfoldEx.find("pmap_destroy_internal"), std::string::npos);
+        const std::string fastFault = Between(pmapC, "arm_fast_fault_internal(", "\nkern_return_t\narm_fast_fault(");
+        EXPECT_FALSE(fastFault.empty());
+        EXPECT_EQ(fastFault.find("switch_pmap_hint_promote_locked"), std::string::npos);
+        EXPECT_NE(fastFault.find("switch_pmap_pv_fast_fault_needs_unfold_locked("), std::string::npos);
+        const std::string clearFf =
+            Between(pmapC, "arm_clear_fast_fault(", "\nMARK_AS_PMAP_TEXT kern_return_t\narm_fast_fault_internal(");
+        EXPECT_FALSE(clearFf.empty());
+        EXPECT_NE(clearFf.find("assert((spte & ARM_PTE_HINT) == 0ULL);"), std::string::npos);
+        const std::string discBatch =
+            Between(pmapC, "pmap_disconnect_batch(", "\nunsigned int\npmap_cache_attributes(");
+        EXPECT_FALSE(discBatch.empty());
+        EXPECT_NE(discBatch.find("switch_pmap_pv_unfold_hints_ex(pai, SWITCH_PV_UNFOLD_ALL, 0, true)"),
+                  std::string::npos);
 
         EXPECT_NE(vmRes.find("switch_contig64_queue"), std::string::npos);
         EXPECT_NE(vmRes.find("switch_vm_contig64_ctx_enter("), std::string::npos);

@@ -219,7 +219,7 @@ TEST(SwitchVmContig64Source, CompileTimeGuardAndRuntimeGatesPresentInBothTrees)
         EXPECT_EQ(Count(vmPageout, kGuard), 1u) << tree;
         EXPECT_EQ(Count(vmSr, kGuard), 1u) << tree;
         EXPECT_EQ(Count(vmFault, kGuard), 1u) << tree;
-        const size_t expectedResGuards = std::string(tree) == "xnu-10063.141.1" ? 19u : 16u;
+        const size_t expectedResGuards = std::string(tree) == "xnu-10063.141.1" ? 24u : 21u;
         EXPECT_EQ(Count(vmRes, kGuard), expectedResGuards) << tree;
 
         const std::string markFn = Body(vmSr, "\nswitch_sr_mark_contig_object(");
@@ -246,6 +246,20 @@ TEST(SwitchVmContig64Source, CompileTimeGuardAndRuntimeGatesPresentInBothTrees)
         const std::string reclaimFn = Body(vmRes, "\nswitch_vm_contig64_reclaim(");
         EXPECT_THAT(reclaimFn, HasSubstr("switch_contig64_blocks_for_pages(deficit)")) << tree;
         EXPECT_THAT(reclaimFn, Not(HasSubstr("deficit + SWITCH_CONTIG64_PAGES - 1u"))) << tree;
+        EXPECT_THAT(reclaimFn, HasSubstr("switch_contig64_unlock_and_wake(reclaimed);")) << tree;
+
+        const std::string releaseUnusedFn = Body(vmRes, "\nswitch_contig64_release_unused(");
+        EXPECT_THAT(releaseUnusedFn, Not(HasSubstr("vm_page_release("))) << tree;
+        EXPECT_THAT(releaseUnusedFn, HasSubstr("switch_contig64_unlock_and_wake(freed_regular);")) << tree;
+
+        const std::string pageWaitFn = Body(vmRes, "\nvm_page_wait(");
+        EXPECT_THAT(pageWaitFn, HasSubstr("switch_contig64_unlock_and_wake(reclaimed);")) << tree;
+
+        const std::string findContigFn = Body(vmRes, "\nvm_page_find_contiguous(");
+        EXPECT_THAT(findContigFn, HasSubstr("switch_contig64_drained = true;")) << tree;
+        EXPECT_THAT(findContigFn, HasSubstr("os_atomic_inc(&switch_contig64_bulk_alloc, relaxed);")) << tree;
+        EXPECT_THAT(findContigFn, HasSubstr("os_atomic_dec(&switch_contig64_bulk_alloc, relaxed);")) << tree;
+        EXPECT_THAT(findContigFn, HasSubstr("switch_contig64_unlock_and_wake(switch_contig64_reclaimed);")) << tree;
 
         const std::string allocList = Body(vmRes, "\nvm_page_alloc_list(");
         EXPECT_THAT(allocList, HasSubstr("const bool      switch_contig64_bulk = "

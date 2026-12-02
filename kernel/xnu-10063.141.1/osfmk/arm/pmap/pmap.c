@@ -3637,30 +3637,84 @@ switch_pmap_hint_set_ng_locked(pmap_t pmap, pt_entry_t *pte_p, vm_map_address_t 
 	return updated;
 }
 
+typedef enum {
+	SWITCH_PV_UNFOLD_ALL = 0,
+	SWITCH_PV_UNFOLD_PROTECT_RO,
+	SWITCH_PV_UNFOLD_PROTECT_RONX,
+	SWITCH_PV_UNFOLD_FF_CLEAR_REF,
+	SWITCH_PV_UNFOLD_FF_CLEAR_MOD,
+	SWITCH_PV_UNFOLD_FF_CLEAR_BOTH,
+} switch_pv_unfold_mode_t;
+
 static inline bool
-switch_pmap_try_ref(pmap_t pmap)
+switch_pmap_hint_pte_needs_unfold(
+	pmap_t pmap,
+	pt_entry_t spte,
+	switch_pv_unfold_mode_t mode,
+	unsigned int ff_options)
 {
-	int32_t old = os_atomic_load(&pmap->ref_count, relaxed);
-	while (old > 0) {
-		if (os_atomic_cmpxchgv(&pmap->ref_count, old, old + 1, &old, acquire)) {
+	if ((spte & ARM_PTE_HINT) == 0ULL) {
+		return false;
+	}
+	switch (mode) {
+	case SWITCH_PV_UNFOLD_ALL:
+		return true;
+	case SWITCH_PV_UNFOLD_PROTECT_RO:
+	case SWITCH_PV_UNFOLD_PROTECT_RONX: {
+		const pt_attr_t * const pt_attr = pmap_get_pt_attr(pmap);
+		pt_entry_t tmplate = (pmap == kernel_pmap) ?
+		    ((spte & ~ARM_PTE_APMASK) | ARM_PTE_AP(AP_RONA)) :
+		    ((spte & ~ARM_PTE_APMASK) | pt_attr_leaf_ro(pt_attr));
+		if (mode == SWITCH_PV_UNFOLD_PROTECT_RONX
+#if DEVELOPMENT || DEBUG
+		    && nx_enabled && pmap->nx_enabled
+#endif
+		    ) {
+			tmplate |= pt_attr_leaf_xn(pt_attr);
+		}
+		return (spte != tmplate) || pte_was_writeable(spte);
+	}
+	case SWITCH_PV_UNFOLD_FF_CLEAR_REF:
+	case SWITCH_PV_UNFOLD_FF_CLEAR_MOD:
+	case SWITCH_PV_UNFOLD_FF_CLEAR_BOTH: {
+		if (pte_is_wired(spte) && ((ff_options & PMAP_OPTIONS_FF_WIRED) == 0)) {
+			return false;
+		}
+		if ((mode == SWITCH_PV_UNFOLD_FF_CLEAR_REF || mode == SWITCH_PV_UNFOLD_FF_CLEAR_BOTH) &&
+		    (spte & ARM_PTE_AF) != 0ULL) {
 			return true;
 		}
+		if (mode == SWITCH_PV_UNFOLD_FF_CLEAR_MOD || mode == SWITCH_PV_UNFOLD_FF_CLEAR_BOTH) {
+			const pt_attr_t * const pt_attr = pmap_get_pt_attr(pmap);
+			const pt_entry_t rw_ap = (pmap == kernel_pmap) ?
+			    ARM_PTE_AP(AP_RWNA) : pt_attr_leaf_rw(pt_attr);
+			if ((spte & ARM_PTE_APMASK) == rw_ap) {
+				return true;
+			}
+		}
+		return false;
 	}
-	return false;
-}
-
-static MARK_AS_PMAP_TEXT void
-switch_pmap_drop_ref(pmap_t pmap)
-{
-	pmap_destroy_internal(pmap);
+	}
+	return true;
 }
 
 static MARK_AS_PMAP_TEXT bool
-switch_pmap_pv_has_hint_locked(unsigned int pai)
+switch_pmap_pv_fast_fault_needs_unfold_locked(
+	unsigned int pai,
+	vm_prot_t fault_type,
+	pt_entry_t *single_ptep)
 {
 	const pmap_paddr_t phys = vm_first_phys + (pmap_paddr_t)ptoa(pai);
 	if (!switch_hint_managed_test(phys)) {
 		return false;
+	}
+	if (single_ptep != PT_ENTRY_NULL) {
+		const pt_entry_t p = os_atomic_load(single_ptep, relaxed);
+		if ((p & ARM_PTE_HINT) == 0ULL) {
+			return false;
+		}
+		return ((fault_type & VM_PROT_WRITE) && pte_was_writeable(p)) ||
+		    ((fault_type & VM_PROT_READ) && ((p & ARM_PTE_AF) != ARM_PTE_AF));
 	}
 	pv_entry_t **pv_h = pai_to_pvh(pai);
 	pt_entry_t *pte_p = PT_ENTRY_NULL;
@@ -3682,7 +3736,10 @@ switch_pmap_pv_has_hint_locked(unsigned int pai)
 		    && !pvh_ptep_is_iommu(pte_p)
 #endif
 		    ) {
-			if ((os_atomic_load(pte_p, relaxed) & ARM_PTE_HINT) != 0ULL) {
+			const pt_entry_t p = os_atomic_load(pte_p, relaxed);
+			if ((p & ARM_PTE_HINT) != 0ULL &&
+			    (((fault_type & VM_PROT_WRITE) && pte_was_writeable(p)) ||
+			     ((fault_type & VM_PROT_READ) && ((p & ARM_PTE_AF) != ARM_PTE_AF)))) {
 				return true;
 			}
 		}
@@ -3696,17 +3753,25 @@ switch_pmap_pv_has_hint_locked(unsigned int pai)
 }
 
 /*
- * Unfold any ARM_PTE_HINT mappings referencing pai while preserving XNU's
- * pmap_lock -> pvh_lock order: try-lock pmap first, otherwise pin pmap and
- * release pvh_lock (plus inflight_disconnect when active) before blocking.
+ * Unfold ARM_PTE_HINT mappings referencing pai that match mode while preserving
+ * XNU's pmap_lock -> pvh_lock order. Never pins a pmap reference or drops
+ * inflight_disconnect; on try-lock contention, discards the pmap pointer,
+ * releases pvh_lock, backs off, and re-walks from scratch (or returns false
+ * still holding pvh_lock when trylock_only is true).
  */
-static MARK_AS_PMAP_TEXT void
-switch_pmap_pv_unfold_hints(unsigned int pai, pmap_cpu_data_t **cpu_data_pp)
+static MARK_AS_PMAP_TEXT bool
+switch_pmap_pv_unfold_hints_ex(
+	unsigned int pai,
+	switch_pv_unfold_mode_t mode,
+	unsigned int ff_options,
+	bool trylock_only)
 {
 	const pmap_paddr_t phys = vm_first_phys + (pmap_paddr_t)ptoa(pai);
 	if (!switch_hint_managed_test(phys)) {
-		return;
+		return true;
 	}
+	unsigned int backoff = 1u;
+	unsigned int retries = 0u;
 	for (;;) {
 		pv_entry_t **pv_h = pai_to_pvh(pai);
 		pt_entry_t *pte_p = PT_ENTRY_NULL;
@@ -3716,7 +3781,7 @@ switch_pmap_pv_unfold_hints(unsigned int pai, pmap_cpu_data_t **cpu_data_pp)
 		} else if (pvh_test_type(pv_h, PVH_TYPE_PVEP)) {
 			pve_p = pvh_pve_list(pv_h);
 		} else {
-			return;
+			return true;
 		}
 		pt_entry_t *found_ptep = PT_ENTRY_NULL;
 		pmap_t found_pmap = PMAP_NULL;
@@ -3731,12 +3796,17 @@ switch_pmap_pv_unfold_hints(unsigned int pai, pmap_cpu_data_t **cpu_data_pp)
 			    && !pvh_ptep_is_iommu(pte_p)
 #endif
 			    ) {
-				if ((os_atomic_load(pte_p, relaxed) & ARM_PTE_HINT) != 0ULL) {
+				const pt_entry_t spte = os_atomic_load(pte_p, relaxed);
+				if ((spte & ARM_PTE_HINT) != 0ULL) {
 					const pt_desc_t *ptdp = ptep_get_ptd(pte_p);
-					found_ptep = pte_p;
-					found_pmap = ptdp->pmap;
-					found_va = ptd_get_va(ptdp, pte_p);
-					break;
+					pmap_t cand_pmap = ptdp->pmap;
+					if (cand_pmap != PMAP_NULL &&
+					    switch_pmap_hint_pte_needs_unfold(cand_pmap, spte, mode, ff_options)) {
+						found_ptep = pte_p;
+						found_pmap = cand_pmap;
+						found_va = ptd_get_va(ptdp, pte_p);
+						break;
+					}
 				}
 			}
 			pte_p = PT_ENTRY_NULL;
@@ -3746,55 +3816,45 @@ switch_pmap_pv_unfold_hints(unsigned int pai, pmap_cpu_data_t **cpu_data_pp)
 			}
 		}
 		if (found_ptep == PT_ENTRY_NULL || found_pmap == PMAP_NULL) {
-			return;
+			return true;
 		}
 		if (pmap_try_lock(found_pmap, PMAP_LOCK_EXCLUSIVE)) {
 			pvh_unlock(pai);
 			switch_pmap_hint_unfold_locked(found_pmap, found_ptep, found_va);
 			pmap_unlock(found_pmap, PMAP_LOCK_EXCLUSIVE);
 			pvh_lock(pai);
+			backoff = 1u;
+			retries = 0u;
 			continue;
 		}
-		const bool got_ref = switch_pmap_try_ref(found_pmap);
+		if (trylock_only) {
+			return false;
+		}
 		pvh_unlock(pai);
-		if (cpu_data_pp != NULL) {
-			os_atomic_store(&(*cpu_data_pp)->inflight_disconnect, false, release);
 #if !XNU_MONITOR
-			mp_enable_preemption();
+		if (retries >= 16u && get_preemption_level() == 0 && ml_get_interrupts_enabled()) {
+			mutex_pause(retries - 16u);
+		} else
 #endif
-		}
-		if (got_ref) {
-#if !XNU_MONITOR
-			if (get_preemption_level() > 0) {
-				while (!pmap_try_lock(found_pmap, PMAP_LOCK_EXCLUSIVE)) {
-					__builtin_arm_yield();
-				}
-			} else
-#endif
-			{
-				pmap_lock(found_pmap, PMAP_LOCK_EXCLUSIVE);
+		{
+			for (unsigned int y = 0; y < backoff; ++y) {
+				__builtin_arm_yield();
 			}
-			vm_map_address_t block_va = switch_pmap_hint_block_va(found_va);
-			pt_entry_t *block = pmap_pte(found_pmap, block_va);
-			if (block != PT_ENTRY_NULL &&
-			    (found_pmap == kernel_pmap || ptep_get_pmap(block) == found_pmap)) {
-				switch_pmap_hint_unfold_locked(found_pmap, block, block_va);
+			if (backoff < 64u) {
+				backoff <<= 1;
 			}
-			pmap_unlock(found_pmap, PMAP_LOCK_EXCLUSIVE);
-			switch_pmap_drop_ref(found_pmap);
-		} else {
-			__builtin_arm_yield();
 		}
-		if (cpu_data_pp != NULL) {
-#if !XNU_MONITOR
-			mp_disable_preemption();
-#endif
-			*cpu_data_pp = pmap_get_cpu_data();
-			os_atomic_store(&(*cpu_data_pp)->inflight_disconnect, true, relaxed);
-			os_atomic_thread_fence(release);
+		if (retries < 32u) {
+			++retries;
 		}
 		pvh_lock(pai);
 	}
+}
+
+static MARK_AS_PMAP_TEXT void
+switch_pmap_pv_unfold_hints(unsigned int pai)
+{
+	(void)switch_pmap_pv_unfold_hints_ex(pai, SWITCH_PV_UNFOLD_ALL, 0, false);
 }
 
 #endif /* !__ARM_16K_PG__ */
@@ -5260,6 +5320,15 @@ pmap_page_protect_options_with_flush_range(
 	}
 
 	pmap_cpu_data_t *pmap_cpu_data = NULL;
+	pai = pa_index(phys);
+#if !__ARM_16K_PG__
+	if (remove && switch_hint_managed_test(phys)) {
+		pvh_lock(pai);
+		switch_pmap_pv_unfold_hints(pai);
+		pvh_unlock(pai);
+	}
+protect_retry:
+#endif
 	if (remove) {
 #if !XNU_MONITOR
 		mp_disable_preemption();
@@ -5278,10 +5347,25 @@ pmap_page_protect_options_with_flush_range(
 		os_atomic_thread_fence(release);
 	}
 
-	pai = pa_index(phys);
 	pvh_lock(pai);
 #if !__ARM_16K_PG__
-	switch_pmap_pv_unfold_hints(pai, remove ? &pmap_cpu_data : NULL);
+	if (remove) {
+		if (__improbable(!switch_pmap_pv_unfold_hints_ex(pai, SWITCH_PV_UNFOLD_ALL, 0, true))) {
+			pvh_unlock(pai);
+			os_atomic_store(&pmap_cpu_data->inflight_disconnect, false, release);
+#if !XNU_MONITOR
+			mp_enable_preemption();
+#endif
+			pvh_lock(pai);
+			switch_pmap_pv_unfold_hints(pai);
+			pvh_unlock(pai);
+			goto protect_retry;
+		}
+	} else {
+		const switch_pv_unfold_mode_t mode = (prot & VM_PROT_EXECUTE) ?
+		    SWITCH_PV_UNFOLD_PROTECT_RO : SWITCH_PV_UNFOLD_PROTECT_RONX;
+		(void)switch_pmap_pv_unfold_hints_ex(pai, mode, 0, false);
+	}
 #endif
 	pv_h = pai_to_pvh(pai);
 	pvh_flags = pvh_get_flags(pv_h);
@@ -8645,7 +8729,14 @@ arm_force_fast_fault_with_flush_range(
 	if (__probable(mustsynch)) {
 		pvh_lock(pai);
 #if !__ARM_16K_PG__
-		switch_pmap_pv_unfold_hints(pai, NULL);
+		const bool clear_ref = ((allow_mode & VM_PROT_READ) != VM_PROT_READ);
+		const bool clear_mod = ((allow_mode & VM_PROT_WRITE) != VM_PROT_WRITE);
+		if (clear_ref || clear_mod) {
+			const switch_pv_unfold_mode_t mode = (clear_ref && clear_mod) ?
+			    SWITCH_PV_UNFOLD_FF_CLEAR_BOTH :
+			    (clear_ref ? SWITCH_PV_UNFOLD_FF_CLEAR_REF : SWITCH_PV_UNFOLD_FF_CLEAR_MOD);
+			(void)switch_pmap_pv_unfold_hints_ex(pai, mode, options, false);
+		}
 #endif
 	}
 	pv_h = pai_to_pvh(pai);
@@ -9087,6 +9178,9 @@ arm_clear_fast_fault(
 
 		assert(spte != ARM_PTE_TYPE_FAULT);
 		if (spte != tmplate) {
+#if !__ARM_16K_PG__
+			assert((spte & ARM_PTE_HINT) == 0ULL);
+#endif
 			if (switch_pte_needs_tlbi(spte, tmplate)) {
 #ifdef ARM_PTE_FF_MARKER
 				assert(!(spte & ARM_PTE_FF_MARKER));
@@ -9262,19 +9356,18 @@ arm_fast_fault_internal(
 		return result;
 	}
 
-#if !__ARM_16K_PG__
-	if (__improbable(switch_pmap_pv_has_hint_locked(pai))) {
-		pvh_unlock(pai);
-		pmap_unlock(pmap, PMAP_LOCK_SHARED);
-		pvh_lock(pai);
-		switch_pmap_pv_unfold_hints(pai, NULL);
-		pvh_unlock(pai);
-		return KERN_ABORTED;
-	}
-#endif
-
 	if ((result != KERN_SUCCESS) &&
 	    ((ppattr_test_reffault(pai)) || ((fault_type & VM_PROT_WRITE) && ppattr_test_modfault(pai)))) {
+#if !__ARM_16K_PG__
+		if (__improbable(switch_pmap_pv_fast_fault_needs_unfold_locked(pai, fault_type, PT_ENTRY_NULL))) {
+			pvh_unlock(pai);
+			pmap_unlock(pmap, PMAP_LOCK_SHARED);
+			pvh_lock(pai);
+			switch_pmap_pv_unfold_hints(pai);
+			pvh_unlock(pai);
+			return KERN_ABORTED;
+		}
+#endif
 		/*
 		 * An attempted access will always clear ref/mod fault state, as
 		 * appropriate for the fault type.  arm_clear_fast_fault will
@@ -9333,41 +9426,30 @@ arm_fast_fault_internal(
 		}
 	}
 
-	if ((result == KERN_FAILURE) && arm_clear_fast_fault((ppnum_t)atop(pa), fault_type, ptep)) {
-		/*
-		 * A prior arm_clear_fast_fault() operation may have returned early due to
-		 * another pending PV list operation or an excessively large PV list.
-		 * Attempt a targeted fixup of the PTE that caused the fault to avoid repeatedly
-		 * taking a fault on the same mapping.
-		 */
-		result = KERN_SUCCESS;
+	if (result == KERN_FAILURE) {
+#if !__ARM_16K_PG__
+		if (__improbable(switch_pmap_pv_fast_fault_needs_unfold_locked(pai, fault_type, ptep))) {
+			pvh_unlock(pai);
+			pmap_unlock(pmap, PMAP_LOCK_SHARED);
+			pvh_lock(pai);
+			switch_pmap_pv_unfold_hints(pai);
+			pvh_unlock(pai);
+			return KERN_ABORTED;
+		}
+#endif
+		if (arm_clear_fast_fault((ppnum_t)atop(pa), fault_type, ptep)) {
+			/*
+			 * A prior arm_clear_fast_fault() operation may have returned early due to
+			 * another pending PV list operation or an excessively large PV list.
+			 * Attempt a targeted fixup of the PTE that caused the fault to avoid repeatedly
+			 * taking a fault on the same mapping.
+			 */
+			result = KERN_SUCCESS;
+		}
 	}
 
 	pvh_unlock(pai);
 	pmap_unlock(pmap, PMAP_LOCK_SHARED);
-#if !__ARM_16K_PG__
-	if (result == KERN_SUCCESS && switch_pmap_hint_same_phase(va, pa)) {
-		pmap_t promo_pmap = PMAP_NULL;
-		if (pmap->type == PMAP_TYPE_NESTED) {
-			promo_pmap = pmap;
-		} else if (pmap->type == PMAP_TYPE_USER && pmap->nested_pmap != NULL &&
-		    va >= pmap->nested_region_addr &&
-		    va < pmap->nested_region_addr + pmap->nested_region_size) {
-			promo_pmap = pmap->nested_pmap;
-		}
-		if (promo_pmap != PMAP_NULL && promo_pmap->type == PMAP_TYPE_NESTED &&
-		    pt_attr_page_size(pmap_get_pt_attr(promo_pmap)) == SWITCH_PMAP_HINT_HW_SIZE &&
-		    pmap_try_lock(promo_pmap, PMAP_LOCK_EXCLUSIVE)) {
-			vm_map_address_t block_va = switch_pmap_hint_block_va(va);
-			pt_entry_t *block = pmap_pte(promo_pmap, block_va);
-			if (block != PT_ENTRY_NULL && ptep_get_pmap(block) == promo_pmap &&
-			    switch_pmap_hint_block_can_promote((const uint64_t *)block, NULL)) {
-				switch_pmap_hint_promote_locked(promo_pmap, block, block_va);
-			}
-			pmap_unlock(promo_pmap, PMAP_LOCK_EXCLUSIVE);
-		}
-	}
-#endif
 	return result;
 }
 
@@ -11313,9 +11395,26 @@ pmap_disconnect_batch(
 		vm_offset_t vas[SWITCH_DISCONNECT_VA_CAP];
 	};
 
-	for (unsigned int chunk = 0; chunk < count; chunk += SWITCH_DISCONNECT_BATCH_CHUNK) {
+	for (unsigned int chunk = 0; chunk < count; ) {
 		const unsigned int chunk_end = (count - chunk > SWITCH_DISCONNECT_BATCH_CHUNK) ?
 		    (chunk + SWITCH_DISCONNECT_BATCH_CHUNK) : count;
+		unsigned int next_chunk = chunk_end;
+#if !__ARM_16K_PG__
+		for (unsigned int i = chunk; i < chunk_end; ++i) {
+			const ppnum_t ppnum = pns[i];
+			if (ppnum == vm_page_fictitious_addr) {
+				continue;
+			}
+			const pmap_paddr_t phys = ptoa(ppnum);
+			if (!pa_valid(phys) || !switch_hint_managed_test(phys)) {
+				continue;
+			}
+			const unsigned int pai = pa_index(phys);
+			pvh_lock(pai);
+			switch_pmap_pv_unfold_hints(pai);
+			pvh_unlock(pai);
+		}
+#endif
 		struct switch_disconnect_slot slots[SWITCH_DISCONNECT_TLBI_SLOTS];
 		unsigned int nslots = 0;
 		bool flush_all = false;
@@ -11341,7 +11440,11 @@ pmap_disconnect_batch(
 			const unsigned int pai = pa_index(phys);
 			pvh_lock(pai);
 #if !__ARM_16K_PG__
-			switch_pmap_pv_unfold_hints(pai, &pmap_cpu_data);
+			if (__improbable(!switch_pmap_pv_unfold_hints_ex(pai, SWITCH_PV_UNFOLD_ALL, 0, true))) {
+				pvh_unlock(pai);
+				next_chunk = i;
+				break;
+			}
 #endif
 			pv_entry_t **pv_h = pai_to_pvh(pai);
 			const vm_offset_t pvh_flags = pvh_get_flags(pv_h);
@@ -11565,6 +11668,7 @@ batch_skip_pve:
 		if (free_tail != PV_ENTRY_NULL) {
 			pv_list_free(free_head, free_tail, free_cnt);
 		}
+		chunk = next_chunk;
 	}
 #endif /* !XNU_MONITOR */
 }
@@ -12213,7 +12317,7 @@ pmap_update_cache_attributes_locked(
 
 	pai = pa_index(phys);
 #if !__ARM_16K_PG__
-	switch_pmap_pv_unfold_hints(pai, NULL);
+	switch_pmap_pv_unfold_hints(pai);
 #endif
 
 	pv_h = pai_to_pvh(pai);
