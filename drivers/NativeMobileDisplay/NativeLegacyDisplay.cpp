@@ -5908,7 +5908,7 @@ public:
 
     // The original slot-188 caller passes a uint32_t output and consumes an
     // IOReturn. Its implementation assumes an AppleARMIODevice provider.
-    // Query our actual generic provider instead; GOP supplies no dot pitch.
+    // Query our actual generic provider instead; gop-display publishes the panel's integer DPI.
     IOReturn getDotPitch(uint32_t *pitch) override
     {
         if (!pitch)

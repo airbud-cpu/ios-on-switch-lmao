@@ -713,3 +713,14 @@ TEST(AuditRemediationSource, DcClassLineIsLockedAndCleanedUp)
     EXPECT_TRUE(probe.has("dcClassCopyLine("));
     EXPECT_TRUE(probe.has("sysctl_unregister_oid(&dcClassOid);"));
 }
+
+TEST(DisplayIdentitySource, GopDisplayNubPublishesDotPitchForGetDotPitch)
+{
+    const CodeText probe =
+        Block(SourceText("../../../kits/qemu/LegacyDisplayProbe.cpp"), "void native_legacy_display_late_probe(");
+    EXPECT_TRUE(probe.has(R"(switch_dt_value(displayTreeParent, "dot-pitch", &dtDotPitch))"));
+    EXPECT_TRUE(probe.before(R"(nub->setProperty("dot-pitch", pitchData);)", "display->start(nub);"));
+    const CodeText dotPitch = method("IOReturn getDotPitch(uint32_t *pitch) override");
+    EXPECT_TRUE(dotPitch.has(R"(provider->getProperty("dot-pitch"))"));
+    EXPECT_TRUE(dotPitch.has("switch_osdata_value(property, pitch)"));
+}

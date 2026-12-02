@@ -168,6 +168,20 @@ class Capabilities(unittest.TestCase):
         tree, _ = adt_edit.adt_parse(adt_edit.with_ipad_identity(adt_edit.ipad_adt(booted), apple_tree()))
         self.assertEqual(properties(find(tree, 'chosen'))['amfi-only-platform-code'], struct.pack('<I', 0))
 
+    def test_arm_io_carries_panel_dot_pitch_through_ipad_identity(self):
+        adt_edit = load_adt_edit()
+        booted = native_oled_adt.generate_adt(
+            bytes(native_oled_adt.SEED_BYTES),
+            native_oled_adt.Profile(storage_probe=True, root_boot=True, full_ram=True),
+        )
+        raw_tree, _ = adt_edit.adt_parse(booted)
+        self.assertEqual(
+            properties(find(raw_tree, 'arm-io'))['dot-pitch'],
+            struct.pack('<I', native_oled_adt.DISPLAY_DOT_PITCH),
+        )
+        tree, _ = adt_edit.adt_parse(adt_edit.with_ipad_identity(adt_edit.ipad_adt(booted), apple_tree()))
+        self.assertEqual(properties(find(tree, 'arm-io'))['dot-pitch'], struct.pack('<I', 210))
+
     def test_buttons_and_maps(self):
         adt_edit = load_adt_edit()
         tree, _ = adt_edit.adt_parse(adt_edit.ipad_adt(switch_tree()))
