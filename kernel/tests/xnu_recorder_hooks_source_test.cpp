@@ -109,4 +109,23 @@ TEST(XnuRecorderHooksSource, TheCaptureThreadNeverCompressesAndDropsAnAutomaticC
     EXPECT_NE(SourceText("../switch/recorder/store.c").find("deflate(&store.zs"), std::string::npos);
 }
 
+// proc_get_thread_policy(TASK_POLICY_IOPOL) returns IOPOL_DEFAULT (0) for tier 0/none, which panics in
+// proc_iopol_to_tier() if handed back to proc_set_thread_policy(TASK_POLICY_IOPOL). The store call must
+// save and restore raw TASK_POLICY_IO and TASK_POLICY_PASSIVE_IO instead.
+TEST(XnuRecorderHooksSource, TheStoreCallRestoresRawIoTierInsteadOfIopol)
+{
+    const std::string store = SourceText("../switch/recorder/store.c");
+    const std::string call = Between(store, "static void store_call(", "\n#endif");
+    EXPECT_EQ(call.find("proc_get_thread_policy(current_thread(), TASK_POLICY_INTERNAL, TASK_POLICY_IOPOL)"),
+              std::string::npos);
+    EXPECT_NE(call.find("proc_get_thread_policy(current_thread(), TASK_POLICY_INTERNAL, TASK_POLICY_IO)"),
+              std::string::npos);
+    EXPECT_NE(call.find("proc_get_thread_policy(current_thread(), TASK_POLICY_INTERNAL, TASK_POLICY_PASSIVE_IO)"),
+              std::string::npos);
+    EXPECT_NE(call.find("proc_set_thread_policy(current_thread(), TASK_POLICY_INTERNAL, TASK_POLICY_IO,"),
+              std::string::npos);
+    EXPECT_NE(call.find("proc_set_thread_policy(current_thread(), TASK_POLICY_INTERNAL, TASK_POLICY_PASSIVE_IO,"),
+              std::string::npos);
+}
+
 }  // namespace
