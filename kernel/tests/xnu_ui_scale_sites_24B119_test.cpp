@@ -71,6 +71,11 @@ const std::vector<TextMapping> kMappings = {
      0x208400000,
      0x7ca0000,
      0},
+    {".23",
+     {0xe7, 0x34, 0x8c, 0xb6, 0xe9, 0x43, 0x35, 0x49, 0xba, 0x20, 0x79, 0xbc, 0x7c, 0x3f, 0x94, 0xfb},
+     0x1d8400000,
+     0x7c9c000,
+     0},
 };
 
 const switch_us_cache &kCache = switch_us_cache_24B119;
@@ -882,36 +887,109 @@ TEST(XnuUiScaleSites24B119, SwitcherCardsAreTheLandscapeScaleOnlyInLandscape)
     EXPECT_EQ(576 * PatchedPageScale(0.3, 1024, 576, 0.25), 144);
 }
 
-TEST(XnuUiScaleSites24B119, PlaceholderBatchDeadlineIsNPlusTenTimesFiveInBothCopies)
+TEST(XnuUiScaleSites24B119, PlaceholderAndTimelineDeadlinesAreScaledInBothCopies)
 {
-    const switch_us_site *site = Named("WidgetKit placeholder batch deadline (n + 10) x 5 s");
+    const switch_us_site *site = Named("WidgetKit placeholder and timeline batch deadlines");
     ASSERT_NE(site, nullptr);
     EXPECT_TRUE(site->every_scale);
     ASSERT_EQ(site->edits, 2u);
-    // the getter and DefaultWatchdogTimeoutProvider's function, each + 0x38
-    EXPECT_EQ(AddressOf(*site, site->edit[0], 0), 0x18bd532d4u + 0x38);
-    EXPECT_EQ(AddressOf(*site, site->edit[1], 0), 0x18bd537b8u + 0x38);
-    // clang -arch arm64: fadd d1, d0, d1; fmov d2, #10.0; fmaxnm d1, d1, d2; fadd d0, d0, d2; fmov d2, #20.0;
-    // fmaxnm d0, d0, d2; cmp w9, #0; fcsel d0, d1, d0, eq -> fmov d2, #5.0; fmul d0, d0, d2 for the last two of six
-    const std::vector<uint32_t> stock = {0x1e612801u, 0x1e649002u, 0x1e626821u, 0x1e622800u,
-                                         0x1e669002u, 0x1e626800u, 0x7100013fu, 0x1e600c20u};
+    // the getter and DefaultWatchdogTimeoutProvider's function, each + 0x48
+    EXPECT_EQ(AddressOf(*site, site->edit[0], 0), 0x18bd532d4u + 0x48);
+    EXPECT_EQ(AddressOf(*site, site->edit[1], 0), 0x18bd537b8u + 0x48);
+    // fmov d2, #20.0; fmaxnm d0, d0, d2; cmp w9, #0; fcsel d0, d1, d0, eq; ret/b; scvtf d0, x8; fmov d1, #30.0; fmul d0, d0, d1
+    const uint32_t middle[2] = {0xd65f03c0u, 0x14000008u};
     for (unsigned e = 0; e < site->edits; e++) {
         SCOPED_TRACE(e);
         const switch_us_edit &edit = site->edit[e];
-        ASSERT_EQ(edit.length, 4 * stock.size());
-        for (size_t i = 0; i < stock.size(); i++) {
-            EXPECT_EQ(Word(edit.stock + 4 * i), stock[i]) << i;
-        }
+        ASSERT_EQ(edit.length, 32u);
         EXPECT_EQ(edit.kind, SWITCH_US_FIXED);
-        ASSERT_EQ(edit.at, 16u);
-        ASSERT_EQ(edit.size, 8u);
-        EXPECT_EQ(Word(edit.patched), 0x1e629002u);
-        EXPECT_EQ(Word(edit.patched + 4), 0x1e620800u);
+        ASSERT_EQ(edit.at, 0u);
+        ASSERT_EQ(edit.size, 32u);
+        EXPECT_EQ(Word(edit.stock), 0x1e669002u);
+        EXPECT_EQ(Word(edit.stock + 4), 0x1e626800u);
+        EXPECT_EQ(Word(edit.stock + 8), 0x7100013fu);
+        EXPECT_EQ(Word(edit.stock + 12), 0x1e600c20u);
+        EXPECT_EQ(Word(edit.stock + 16), middle[e]);
+        EXPECT_EQ(Word(edit.stock + 20), 0x9e620100u);
+        EXPECT_EQ(Word(edit.stock + 24), 0x1e67d001u);
+        EXPECT_EQ(Word(edit.stock + 28), 0x1e610800u);
+
+        EXPECT_EQ(Word(edit.patched), 0x1e629002u);      // fmov d2, #5.0
+        EXPECT_EQ(Word(edit.patched + 4), 0x1e620800u);  // fmul d0, d0, d2
+        EXPECT_EQ(std::memcmp(edit.patched + 8, edit.stock + 8, 12), 0);
+        EXPECT_EQ(Word(edit.patched + 20), 0x52800b49u);  // mov w9, #90
+        EXPECT_EQ(Word(edit.patched + 24), 0x9b097d08u);  // mul x8, x8, x9
+        EXPECT_EQ(Word(edit.patched + 28), 0x9e620100u);  // scvtf d0, x8
     }
-    // getPlaceholders(13): 23 s shipped, 115 s after
     const double n = 13;
     EXPECT_EQ(std::fmax(n + 10, 20), 23);
     EXPECT_EQ((n + 10) * 5, 115);
+    EXPECT_EQ(90 * 1, 90);
+    EXPECT_EQ(90 * 2, 180);
+}
+
+TEST(XnuUiScaleSites24B119, WidgetDescriptorAndRelevanceStaticTimeoutsAreExtended)
+{
+    const switch_us_site *site = Named("WidgetKit widget descriptor and relevance deadlines");
+    ASSERT_NE(site, nullptr);
+    EXPECT_TRUE(site->every_scale);
+    ASSERT_EQ(site->edits, 3u);
+    EXPECT_EQ(AddressOf(*site, site->edit[0], 0), 0x18bdd7e80u);
+    EXPECT_EQ(AddressOf(*site, site->edit[1], 0), 0x18bdd7ea0u);
+    EXPECT_EQ(AddressOf(*site, site->edit[2], 0), 0x18bdd7ec8u);
+
+    const double expectStock0[4] = {10.0, 10.0, 10.0, 10.0};
+    const double expectPatched0[4] = {45.0, 60.0, 45.0, 45.0};
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_EQ(Double(site->edit[0].stock + 8 * i), expectStock0[i]);
+        EXPECT_EQ(Double(site->edit[0].patched + 8 * i), expectPatched0[i]);
+    }
+    EXPECT_EQ(Double(site->edit[1].stock), 10.0);
+    EXPECT_EQ(Double(site->edit[1].stock + 8), 15.0);
+    EXPECT_EQ(Double(site->edit[1].patched), 45.0);
+    EXPECT_EQ(Double(site->edit[1].patched + 8), 60.0);
+
+    const double expectStock2[4] = {5.0, 10.0, 30.0, 10.0};
+    const double expectPatched2[4] = {30.0, 30.0, 30.0, 45.0};
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_EQ(Double(site->edit[2].stock + 8 * i), expectStock2[i]);
+        EXPECT_EQ(Double(site->edit[2].patched + 8 * i), expectPatched2[i]);
+    }
+}
+
+TEST(XnuUiScaleSites24B119, NewsCoreFallsBackToUsStorefrontForUnsupportedRegions)
+{
+    const switch_us_site *site = Named("NewsCore US storefront fallback for unsupported regions");
+    ASSERT_NE(site, nullptr);
+    EXPECT_TRUE(site->every_scale);
+    ASSERT_EQ(site->edits, 2u);
+    EXPECT_EQ(AddressOf(*site, site->edit[0], 0), 0x1dfa93ca0u);
+    EXPECT_EQ(AddressOf(*site, site->edit[1], 0), 0x1dfa93cc0u);
+
+    const switch_us_edit &e0 = site->edit[0], &e1 = site->edit[1];
+    ASSERT_EQ(e0.length, 32u);
+    ASSERT_EQ(e1.length, 32u);
+    // cbz x0, 0x1dfa93cfc; ldr x8, [x19, #0x50]; bl objc_retain_x8; cbz x0, 0x1dfa93cfc;
+    // mov x19, x0; bl FCSupportedStoreFrontIDs; bl objc_claimAutoreleasedReturnValue; mov x20, x0
+    EXPECT_EQ(BranchTarget(AddressOf(*site, e0, 0), Word(e0.patched)), 0x1dfa93cfcu);
+    EXPECT_EQ(Word(e0.patched + 4), 0xf9402a68u);
+    EXPECT_EQ(BranchTarget(AddressOf(*site, e0, 8), Word(e0.patched + 8)), 0x1e00a3330u);
+    EXPECT_EQ(BranchTarget(AddressOf(*site, e0, 12), Word(e0.patched + 12)), 0x1dfa93cfcu);
+    EXPECT_EQ(Word(e0.patched + 16), 0xaa0003f3u);
+    EXPECT_EQ(BranchTarget(AddressOf(*site, e0, 20), Word(e0.patched + 20)), 0x1df810da4u);
+    EXPECT_EQ(BranchTarget(AddressOf(*site, e0, 24), Word(e0.patched + 24)), 0x1e00a3110u);
+    EXPECT_EQ(Word(e0.patched + 28), 0xaa0003f4u);
+
+    // mov x2, x19; bl containsObject:; mov x21, x0; bl objc_release_x20;
+    // mov x0, x19; tbnz w21, #0, 0x1dfa93d0c; bl objc_release_x19; b 0x1dfa93cfc
+    EXPECT_EQ(Word(e1.patched), 0xaa1303e2u);
+    EXPECT_EQ(BranchTarget(AddressOf(*site, e1, 4), Word(e1.patched + 4)), 0x1e000b580u);
+    EXPECT_EQ(Word(e1.patched + 8), 0xaa0003f5u);
+    EXPECT_EQ(BranchTarget(AddressOf(*site, e1, 12), Word(e1.patched + 12)), 0x1e00a3190u);
+    EXPECT_EQ(Word(e1.patched + 16), 0xaa1303e0u);
+    EXPECT_EQ(BranchTarget(AddressOf(*site, e1, 20), Word(e1.patched + 20)), 0x1dfa93d0cu);
+    EXPECT_EQ(BranchTarget(AddressOf(*site, e1, 24), Word(e1.patched + 24)), 0x1e00a3180u);
+    EXPECT_EQ(BranchTarget(AddressOf(*site, e1, 28), Word(e1.patched + 28)), 0x1dfa93cfcu);
 }
 
 namespace {
@@ -1140,7 +1218,8 @@ TEST(XnuUiScaleSites24B119, OnlyHardwareAndCompatibilitySitesApplyAtScaleOne)
                                  name == "SpringBoardHome Today View visible and prefetch grid ranges" ||
                                  name == "SpringBoardHome Today View atomic visible and prefetch update" ||
                                  name == "MobileGestalt main-screen-scale and screen class" ||
-                                 name == "WidgetKit placeholder batch deadline (n + 10) x 5 s" ||
+                                 name == "WidgetKit placeholder and timeline batch deadlines" ||
+                                 name == "WidgetKit widget descriptor and relevance deadlines" ||
                                  name == "WidgetKit archived image limit of a 2x screen" ||
                                  name == "SampleAnalysis mach timebase of a 19.2 MHz counter" ||
                                  name == "SpringBoard iPad native canvas selection" ||
@@ -1149,7 +1228,8 @@ TEST(XnuUiScaleSites24B119, OnlyHardwareAndCompatibilitySitesApplyAtScaleOne)
                                  name == "ControlCenterUI defer status bar metrics until bounds are non-empty" ||
                                  name == "UIKitCore table reload focus request only when effective focus is allowed" ||
                                  name == "UIKitCore iPad keyboard layout class below 730 points" ||
-                                 name == "CoreMotion motion capabilities of J181 without its motion coprocessor";
+                                 name == "CoreMotion motion capabilities of J181 without its motion coprocessor" ||
+                                 name == "NewsCore US storefront fallback for unsupported regions";
         EXPECT_EQ(kCache.sites[i].every_scale, every_scale) << name;
     }
 }

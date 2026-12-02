@@ -2,20 +2,23 @@
  * SwitchBootBand: the boot's background daemons yield the CPU to SpringBoard and backboardd until the home screen is up.
  *
  * From launchd to "Dismissing boot logo" all four cores are 86-100% busy (r7p5/r7p6 kprof), and daemons that nothing on
- * the home screen's path waits for (health, home, reminders, Siri knowledge, Spotlight, assets, analytics, widget
- * extensions, ...) took about a quarter of that CPU. The clutch scheduler gives their default and utility buckets a share
- * of every core even while SpringBoard's threads are runnable. While the band is open, those processes are spawned with
- * the CPU half of DARWIN_BG (switch_task_set_lowpri_cpu, task_policy.c): their threads run in the background bucket,
- * which still gets its share of an otherwise busy core; their disk, network and timers are untouched; an importance boost
- * (a message from a boosted client, e.g. SpringBoard's XPC) lifts it; and a turnstile push from a waiter still raises the
- * thread that owns what the waiter needs.
+ * the home screen's path waits for (health, home, reminders, Siri knowledge, Spotlight, assets, analytics, ...) took
+ * about a quarter of that CPU. The clutch scheduler gives their default and utility buckets a share of every core even
+ * while SpringBoard's threads are runnable. While the band is open, those processes are spawned with the CPU half of
+ * DARWIN_BG (switch_task_set_lowpri_cpu, task_policy.c): their threads run in the background bucket, which still gets
+ * its share of an otherwise busy core; their disk, network and timers are untouched; an importance boost (a message
+ * from a boosted client, e.g. SpringBoard's XPC) lifts it; and a turnstile push from a waiter still raises the thread
+ * that owns what the waiter needs.
+ *
+ * Widget extensions (.appex) are intentionally excluded: chronod enforces tight IPC watchdogs on their placeholder and
+ * timeline refreshes during boot, and clamping them to background CPU caused watchdog kills that wiped widget archives.
  *
  * The band closes for good at the first of: backboardd setting "System Boot Complete" on IOPMrootDomain (SpringBoard
  * finished startup, ~3 s after the boot logo is dismissed; IOPMrootDomain kPowerEventSystemBootCompleted) or 120 s of
  * uptime. Releasing all 40+ held daemons simultaneously pegged CPU at 95% for minutes and triggered Spotlight scene-create
- * watchdogs; instead, held tasks are released in three staggered waves: Wave 0 immediately (widget extensions and
- * bootstrap package tasks), Wave 1 at +5 s (interactive-adjacent daemons), and Wave 2 at +12 s (heavy background,
- * indexing, ML, telemetry, and asset daemons).
+ * watchdogs; instead, held tasks are released in three staggered waves: Wave 0 immediately (bootstrap package tasks),
+ * Wave 1 at +5 s (interactive-adjacent daemons), and Wave 2 at +12 s (heavy background, indexing, ML, telemetry, and
+ * asset daemons).
  */
 
 #include <kern/kalloc.h>
@@ -33,10 +36,9 @@ void switch_boot_band_lift(const char *why);
 
 #define BAND_MAX        128
 #define BAND_NONE       0       /* image_params.ip_switch_band (zeroed with the exec's data) */
-#define BAND_WIDGET     1
-#define BAND_WAVE0      2
-#define BAND_WAVE1      3
-#define BAND_WAVE2      4
+#define BAND_WAVE0      1
+#define BAND_WAVE1      2
+#define BAND_WAVE2      3
 #define BAND_WAVES      3
 #define BAND_UPTIME_NS  120000000000ull
 #define BAND_WAVE1_NS   5000000000ull
@@ -112,7 +114,7 @@ static LCK_GRP_DECLARE(band_lck_grp, "switch_boot_band");
 static LCK_MTX_DECLARE(band_lock, &band_lck_grp);
 static bool              band_closed;
 static struct band_entry band_entries[BAND_MAX];
-static unsigned int      band_count, band_refused, band_seen, band_widgets;
+static unsigned int      band_count, band_refused, band_seen;
 static unsigned int      band_wave_counts[BAND_WAVES];
 static uint64_t          band_lift_abs;
 static thread_call_t     band_call;
@@ -122,7 +124,6 @@ static inline uint8_t
 band_wave_for(int band_class)
 {
 	switch (band_class) {
-	case BAND_WIDGET:
 	case BAND_WAVE0:
 		return 0;
 	case BAND_WAVE1:
@@ -130,15 +131,6 @@ band_wave_for(int band_class)
 	default:
 		return 2;
 	}
-}
-
-/* Widget extensions (WidgetKit .appex): rendered by chronod for the home screen after it is up. */
-static bool
-band_widget_extension(const char *path, const char *name)
-{
-	return strnstr(path, ".appex/", strlen(path)) != NULL &&
-	       (strnstr(name, "Widget", strlen(name)) != NULL || strcmp(name, "NewsToday2") == 0 ||
-	       strcmp(name, "NewsTag") == 0);
 }
 
 /*
@@ -156,9 +148,6 @@ switch_boot_band_classify(const char *path)
 	}
 	name = strrchr(path, '/');
 	name = name ? name + 1 : path;
-	if (band_widget_extension(path, name)) {
-		return BAND_WIDGET;
-	}
 	for (unsigned int i = 0; i < sizeof(band_names) / sizeof(band_names[0]); i++) {
 		if (strcmp(name, band_names[i].name) == 0) {
 			return band_names[i].band_class;
@@ -296,9 +285,6 @@ switch_boot_band_spawned(task_t task, int band_class)
 		band_entries[band_count].wave = wave;
 		band_count++;
 		band_wave_counts[wave]++;
-		if (band_class == BAND_WIDGET) {
-			band_widgets++;
-		}
 	}
 	switch_task_set_lowpri_cpu(task, true);
 	lck_mtx_unlock(&band_lock);
@@ -340,9 +326,8 @@ switch_boot_band_lift(const char *why)
 	}
 	absolutetime_to_nanoseconds(band_lift_abs, &now_ns);
 	os_log(OS_LOG_DEFAULT, "SwitchBootBand: closed at %llu.%llu s of uptime (%s): %u processes held at background "
-	    "CPU priority (%u widget extensions; waves %u/%u/%u), %u put back immediately, %u not held (table full); "
-	    "%u execs seen",
-	    now_ns / NSEC_PER_SEC, now_ns % NSEC_PER_SEC / 100000000, why, members, band_widgets,
+	    "CPU priority (waves %u/%u/%u), %u put back immediately, %u not held (table full); %u execs seen",
+	    now_ns / NSEC_PER_SEC, now_ns % NSEC_PER_SEC / 100000000, why, members,
 	    band_wave_counts[0], band_wave_counts[1], band_wave_counts[2], released, band_refused,
 	    os_atomic_load(&band_seen, relaxed));
 }

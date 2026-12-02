@@ -72,7 +72,7 @@ TEST(SwitchBootBand, NeverThrottlesSpringBoardBootDependencies)
     }
 }
 
-TEST(SwitchBootBand, KeepsAsyncBootstrapTasksInWave0OnXnu12377AndWidgetAppexCheck)
+TEST(SwitchBootBand, KeepsAsyncBootstrapTasksInWave0OnXnu12377AndNeverClampsWidgets)
 {
     const auto rules_27 = BandRules("../xnu-12377.121.6/osfmk/kern/switch_boot_band.c");
     ASSERT_TRUE(rules_27.contains("switch-bootstrap"));
@@ -86,9 +86,10 @@ TEST(SwitchBootBand, KeepsAsyncBootstrapTasksInWave0OnXnu12377AndWidgetAppexChec
 
     for (const char *tree : kTrees) {
         SCOPED_TRACE(tree);
-        const std::string widget_fn =
-            Body(SourceText(tree), "band_widget_extension(const char *path, const char *name)");
-        EXPECT_THAT(widget_fn, HasSubstr("\".appex/\""));
+        const std::string classify = Body(SourceText(tree), "\nswitch_boot_band_classify(const char *path)");
+        ASSERT_FALSE(classify.empty());
+        EXPECT_THAT(classify, Not(HasSubstr(".appex/")));
+        EXPECT_THAT(classify, Not(HasSubstr("BAND_WIDGET")));
     }
 }
 
@@ -189,7 +190,6 @@ TEST(SwitchBootBand, StaggersWaveReleaseAfterClosingBandImmediately)
 
         const std::string wave_map = Body(source, "band_wave_for(int band_class)");
         ASSERT_FALSE(wave_map.empty());
-        EXPECT_THAT(wave_map, HasSubstr("case BAND_WIDGET:"));
         EXPECT_THAT(wave_map, HasSubstr("case BAND_WAVE0:"));
         EXPECT_THAT(wave_map, HasSubstr("case BAND_WAVE1:"));
     }
