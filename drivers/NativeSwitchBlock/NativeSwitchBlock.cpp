@@ -3070,7 +3070,7 @@ Request *NativeSwitchBlock::pickReadLocked(uint32_t *chainSectors, uint32_t *cha
         return nullptr;
     const uint64_t pickNs = switch_now_ns();
     switchSdAgeReplay(head, pickNs, queuedReads, queuedReplay);
-    const SwitchSdPicked<Request> picked = switchSdPickRead(head, 0);
+    const SwitchSdPicked<Request> picked = switchSdPickRead(head, 0, &pickState);
     if (!picked.first)
         return nullptr;
     Request *const prev = picked.prev;
@@ -4923,6 +4923,7 @@ Request *NativeSwitchBlock::drainQueueLocked()
         for (unsigned c = 0; c < kClasses; ++c)
             queuedReads[c] = 0;
         queuedReplay = 0;
+        pickState = {};
         uint32_t rootAbandoned = 0, filesAbandoned = 0;
         for (Request *r = abandoned; r; r = r->next) {
             if (r->write)

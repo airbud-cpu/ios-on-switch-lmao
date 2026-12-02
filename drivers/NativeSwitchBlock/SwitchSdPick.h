@@ -24,11 +24,11 @@ constexpr unsigned kSwitchSdPickClasses = 4;
 constexpr uint64_t kSwitchSdStarveNs = 100000000;  // 100 ms
 constexpr uint64_t kSwitchSdShareNs = 50000000;    // 50 ms
 constexpr uint32_t kSwitchSdShareChains = 8;
-constexpr uint64_t kSwitchSdSyncGraceNs = 40000000;            // 40 ms
-constexpr uint64_t kSwitchSdSyncEscalateNs = 120000000;        // 120 ms
-constexpr uint64_t kSwitchSdSyncUrgentNs = 200000000;          // 200 ms
-constexpr uint64_t kSwitchSdSyncShareNs = 10000000;            // 10 ms
-constexpr uint64_t kSwitchSdSyncFastShareNs = 5000000;         // 5 ms
+constexpr uint64_t kSwitchSdSyncGraceNs = 40000000;      // 40 ms
+constexpr uint64_t kSwitchSdSyncEscalateNs = 120000000;  // 120 ms
+constexpr uint64_t kSwitchSdSyncUrgentNs = 200000000;    // 200 ms
+constexpr uint64_t kSwitchSdSyncShareNs = 10000000;      // 10 ms
+constexpr uint64_t kSwitchSdSyncFastShareNs = 5000000;   // 5 ms
 constexpr uint32_t kSwitchSdSyncShareChains = 2;
 constexpr uint64_t kSwitchSdMetaWriteGraceNs = 60000000;       // 60 ms vs tier-0 reads
 constexpr uint64_t kSwitchSdMetaWriteTier1GraceNs = 20000000;  // 20 ms vs tier-1 reads
@@ -36,12 +36,19 @@ constexpr uint64_t kSwitchSdMetaWriteEscalateNs = 120000000;   // 120 ms -> 1:1
 constexpr uint64_t kSwitchSdMetaWriteUrgentNs = 200000000;     // 200 ms -> 2:1
 constexpr uint32_t kSwitchSdWriteBurstLimit = 2;
 
+enum class SwitchSdPickTurn : uint8_t {
+    kOpen = 0,
+    kWriteBurst = 1,
+    kReadDue = 2,
+};
+
 struct SwitchSdPickState {
     uint64_t lowerDueNs;  // a passed-over head may go first again from here
     uint32_t passes;      // chains taken ahead of the head since it last went first
     uint64_t syncDueNs;   // an awaited/aged write may share with reads from here
     uint32_t syncPasses;  // higher-rank read chains taken ahead of an aged write since its last turn
-    uint32_t syncBurst;   // consecutive urgent aged-write chains taken since the last read turn
+    uint32_t syncBurst;   // consecutive write/share chains taken since the last read turn
+    SwitchSdPickTurn turn;
 };
 
 template <typename Request> struct SwitchSdPicked {
@@ -86,8 +93,7 @@ template <typename Request> inline Request *switchSdBlocker(Request *head, const
 // How far a better request's rank is lent down the requests that hold it back before the pick gives up on it.
 constexpr unsigned kSwitchSdLendHops = 4;
 
-template <typename Request>
-inline auto switchSdIsFua(const Request *r, int) -> decltype(r->fua)
+template <typename Request> inline auto switchSdIsFua(const Request *r, int) -> decltype(r->fua)
 {
     return r->fua;
 }
@@ -122,6 +128,58 @@ inline Request *switchSdResolveBlocker(Request *head, Request *candidate, Reques
     return go;
 }
 
+inline void switchSdNoteRead(SwitchSdPickState *state, bool agedWriteWaiting, bool wasHead)
+{
+    state->turn = SwitchSdPickTurn::kOpen;
+    state->syncBurst = 0;
+    if (agedWriteWaiting) {
+        if (state->syncPasses < kSwitchSdSyncShareChains)
+            ++state->syncPasses;
+    } else {
+        state->syncPasses = 0;
+    }
+    state->passes = wasHead ? 0u : state->passes + 1u;
+}
+
+inline void switchSdNoteWriteShare(SwitchSdPickState *state, uint64_t now, uint64_t shareNs, uint32_t burstLimit,
+                                   bool wasHead)
+{
+    state->syncDueNs = now + shareNs;
+    state->syncPasses = 0;
+    ++state->syncBurst;
+    state->turn = state->syncBurst >= burstLimit ? SwitchSdPickTurn::kReadDue : SwitchSdPickTurn::kWriteBurst;
+    if (wasHead) {
+        state->lowerDueNs = now + kSwitchSdShareNs;
+        state->passes = 0;
+    }
+}
+
+inline void switchSdNoteWriteChain(SwitchSdPickState *state, uint64_t now, bool wasHead)
+{
+    state->syncDueNs = now + kSwitchSdSyncShareNs;
+    state->syncPasses = 0;
+    if (state->syncBurst < kSwitchSdWriteBurstLimit)
+        ++state->syncBurst;
+    if (state->turn != SwitchSdPickTurn::kReadDue) {
+        state->turn =
+            state->syncBurst >= kSwitchSdWriteBurstLimit ? SwitchSdPickTurn::kReadDue : SwitchSdPickTurn::kWriteBurst;
+    }
+    state->passes = wasHead ? 0u : state->passes + 1u;
+}
+
+inline void switchSdNoteAgedHead(SwitchSdPickState *state, uint64_t now, bool preemptedRead, bool headIsWrite)
+{
+    state->lowerDueNs = now + kSwitchSdShareNs;
+    state->passes = 0;
+    if (preemptedRead) {
+        state->syncPasses = 0;
+        state->syncBurst = headIsWrite ? 1u : 0u;
+        if (headIsWrite)
+            state->syncDueNs = now + kSwitchSdSyncShareNs;
+        state->turn = SwitchSdPickTurn::kReadDue;
+    }
+}
+
 // The oldest request of the best rank goes first. One that may not pass an older request lends its rank to the oldest
 // request holding it back, and that one's own oldest blocker in turn, until one may go: a tier-0 page-in behind a
 // tier-3 write it overlaps, or a write a synchronize waits for behind older writes, does not wait for the share turn.
@@ -146,12 +204,20 @@ inline SwitchSdPicked<Request> switchSdPick(Request *head, const uint64_t awaite
             firstRank = rank;
         }
     }
-    if (!first->write && firstRank <= 2u) {
+
+    const unsigned firstNativeRank = switchSdRank(first, awaitedBeforeNs, urgentBeforeNs);
+    const bool nativeRead = !first->write && firstRank == firstNativeRank;
+    const bool highRead = nativeRead && firstRank <= 2u;
+
+    Request *agedWrite = nullptr;
+    Request *agedWritePrev = nullptr;
+    uint32_t shareChains = kSwitchSdSyncShareChains;
+    uint64_t shareNs = kSwitchSdSyncShareNs;
+    uint32_t burstLimit = 1u;
+
+    if (highRead) {
         Request *writeCandidate = nullptr;
         Request *writePrev = nullptr;
-        uint32_t shareChains = kSwitchSdSyncShareChains;
-        uint64_t shareNs = kSwitchSdSyncShareNs;
-        uint32_t burstLimit = 1u;
 
         if (firstRank == 0u && (awaitedBeforeNs[0] || awaitedBeforeNs[1])) {
             uint64_t maxWaited = 0;
@@ -200,9 +266,8 @@ inline SwitchSdPicked<Request> switchSdPick(Request *head, const uint64_t awaite
                 if (switchSdRank(r, awaitedBeforeNs, urgentBeforeNs) <= firstRank)
                     continue;
                 const uint64_t waited = now >= r->queuedNs ? now - r->queuedNs : 0;
-                const uint64_t grace =
-                    firstRank == 2u ? kSwitchSdMetaWriteTier1GraceNs
-                                    : (fua ? kSwitchSdSyncGraceNs : kSwitchSdMetaWriteGraceNs);
+                const uint64_t grace = firstRank == 2u ? kSwitchSdMetaWriteTier1GraceNs
+                                                       : (fua ? kSwitchSdSyncGraceNs : kSwitchSdMetaWriteGraceNs);
                 if (waited < grace)
                     continue;
                 writeCandidate = r;
@@ -227,48 +292,43 @@ inline SwitchSdPicked<Request> switchSdPick(Request *head, const uint64_t awaite
             Request *goPrev = nullptr;
             Request *const go = switchSdResolveBlocker(head, writeCandidate, writePrev, &goPrev);
             if (go && go != first) {
-                const bool burst = state->syncBurst > 0 && state->syncBurst < burstLimit;
-                const bool due = (state->syncBurst < burstLimit || now >= state->syncDueNs) &&
-                                 (now >= state->syncDueNs || state->syncPasses >= shareChains);
-                if (burst || due) {
-                    state->syncDueNs = now + shareNs;
-                    state->syncPasses = 0;
-                    ++state->syncBurst;
-                    if (go == head) {
-                        state->lowerDueNs = now + kSwitchSdShareNs;
-                        state->passes = 0;
-                    }
-                    return {go, goPrev, go != head, go == head};
-                }
-                state->syncBurst = 0;
-                ++state->syncPasses;
-            } else {
-                state->syncPasses = 0;
-                state->syncBurst = 0;
+                agedWrite = go;
+                agedWritePrev = goPrev;
             }
-        } else {
-            state->syncPasses = 0;
-            state->syncBurst = 0;
         }
-    } else {
-        state->syncPasses = 0;
-        state->syncBurst = 0;
     }
-    if (first == head)
-        return {head, nullptr, false, false};
-    if (now >= head->queuedNs && now - head->queuedNs >= kSwitchSdStarveNs &&
-        (now >= state->lowerDueNs || state->passes >= kSwitchSdShareChains)) {
-        state->lowerDueNs = now + kSwitchSdShareNs;
-        state->passes = 0;
+
+    // Once a discretionary write/head quota is spent, elapsed time cannot preempt an eligible read until a read runs.
+    const bool takeAgedWrite =
+        agedWrite != nullptr &&
+        ((state->turn == SwitchSdPickTurn::kWriteBurst && state->syncBurst < burstLimit) ||
+         (state->turn == SwitchSdPickTurn::kOpen && (now >= state->syncDueNs || state->syncPasses >= shareChains)));
+    if (takeAgedWrite) {
+        switchSdNoteWriteShare(state, now, shareNs, burstLimit, agedWrite == head);
+        return {agedWrite, agedWritePrev, agedWrite != head, agedWrite == head};
+    }
+
+    const bool headDue = state->lowerDueNs == 0 || (state->passes > 0 && now >= state->lowerDueNs) ||
+                         state->passes >= kSwitchSdShareChains;
+    const bool readTurnBlocksHead = !first->write && state->turn != SwitchSdPickTurn::kOpen;
+    if (first != head && !readTurnBlocksHead && now >= head->queuedNs && now - head->queuedNs >= kSwitchSdStarveNs &&
+        headDue) {
+        switchSdNoteAgedHead(state, now, !first->write, head->write);
         return {head, nullptr, false, true};
     }
-    ++state->passes;
-    return {first, prev, true, false};
+
+    if (nativeRead) {
+        switchSdNoteRead(state, agedWrite != nullptr, first == head);
+    } else {
+        switchSdNoteWriteChain(state, now, first == head);
+    }
+    return {first, prev, first != head, false};
 }
 
 // Picks the oldest unblocked read with klass <= maxClass (lowest klass first), preserving RAW ordering against older
 // queued writes. Used while an async CMD49 cache flush waits on CMD48 read-back so Tier-0 reads never stall behind it.
-template <typename Request> inline SwitchSdPicked<Request> switchSdPickRead(Request *head, uint8_t maxClass = 0)
+template <typename Request>
+inline SwitchSdPicked<Request> switchSdPickRead(Request *head, uint8_t maxClass = 0, SwitchSdPickState *state = nullptr)
 {
     Request *best = nullptr;
     Request *bestPrev = nullptr;
@@ -285,6 +345,8 @@ template <typename Request> inline SwitchSdPicked<Request> switchSdPickRead(Requ
         if (bestClass == 0)
             break;
     }
+    if (best && state)
+        switchSdNoteRead(state, true, best == head);
     return {best, bestPrev, best != nullptr && best != head, false};
 }
 

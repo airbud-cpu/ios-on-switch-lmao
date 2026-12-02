@@ -228,6 +228,15 @@ TEST(SdPick, RankAndPass)
     picked = switchSdPick(q.data(), kSyncAfterAll, kMs, &state);
     EXPECT_EQ(picked.first, q.data());
     picked = switchSdPick(q.data(), kNoSync, kSwitchSdStarveNs, &state);
+    EXPECT_EQ(picked.first, &q[1]);
+    EXPECT_TRUE(picked.passed);
+    picked = switchSdPick(q.data(), kNoSync, kSwitchSdStarveNs + 1, &state);
+    EXPECT_EQ(picked.first, q.data());
+    EXPECT_TRUE(picked.starved);
+    picked = switchSdPick(q.data(), kNoSync, kSwitchSdStarveNs + 2, &state);
+    EXPECT_EQ(picked.first, &q[1]);
+    state = {};
+    picked = switchSdPick(q.data(), kNoSync, kSwitchSdStarveNs, &state);
     EXPECT_EQ(picked.first, q.data());
     EXPECT_TRUE(picked.starved);
     picked = switchSdPick(q.data(), kNoSync, kSwitchSdStarveNs + 1, &state);
@@ -374,9 +383,10 @@ TEST(SdPick, AgedSyncBarrierSharesWithTierZeroReadsBehindLowerHead)
     EXPECT_EQ(switchSdPick(q.data(), bgSync, t0 + 3 * kMs, &state, noUrgent, bgSync).first, &q[1]);
     const uint64_t t1 = 10 + kSwitchSdSyncEscalateNs;
     q[0].queuedNs = t1 - kMs;  // keep head below kSwitchSdStarveNs to isolate sync 1:1 sharing
-    EXPECT_EQ(switchSdPick(q.data(), bgSync, t1, &state, noUrgent, bgSync).first, &q[1]);
-    EXPECT_EQ(switchSdPick(q.data(), bgSync, t1 + kMs, &state, noUrgent, bgSync).first, &q[2]);
-    EXPECT_EQ(switchSdPick(q.data(), bgSync, t1 + 2 * kMs, &state, noUrgent, bgSync).first, &q[1]);
+    EXPECT_EQ(switchSdPick(q.data(), bgSync, t1, &state, noUrgent, bgSync).first, &q[2]);
+    EXPECT_EQ(switchSdPick(q.data(), bgSync, t1 + kMs, &state, noUrgent, bgSync).first, &q[1]);
+    EXPECT_EQ(switchSdPick(q.data(), bgSync, t1 + 2 * kMs, &state, noUrgent, bgSync).first, &q[2]);
+    EXPECT_EQ(switchSdPick(q.data(), bgSync, t1 + 3 * kMs, &state, noUrgent, bgSync).first, &q[1]);
     const uint64_t t2 = 10 + kSwitchSdSyncUrgentNs;
     q[0].queuedNs = t2 - kMs;
     state = {};
@@ -478,6 +488,367 @@ TEST(SdPick, PickReadOnlyRespectsRawOrdering)
     EXPECT_TRUE(picked.passed);
     q[3].lba = 104;  // now overlaps q[0]
     EXPECT_EQ(switchSdPickRead(q.data(), 0).first, nullptr);
+}
+
+TEST(SdPick, AgedWritesBoundDelayBeforeDemandReadAcrossPickGaps)
+{
+    const auto unlink = [](Request *&head, const SwitchSdPicked<Request> &picked) {
+        if (picked.prev)
+            picked.prev->next = picked.first->next;
+        else
+            head = picked.first->next;
+        picked.first->next = nullptr;
+    };
+
+    for (const uint64_t gapMs : {1u, 4u, 5u, 6u, 10u}) {
+        for (const bool readFirst : {true, false}) {
+            std::vector<Request> q(65);
+            const unsigned readIndex = readFirst ? 0u : static_cast<unsigned>(q.size() - 1);
+            for (unsigned i = 0; i < q.size(); ++i) {
+                const bool write = i != readIndex;
+                const uint64_t arrival = readFirst ? (i + 1u) * kUs : (write ? (i + 1u) * kUs : 210 * kMs);
+                q[i] = {i + 1 < q.size() ? &q[i + 1] : nullptr,
+                        100000ULL + 256ULL * i,
+                        8,
+                        static_cast<uint8_t>(write ? 1 : 0),
+                        write,
+                        false,
+                        arrival,
+                        static_cast<int>(i),
+                        false,
+                        0};
+            }
+            Request *head = q.data();
+            SwitchSdPickState state = {};
+            unsigned writesBeforeRead = 0;
+            bool readPicked = false;
+            int lastWriteId = -1;
+            for (unsigned n = 0; head; ++n) {
+                const SwitchSdPicked<Request> picked = switchSdPick(head, kNoSync, (211 + gapMs * n) * kMs, &state);
+                if (!picked.first->write) {
+                    EXPECT_EQ(picked.first->id, static_cast<int>(readIndex));
+                    writesBeforeRead = n;
+                    readPicked = true;
+                    break;
+                }
+                EXPECT_GT(picked.first->id, lastWriteId);
+                lastWriteId = picked.first->id;
+                unlink(head, picked);
+            }
+            std::printf("gap=%llu ms  read=%s  writes before read=%u\n", static_cast<unsigned long long>(gapMs),
+                        readFirst ? "oldest" : "newest", writesBeforeRead);
+            EXPECT_TRUE(readPicked);
+            EXPECT_EQ(writesBeforeRead, kSwitchSdWriteBurstLimit);
+        }
+    }
+
+    // Non-urgent aged metadata writes (burst limit 1) also yield after 1 write when gaps meet or exceed 10 ms.
+    for (const uint64_t gapMs : {1u, 10u, 15u}) {
+        for (const bool readFirst : {true, false}) {
+            std::vector<Request> q(16);
+            const unsigned readIndex = readFirst ? 0u : static_cast<unsigned>(q.size() - 1);
+            for (unsigned i = 0; i < q.size(); ++i) {
+                const bool write = i != readIndex;
+                q[i] = {i + 1 < q.size() ? &q[i + 1] : nullptr,
+                        200000ULL + 256ULL * i,
+                        8,
+                        static_cast<uint8_t>(write ? 1 : 0),
+                        write,
+                        false,
+                        (i + 1u) * kUs,
+                        static_cast<int>(i),
+                        false,
+                        0};
+            }
+            Request *head = q.data();
+            SwitchSdPickState state = {};
+            unsigned writesBeforeRead = 0;
+            for (unsigned n = 0; head; ++n) {
+                const SwitchSdPicked<Request> picked = switchSdPick(head, kNoSync, (70 + gapMs * n) * kMs, &state);
+                if (!picked.first->write) {
+                    writesBeforeRead = n;
+                    break;
+                }
+                unlink(head, picked);
+            }
+            EXPECT_EQ(writesBeforeRead, 1u);
+        }
+    }
+
+    // Aged-head starvation (Tier-3 writes) yields to an eligible Tier-0 read after 1 head turn even at >= 50 ms gaps.
+    for (const uint64_t gapMs : {1u, 50u, 60u}) {
+        std::vector<Request> q(16);
+        for (unsigned i = 0; i < q.size(); ++i) {
+            const bool write = i + 1 < q.size();
+            q[i] = {i + 1 < q.size() ? &q[i + 1] : nullptr,
+                    300000ULL + 256ULL * i,
+                    8,
+                    static_cast<uint8_t>(write ? 3 : 0),
+                    write,
+                    false,
+                    (i + 1u) * kUs,
+                    static_cast<int>(i),
+                    false,
+                    0};
+        }
+        Request *head = q.data();
+        SwitchSdPickState state = {};
+        unsigned writesBeforeRead = 0;
+        for (unsigned n = 0; head; ++n) {
+            const SwitchSdPicked<Request> picked = switchSdPick(head, kNoSync, (211 + gapMs * n) * kMs, &state);
+            if (!picked.first->write) {
+                writesBeforeRead = n;
+                break;
+            }
+            unlink(head, picked);
+        }
+        EXPECT_EQ(writesBeforeRead, 1u);
+    }
+}
+
+TEST(SdPick, OverlappingReadAndAgedWritesPreserveOrderAndChargeSelectedChain)
+{
+    const auto unlink = [](Request *&head, const SwitchSdPicked<Request> &picked) {
+        if (picked.prev)
+            picked.prev->next = picked.first->next;
+        else
+            head = picked.first->next;
+        picked.first->next = nullptr;
+    };
+
+    // RAW overlap: q[0] write must run before overlapping Tier-0 read q[1], and charging q[0] caps total writes at 2.
+    {
+        std::vector<Request> q(65);
+        for (unsigned i = 0; i < q.size(); ++i) {
+            const bool isRead = (i == 1);
+            q[i] = {i + 1 < q.size() ? &q[i + 1] : nullptr,
+                    isRead ? 100000ULL : 100000ULL + 256ULL * i,
+                    8,
+                    static_cast<uint8_t>(isRead ? 0 : 1),
+                    !isRead,
+                    false,
+                    isRead ? 210 * kMs : (i + 1u) * kUs,
+                    static_cast<int>(i),
+                    false,
+                    0};
+        }
+        Request *head = q.data();
+        SwitchSdPickState state = {};
+        const auto p0 = switchSdPick(head, kNoSync, 211 * kMs, &state);
+        EXPECT_EQ(p0.first, &q[0]);
+        unlink(head, p0);
+        const auto p1 = switchSdPick(head, kNoSync, 221 * kMs, &state);
+        EXPECT_EQ(p1.first, &q[2]);
+        unlink(head, p1);
+        const auto p2 = switchSdPick(head, kNoSync, 231 * kMs, &state);
+        EXPECT_EQ(p2.first, &q[1]);
+    }
+
+    // Two blocking writes (write-fence + RAW): both must run in order and exhaust the burst so q[2] runs immediately.
+    {
+        std::vector<Request> q(66);
+        for (unsigned i = 0; i < q.size(); ++i) {
+            const bool isRead = (i == 2);
+            q[i] = {i + 1 < q.size() ? &q[i + 1] : nullptr,
+                    isRead ? 100256ULL : 100000ULL + 256ULL * i,
+                    8,
+                    static_cast<uint8_t>(isRead ? 0 : 1),
+                    !isRead,
+                    false,
+                    isRead ? 210 * kMs : (i + 1u) * kUs,
+                    static_cast<int>(i),
+                    false,
+                    0};
+        }
+        Request *head = q.data();
+        SwitchSdPickState state = {};
+        const auto p0 = switchSdPick(head, kNoSync, 211 * kMs, &state);
+        EXPECT_EQ(p0.first, &q[0]);
+        unlink(head, p0);
+        const auto p1 = switchSdPick(head, kNoSync, 221 * kMs, &state);
+        EXPECT_EQ(p1.first, &q[1]);
+        unlink(head, p1);
+        const auto p2 = switchSdPick(head, kNoSync, 231 * kMs, &state);
+        EXPECT_EQ(p2.first, &q[2]);
+    }
+
+    // WAR overlap: an aged write overlapping the head Tier-0 read cannot bypass it, nor can younger writes bypass it.
+    {
+        std::vector<Request> q(10);
+        for (unsigned i = 0; i < q.size(); ++i) {
+            const bool isRead = (i == 0);
+            q[i] = {i + 1 < q.size() ? &q[i + 1] : nullptr,
+                    i <= 1 ? 100000ULL : 100000ULL + 256ULL * i,
+                    8,
+                    static_cast<uint8_t>(isRead ? 0 : 1),
+                    !isRead,
+                    false,
+                    (i + 1u) * kUs,
+                    static_cast<int>(i),
+                    false,
+                    0};
+        }
+        SwitchSdPickState state = {};
+        EXPECT_EQ(switchSdPick(q.data(), kNoSync, 211 * kMs, &state).first, &q[0]);
+    }
+
+    // WAR blocker on an aged write: q[0] (Tier-2 read) blocks q[1] (aged write), so q[0] and q[1] consume the 2-chain
+    // burst and the independent Tier-0 read q[65] runs next at 10 ms gaps.
+    {
+        std::vector<Request> q(66);
+        q[0] = {&q[1], 100000ULL, 8, 2, false, false, 1 * kUs, 0, false, 0};
+        for (unsigned i = 1; i < 65; ++i) {
+            q[i] = {&q[i + 1],
+                    i == 1 ? 100000ULL : 100000ULL + 256ULL * i,
+                    8,
+                    1,
+                    true,
+                    false,
+                    (i + 1u) * kUs,
+                    static_cast<int>(i),
+                    false,
+                    0};
+        }
+        q[65] = {nullptr, 500000ULL, 8, 0, false, false, 210 * kMs, 65, false, 0};
+        Request *head = q.data();
+        SwitchSdPickState state = {};
+        const auto p0 = switchSdPick(head, kNoSync, 211 * kMs, &state);
+        EXPECT_EQ(p0.first, &q[0]);
+        unlink(head, p0);
+        const auto p1 = switchSdPick(head, kNoSync, 221 * kMs, &state);
+        EXPECT_EQ(p1.first, &q[1]);
+        unlink(head, p1);
+        const auto p2 = switchSdPick(head, kNoSync, 231 * kMs, &state);
+        EXPECT_EQ(p2.first, &q[65]);
+    }
+}
+
+TEST(SdPick, MixedTiersAndContinuousReadStreamWithPendingFlush)
+{
+    const auto unlink = [](Request *&head, const SwitchSdPicked<Request> &picked) {
+        if (picked.prev)
+            picked.prev->next = picked.first->next;
+        else
+            head = picked.first->next;
+        picked.first->next = nullptr;
+    };
+
+    // Mixed tiers at 10 ms spacing: aged Tier-2 head cannot steal the guaranteed Tier-0 read turn, write-fence order
+    // holds across Tier-3/Tier-1/FUA writes, and both Tier-1 read and aged Tier-2 head complete without starving.
+    {
+        std::vector<Request> q(12);
+        q[0] = {&q[1], 100000ULL, 8, 2, false, false, 1 * kUs, 0, false, 0};  // aged Tier-2 read head
+        q[1] = {&q[2], 101000ULL, 8, 3, true, false, 2 * kUs, 1, false, 0};   // aged Tier-3 write
+        for (unsigned i = 2; i < 9; ++i) {
+            q[i] = {&q[i + 1],      100000ULL + 1000ULL * i, 8,     1, true, false,
+                    (i + 1u) * kUs, static_cast<int>(i),     false, 0};
+        }
+        q[9] = {&q[10], 109000ULL, 8, 3, true, false, 160 * kMs, 9, false, 0, false, false, false, true};
+        q[10] = {&q[11], 200000ULL, 8, 1, false, false, 210 * kMs, 10, false, 0};   // Tier-1 read
+        q[11] = {nullptr, 201000ULL, 8, 0, false, false, 210 * kMs, 11, false, 0};  // Tier-0 read
+
+        Request *head = q.data();
+        SwitchSdPickState state = {};
+        int lastWriteId = -1;
+        unsigned tier0At = 999;
+        unsigned tier1At = 999;
+        unsigned tier2At = 999;
+        for (unsigned step = 0; head; ++step) {
+            const auto picked = switchSdPick(head, kNoSync, (211 + 10 * step) * kMs, &state);
+            if (picked.first->write) {
+                EXPECT_GT(picked.first->id, lastWriteId);
+                lastWriteId = picked.first->id;
+            } else if (picked.first->id == 11) {
+                tier0At = step;
+            } else if (picked.first->id == 10) {
+                tier1At = step;
+            } else if (picked.first->id == 0) {
+                tier2At = step;
+            }
+            unlink(head, picked);
+        }
+        EXPECT_EQ(tier0At, 2u);
+        EXPECT_LE(tier1At, 5u);
+        EXPECT_LT(tier2At, q.size());
+    }
+
+    // Continuous Tier-0 read stream beside an urgent pending sync barrier across 1, 5, and 10 ms pick gaps:
+    // demand reads never wait behind more than kSwitchSdWriteBurstLimit writes, and all 24 barrier writes finish.
+    for (const uint64_t gapMs : {1u, 5u, 10u}) {
+        constexpr unsigned kWrites = 24;
+        constexpr unsigned kMaxSteps = 48;
+        std::vector<Request> writes(kWrites);
+        for (unsigned i = 0; i < kWrites; ++i) {
+            writes[i] = {i + 1 < kWrites ? &writes[i + 1] : nullptr,
+                         300000ULL + 256ULL * i,
+                         8,
+                         3,
+                         true,
+                         false,
+                         (i + 1u) * kUs,
+                         static_cast<int>(i),
+                         false,
+                         0};
+        }
+        std::vector<Request> reads(kMaxSteps);
+        Request *head = writes.data();
+        Request *tail = &writes.back();
+        const uint64_t bgSync[2] = {10 * kMs, 0};
+        const uint64_t noUrgent[2] = {0, 0};
+        SwitchSdPickState state = {};
+
+        unsigned writesDone = 0;
+        unsigned readsDone = 0;
+        unsigned writeRun = 0;
+        unsigned maxWriteRun = 0;
+        int lastWriteId = -1;
+        unsigned step = 0;
+        for (; step < kMaxSteps && writesDone < kWrites; ++step) {
+            const uint64_t now = (211 + gapMs * step) * kMs;
+            reads[step] = {nullptr, 500000ULL + 256ULL * step,     8,     0, false, false,
+                           now,     1000 + static_cast<int>(step), false, 0};
+            if (tail)
+                tail->next = &reads[step];
+            else
+                head = &reads[step];
+            tail = &reads[step];
+
+            const auto picked = switchSdPick(head, bgSync, now, &state, noUrgent, bgSync);
+            if (picked.first->write) {
+                EXPECT_GT(picked.first->id, lastWriteId);
+                lastWriteId = picked.first->id;
+                ++writesDone;
+                ++writeRun;
+                if (writeRun > maxWriteRun)
+                    maxWriteRun = writeRun;
+            } else {
+                ++readsDone;
+                writeRun = 0;
+            }
+            if (picked.first == tail)
+                tail = picked.prev;
+            unlink(head, picked);
+        }
+        EXPECT_EQ(writesDone, kWrites);
+        EXPECT_LE(maxWriteRun, kSwitchSdWriteBurstLimit);
+        EXPECT_GE(readsDone, kWrites / kSwitchSdWriteBurstLimit - 1u);
+        EXPECT_LE(step, kWrites + kWrites / kSwitchSdWriteBurstLimit);
+    }
+
+    // A Tier-0 read served by switchSdPickRead during an async flush satisfies the owed read turn.
+    {
+        std::vector<Request> q(3);
+        q[0] = {&q[1], 100, 8, 1, true, false, 1 * kUs, 0, false, 0};
+        q[1] = {&q[2], 200, 8, 1, true, false, 2 * kUs, 1, false, 0};
+        q[2] = {nullptr, 300, 8, 0, false, false, 210 * kMs, 2, false, 0};
+        SwitchSdPickState state = {};
+        EXPECT_EQ(switchSdPick(q.data(), kNoSync, 211 * kMs, &state).first, &q[0]);
+        EXPECT_EQ(switchSdPick(q.data(), kNoSync, 216 * kMs, &state).first, &q[0]);
+        EXPECT_EQ(state.turn, SwitchSdPickTurn::kReadDue);
+        EXPECT_EQ(switchSdPickRead(q.data(), 0, &state).first, &q[2]);
+        EXPECT_EQ(state.turn, SwitchSdPickTurn::kOpen);
+        EXPECT_EQ(switchSdPick(q.data(), kNoSync, 221 * kMs, &state).first, &q[0]);
+    }
 }
 
 // The ager moves replay reads only: a replay-flagged write keeps its class and the read counts stay in step.
