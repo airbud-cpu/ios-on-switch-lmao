@@ -175,6 +175,52 @@ struct SwitchMetalRawRetirement {
     uint32_t loopStamp = 0;
     uint32_t loopFrom = 0, loopTo = 0;
     uint64_t frameDue = 0;  // left quiet for its frame's loud end, due by then (completion_source.h completionLook)
+    uint32_t stamp = 0;
+};
+
+struct SwitchMetalStampEnvelopes {
+    struct Entry {
+        const void *cb = nullptr;
+        gm20b::StampEnvelope envelope;
+    };
+
+    gm20b::UnfairMutex lock;
+    std::vector<Entry> entries;
+    std::atomic<uint32_t> count{0};
+
+    void record(const void *cb, const gm20b::StampRange &range)
+    {
+        if (!range.stamp)
+            return;
+        std::lock_guard<gm20b::UnfairMutex> l(lock);
+        for (Entry &e : entries) {
+            if (e.cb == cb) {
+                e.envelope.record(range);
+                return;
+            }
+        }
+        Entry added{cb, {}};
+        added.envelope.record(range);
+        entries.push_back(added);
+        count.store(uint32_t(entries.size()), std::memory_order_release);
+    }
+
+    bool take(const void *cb, gm20b::StampEnvelope &out)
+    {
+        if (!count.load(std::memory_order_acquire))
+            return false;
+        std::lock_guard<gm20b::UnfairMutex> l(lock);
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (entries[i].cb == cb) {
+                out = entries[i].envelope;
+                entries[i] = entries.back();
+                entries.pop_back();
+                count.store(uint32_t(entries.size()), std::memory_order_release);
+                return true;
+            }
+        }
+        return false;
+    }
 };
 
 // A move of a texture's memory another thread hands the submit worker (gm20bExcludingSubmissions): `work`, run between the
@@ -236,6 +282,7 @@ struct GM20BState {
     gm20b::ProgressGate progress;  // whether a completion wakes the submit worker (progress_gate.h)
     gm20b::UnfairMutex eventValues;
     gm20b::EventTimeline events;
+    SwitchMetalStampEnvelopes stampEnvelopes;
 
     alignas(64) Stats stats;
 };
@@ -607,7 +654,7 @@ void gm20bRangeHandedOff(SwitchMetalCommandBuffer *cb);
 void segmentCompleted(SwitchMetalCommandBuffer *cb, NSError *error, const gm20b::RetirementWrites &writes,
                       uint32_t dependencies, const std::vector<SwitchMetalNativeEventSignal> &signals = {},
                       const std::vector<gm20b::EventTimeline::Promise> &waits = {},
-                      const gm20b::CpuCompletion *cpu = nullptr);
+                      const gm20b::CpuCompletion *cpu = nullptr, const gm20b::StampRange *stampRange = nullptr);
 void retireRawRange(SwitchMetalCommandBuffer *cb, size_t from, size_t to);
 void retireDirectRange(SwitchMetalCommandBuffer *cb, const gm20b::RetirementWrites *writes, gm20b::CpuCompletion &&cpu);
 const gm20b::RetirementWrites *captureWrittenRange(SwitchMetalCommandBuffer *cb, size_t from, size_t to);

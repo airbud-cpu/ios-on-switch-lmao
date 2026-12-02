@@ -932,6 +932,8 @@ public:
 
     // A completed command buffer's GPU time from its stamps; false when its slot holds a later one's
     bool gpuNanoseconds(uint32_t stamp, uint64_t &ns) const;
+    bool gpuStampUnits(uint32_t stamp, StampUnits &units) const;
+    bool gpuStampRange(uint32_t stamp, uint64_t generation, StampRange &range);
 #if SWITCH_METAL_DIAGNOSTICS
     // The PTIMER value its submission started at, while its slot still holds its stamps
     bool gpuStartUnits(uint32_t stamp, uint64_t &units) const;
@@ -1735,6 +1737,9 @@ private:
     gm20b::UnfairMutex channelLock_;
     std::atomic<bool> channelReady_{false};
     ChannelGenerations generations_;
+    const volatile TegraGM20BAbiClockAnchors *clockAnchorTable();
+    std::once_flag clockAnchorsOnce_;
+    const volatile TegraGM20BAbiClockAnchors *clockAnchors_ = nullptr;
     // channelLock_'s until the first channel is made (ensureChannel), then the submit thread's (reopen), as contextless_
     ChannelRefusal channelRefusal_;
     std::string channelError_;

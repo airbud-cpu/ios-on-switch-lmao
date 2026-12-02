@@ -542,22 +542,22 @@ void gm20bEndEncoder(__unsafe_unretained SwitchMetalCommandBuffer *cb)
 
 - (CFTimeInterval)GPUStartTime
 {
-    return _gpuStart;
+    return _gpuStart.load(std::memory_order_acquire);
 }
 
 - (CFTimeInterval)GPUEndTime
 {
-    return _gpuEnd;
+    return _gpuEnd.load(std::memory_order_acquire);
 }
 
 - (CFTimeInterval)kernelStartTime
 {
-    return _kernelStart;
+    return _kernelStart.load(std::memory_order_acquire);
 }
 
 - (CFTimeInterval)kernelEndTime
 {
-    return _kernelEnd;
+    return _kernelEnd.load(std::memory_order_acquire);
 }
 
 // SPI Core Animation calls on every command buffer: content protection does not exist on this device (no protected surfaces,
@@ -770,8 +770,8 @@ static void presentDrawableWithKind(SwitchMetalCommandBuffer *cb, id<MTLDrawable
     if (_uncommittedCounted.exchange(false, std::memory_order_acq_rel))
         gRM->uncommittedCBs.fetch_sub(1, std::memory_order_acq_rel);
     gm20bClaimCommitSlot(self);
+    _kernelStart.store(hostSeconds(), std::memory_order_relaxed);
     _status.store(MTLCommandBufferStatusCommitted, std::memory_order_release);
-    _kernelStart = hostSeconds();
 #if SWITCH_METAL_DIAGNOSTICS
     _committedTicks = mach_absolute_time();
 #endif
