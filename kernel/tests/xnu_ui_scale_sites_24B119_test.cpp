@@ -485,23 +485,23 @@ bool ApplyTodayViewUpdate(TodayViewCellState *state, RowRange requested)
     }
     const uint64_t grid_cols = state->grid_size & 0xffffu;
     const uint64_t grid_rows = (state->grid_size >> 16) & 0xffffu;
-    constexpr uint64_t kOverscanRows = 4;
+    constexpr uint64_t kLookaheadRows = 4;
 
-    const uint64_t outer_loc = requested.location < kOverscanRows ? 0 : requested.location - kOverscanRows;
-    uint64_t outer_end = grid_rows;
-    if (requested.location < grid_rows) {
-        const uint64_t loc_plus_k = requested.location + kOverscanRows;
-        const bool overflow = UINT64_MAX - loc_plus_k < requested.length;
-        outer_end = overflow ? grid_rows : std::min(loc_plus_k + requested.length, grid_rows);
-    }
-    const uint64_t outer_len = (requested.location >= grid_rows || requested.length == 0) ? 0 : (outer_end - outer_loc);
+    const uint64_t pre_end_cell = state->prefetched.empty() ? 0 : (*state->prefetched.rbegin() + 1);
+    const uint64_t pre_end_row = grid_cols == 0 ? 0 : ((pre_end_cell + grid_cols - 1) / grid_cols);
+
+    const uint64_t loc_plus_k = requested.location + kLookaheadRows;
+    const bool overflow = UINT64_MAX - loc_plus_k < requested.length;
+    const uint64_t sat_vis_end = overflow ? UINT64_MAX : (loc_plus_k + requested.length);
+    const uint64_t outer_end = std::min(grid_rows, std::max(sat_vis_end, pre_end_row));
+    const uint64_t outer_len = (requested.location >= grid_rows || requested.length == 0) ? 0 : outer_end;
 
     const GridRange vis_range = {
         grid_cols * requested.location,
         static_cast<uint32_t>(((requested.length & 0xffffu) << 16) | grid_cols),
     };
     const GridRange outer_range = {
-        grid_cols * outer_loc,
+        0,
         static_cast<uint32_t>(((outer_len & 0xffffu) << 16) | grid_cols),
     };
 
@@ -583,47 +583,63 @@ TEST(XnuUiScaleSites24B119, TodayViewSeparatesTrueViewportVisibilityFromBoundedP
     EXPECT_EQ(Word(call_site.patched) >> 26, 0x25u);
     EXPECT_EQ(BranchTarget(AddressOf(*dispatch, call_site, 28), Word(call_site.patched)), 0x1c5fa9e7cu);
 
-    // Stage 2: -[SBIconListView rectForIconCoordinate:] computes bounded +-4-row outer range clamped to [0, gridRows).
+    // Stage 2: -[SBIconListView rectForIconCoordinate:] reads _prefetchedGridCellIndexes.lastIndex and gridSize.
     EXPECT_EQ(AddressOf(*bounds, bounds->edit[0], 0), 0x1c5fa9ea4u);
     EXPECT_EQ(AddressOf(*bounds, bounds->edit[1], 0), 0x1c5fa9ec4u);
     ASSERT_EQ(bounds->edit[0].size, 32u);
     ASSERT_EQ(bounds->edit[1].size, 32u);
-    EXPECT_EQ(BranchTarget(AddressOf(*bounds, bounds->edit[0], 0), Word(bounds->edit[0].patched)),
+    EXPECT_EQ(Word(bounds->edit[0].patched), 0x90137028u);      // adrp x8, #0x1ecdad000
+    EXPECT_EQ(Word(bounds->edit[0].patched + 4), 0xb9823509u);  // ldrsw x9, [x8, #0x234]
+    EXPECT_EQ(Word(bounds->edit[0].patched + 8), 0xf8696aa0u);  // ldr x0, [x21, x9]
+    EXPECT_EQ(BranchTarget(AddressOf(*bounds, bounds->edit[0], 12), Word(bounds->edit[0].patched + 12)), 0x1c5fa9ec0u);
+    EXPECT_EQ(BranchTarget(AddressOf(*bounds, bounds->edit[0], 16), Word(bounds->edit[0].patched + 16)),
+              0x1c8056990u);                                     // lastIndex
+    EXPECT_EQ(Word(bounds->edit[0].patched + 20), 0xb1000408u);  // adds x8, x0, #1
+    EXPECT_EQ(Word(bounds->edit[0].patched + 24), 0x9a8843e0u);  // csel x0, xzr, x8, mi
+    EXPECT_EQ(Word(bounds->edit[0].patched + 28), 0xaa0003f6u);  // mov x22, x0
+    EXPECT_EQ(Word(bounds->edit[1].patched), 0xaa1503e0u);       // mov x0, x21
+    EXPECT_EQ(BranchTarget(AddressOf(*bounds, bounds->edit[1], 4), Word(bounds->edit[1].patched + 4)),
               0x1c80d9340u);                                     // gridSizeForCurrentOrientation
-    EXPECT_EQ(Word(bounds->edit[0].patched + 4), 0x53107c0au);   // lsr w10, w0, #16
-    EXPECT_EQ(Word(bounds->edit[0].patched + 8), 0x91001289u);   // add x9, x20, #4
-    EXPECT_EQ(Word(bounds->edit[0].patched + 12), 0xab130129u);  // adds x9, x9, x19
-    EXPECT_EQ(Word(bounds->edit[0].patched + 16), 0xfa4a3122u);  // ccmp x9, x10, #2, lo
-    EXPECT_EQ(Word(bounds->edit[0].patched + 20), 0x9a898149u);  // csel x9, x10, x9, hi
-    EXPECT_EQ(Word(bounds->edit[0].patched + 24), 0xf1001282u);  // subs x2, x20, #4
-    EXPECT_EQ(Word(bounds->edit[0].patched + 28), 0x9a8233e2u);  // csel x2, xzr, x2, lo
-    EXPECT_EQ(Word(bounds->edit[1].patched), 0xcb020129u);       // sub x9, x9, x2
-    EXPECT_EQ(Word(bounds->edit[1].patched + 4), 0xeb0a029fu);   // cmp x20, x10
-    EXPECT_EQ(Word(bounds->edit[1].patched + 8), 0xfa403a64u);   // ccmp x19, #0, #4, lo
-    EXPECT_EQ(Word(bounds->edit[1].patched + 12), 0x9a8903e3u);  // csel x3, xzr, x9, eq
+    EXPECT_EQ(Word(bounds->edit[1].patched + 8), 0x92403c08u);   // and x8, x0, #0xffff
+    EXPECT_EQ(Word(bounds->edit[1].patched + 12), 0x8b0802c9u);  // add x9, x22, x8
+    EXPECT_EQ(Word(bounds->edit[1].patched + 16), 0xd1000529u);  // sub x9, x9, #1
+    EXPECT_EQ(Word(bounds->edit[1].patched + 20), 0x9ac80921u);  // udiv x1, x9, x8
+    EXPECT_EQ(Word(bounds->edit[1].patched + 24), 0x2a0003e4u);  // mov w4, w0
     EXPECT_EQ(BranchTarget(AddressOf(*bounds, bounds->edit[1], 28), Word(bounds->edit[1].patched + 28)), 0x1c5fa68f8u);
 
-    // Stage 3: -[SBIconListView boundedGridSizeForCurrentOrientation] converts row ranges to grid ranges.
-    EXPECT_EQ(AddressOf(*ranges, ranges->edit[0], 0), 0x1c5fa6908u);
-    EXPECT_EQ(AddressOf(*ranges, ranges->edit[1], 0), 0x1c5fa6928u);
+    // Stage 3: -[SBIconListView boundedGridSizeForCurrentOrientation] computes monotonic outerLen and tail-calls Stage 4.
+    EXPECT_EQ(AddressOf(*ranges, ranges->edit[0], 0), 0x1c5fa68f8u);
+    EXPECT_EQ(AddressOf(*ranges, ranges->edit[1], 0), 0x1c5fa6918u);
     ASSERT_EQ(ranges->edit[0].size, 32u);
-    ASSERT_EQ(ranges->edit[1].size, 16u);
-    EXPECT_EQ(Word(ranges->edit[0].patched), 0x92403c08u);       // and x8, x0, #0xffff
-    EXPECT_EQ(Word(ranges->edit[0].patched + 4), 0x9b027d09u);   // mul x9, x8, x2
-    EXPECT_EQ(Word(ranges->edit[0].patched + 8), 0xb3703c68u);   // bfi x8, x3, #16, #16
-    EXPECT_EQ(Word(ranges->edit[0].patched + 12), 0x92403c03u);  // and x3, x0, #0xffff
-    EXPECT_EQ(Word(ranges->edit[0].patched + 16), 0x9b047c62u);  // mul x2, x3, x4
-    EXPECT_EQ(Word(ranges->edit[0].patched + 20), 0xb3703ca3u);  // bfi x3, x5, #16, #16
-    EXPECT_EQ(Word(ranges->edit[1].patched), 0x2a0003e8u);       // mov w8, w0
-    EXPECT_EQ(BranchTarget(AddressOf(*ranges, ranges->edit[1], 12), Word(ranges->edit[1].patched + 12)), 0x1c5face40u);
+    ASSERT_EQ(ranges->edit[1].size, 32u);
+    EXPECT_EQ(Word(ranges->edit[0].patched), 0x53107c8au);       // lsr w10, w4, #16
+    EXPECT_EQ(Word(ranges->edit[0].patched + 4), 0x91001289u);   // add x9, x20, #4
+    EXPECT_EQ(Word(ranges->edit[0].patched + 8), 0xab130129u);   // adds x9, x9, x19
+    EXPECT_EQ(Word(ranges->edit[0].patched + 12), 0xda9f3129u);  // csinv x9, x9, xzr, lo
+    EXPECT_EQ(Word(ranges->edit[0].patched + 16), 0xeb01013fu);  // cmp x9, x1
+    EXPECT_EQ(Word(ranges->edit[0].patched + 20), 0x9a818129u);  // csel x9, x9, x1, hi
+    EXPECT_EQ(Word(ranges->edit[0].patched + 24), 0xeb0a013fu);  // cmp x9, x10
+    EXPECT_EQ(Word(ranges->edit[0].patched + 28), 0x9a898149u);  // csel x9, x10, x9, hi
+    EXPECT_EQ(Word(ranges->edit[1].patched), 0xeb0a029fu);       // cmp x20, x10
+    EXPECT_EQ(Word(ranges->edit[1].patched + 4), 0xfa403a64u);   // ccmp x19, #0, #4, lo
+    EXPECT_EQ(Word(ranges->edit[1].patched + 8), 0x9a8903e1u);   // csel x1, xzr, x9, eq
+    EXPECT_EQ(Word(ranges->edit[1].patched + 12), 0x9b147d02u);  // mul x2, x8, x20
+    EXPECT_EQ(Word(ranges->edit[1].patched + 16), 0xaa0803e3u);  // mov x3, x8
+    EXPECT_EQ(Word(ranges->edit[1].patched + 20), 0xb3703e63u);  // bfi x3, x19, #16, #16
+    EXPECT_EQ(Word(ranges->edit[1].patched + 24), 0xaa1503e0u);  // mov x0, x21
+    EXPECT_EQ(Word(ranges->edit[1].patched + 28) >> 26, 0x5u);   // b (tail call)
+    EXPECT_EQ(BranchTarget(AddressOf(*ranges, ranges->edit[1], 28), Word(ranges->edit[1].patched + 28)), 0x1c5face40u);
 
-    // Stage 4: -[SBIconListView setVisibleGridRange:] builds prefetched = outer \ vis and passes both atomically.
+    // Stage 4: -[SBIconListView setVisibleGridRange:] builds prefetched = [0, outerLen) \ vis and passes both atomically.
     EXPECT_EQ(AddressOf(*apply, apply->edit[0], 0), 0x1c5face64u);
     EXPECT_EQ(AddressOf(*apply, apply->edit[1], 0), 0x1c5face98u);
     ASSERT_EQ(apply->edit[0].size, 32u);
     ASSERT_EQ(apply->edit[1].at, 12u);
     ASSERT_EQ(apply->edit[1].size, 4u);
-    EXPECT_EQ(Word(apply->edit[0].patched), 0xa9007fe1u);  // stp x1, xzr, [sp]
+    EXPECT_EQ(Word(apply->edit[0].patched), 0xa9007fe4u);       // stp x4, xzr, [sp]
+    EXPECT_EQ(Word(apply->edit[0].patched + 4), 0x53103c21u);   // lsl w1, w1, #16
+    EXPECT_EQ(Word(apply->edit[0].patched + 8), 0x33003c81u);   // bfxil w1, w4, #0, #16
+    EXPECT_EQ(Word(apply->edit[0].patched + 12), 0xd2800000u);  // mov x0, #0
     EXPECT_EQ(BranchTarget(AddressOf(*apply, apply->edit[0], 16), Word(apply->edit[0].patched + 16)),
               0x1c60222dcu);  // SBHIconGridRangeCellIndexesNotInIconGridRange
     EXPECT_EQ(BranchTarget(AddressOf(*apply, apply->edit[0], 20), Word(apply->edit[0].patched + 20)),
@@ -635,7 +651,7 @@ TEST(XnuUiScaleSites24B119, TodayViewSeparatesTrueViewportVisibilityFromBoundedP
     EXPECT_EQ(BranchTarget(AddressOf(*apply, apply->edit[1], 16), Word(apply->edit[1].stock + 16)),
               0x1c80e8620u);  // setCellVisibility:visibleGridCellIndexes:prefetchedGridCellIndexes:
 
-    // Behavioral model: true viewport visibility, strictly disjoint bounded prefetch in both directions, clean reset.
+    // Behavioral model: bounded initial open, non-evicting scroll down/up/repeat, grid shrink clamp, clean reset.
     TodayViewCellState state;
     ASSERT_TRUE(ApplyTodayViewUpdate(&state, {0, 4}));
     EXPECT_EQ(state.cell_visibility, 1u);
@@ -644,7 +660,7 @@ TEST(XnuUiScaleSites24B119, TodayViewSeparatesTrueViewportVisibilityFromBoundedP
     EXPECT_EQ(state.VisibleRowRange(), (RowRange{0, 4}));
     EXPECT_FALSE(ApplyTodayViewUpdate(&state, {0, 4}));
 
-    // Scrolling down keeps only the actual viewport in visible; scrolled-past rows move to prefetched, not visible.
+    // Scrolling down keeps only the actual viewport in visible; scrolled-past rows stay prefetched, never evicted.
     ASSERT_TRUE(ApplyTodayViewUpdate(&state, {3, 4}));
     EXPECT_EQ(state.visible, RowCells(3, 7, 4));
     std::set<uint64_t> expected_prefetch = RowCells(0, 3, 4);
@@ -655,19 +671,45 @@ TEST(XnuUiScaleSites24B119, TodayViewSeparatesTrueViewportVisibilityFromBoundedP
         EXPECT_EQ(state.prefetched.count(cell), 0u);
     }
 
-    // Reversing back up moves rows 0..2 from prefetched back into visible without ever leaving the live union.
-    ASSERT_TRUE(ApplyTodayViewUpdate(&state, {0, 4}));
-    EXPECT_EQ(state.visible, RowCells(0, 4, 4));
-    EXPECT_EQ(state.prefetched, RowCells(4, 8, 4));
-
-    // Scrolling far down evicts old rows instead of growing unboundedly.
+    // Scrolling deep down retains all rows [0, 20) \ visible without evicting rows 0..7.
     ASSERT_TRUE(ApplyTodayViewUpdate(&state, {12, 4}));
     EXPECT_EQ(state.visible, RowCells(12, 16, 4));
-    std::set<uint64_t> deep_prefetch = RowCells(8, 12, 4);
+    std::set<uint64_t> deep_prefetch = RowCells(0, 12, 4);
     const std::set<uint64_t> deep_below = RowCells(16, 20, 4);
     deep_prefetch.insert(deep_below.begin(), deep_below.end());
     EXPECT_EQ(state.prefetched, deep_prefetch);
-    EXPECT_EQ(state.prefetched.size(), 8u * 4u);
+
+    // Reversing all the way back up retains rows 4..19 in prefetched (zero eviction on scroll reversal).
+    ASSERT_TRUE(ApplyTodayViewUpdate(&state, {0, 4}));
+    EXPECT_EQ(state.visible, RowCells(0, 4, 4));
+    EXPECT_EQ(state.prefetched, RowCells(4, 20, 4));
+
+    // Scrolling down to the bottom and stepping back up preserves all rows through gridRows.
+    TodayViewCellState full_scroll;
+    full_scroll.grid_size = (18u << 16) | 4u;
+    ASSERT_TRUE(ApplyTodayViewUpdate(&full_scroll, {0, 5}));
+    EXPECT_EQ(full_scroll.prefetched, RowCells(5, 9, 4));
+    ASSERT_TRUE(ApplyTodayViewUpdate(&full_scroll, {13, 5}));
+    EXPECT_EQ(full_scroll.visible, RowCells(13, 18, 4));
+    EXPECT_EQ(full_scroll.prefetched, RowCells(0, 13, 4));
+    ASSERT_TRUE(ApplyTodayViewUpdate(&full_scroll, {12, 5}));
+    EXPECT_EQ(full_scroll.visible, RowCells(12, 17, 4));
+    std::set<uint64_t> rev_step = RowCells(0, 12, 4);
+    const std::set<uint64_t> tail = RowCells(17, 18, 4);
+    rev_step.insert(tail.begin(), tail.end());
+    EXPECT_EQ(full_scroll.prefetched, rev_step);
+    ASSERT_TRUE(ApplyTodayViewUpdate(&full_scroll, {0, 5}));
+    EXPECT_EQ(full_scroll.visible, RowCells(0, 5, 4));
+    EXPECT_EQ(full_scroll.prefetched, RowCells(5, 18, 4));
+
+    // Grid shrink clamps retained prefetch end to new gridRows.
+    full_scroll.grid_size = (10u << 16) | 4u;
+    ASSERT_TRUE(ApplyTodayViewUpdate(&full_scroll, {1, 5}));
+    EXPECT_EQ(full_scroll.visible, RowCells(1, 6, 4));
+    std::set<uint64_t> shrunk = RowCells(0, 1, 4);
+    const std::set<uint64_t> shrunk_below = RowCells(6, 10, 4);
+    shrunk.insert(shrunk_below.begin(), shrunk_below.end());
+    EXPECT_EQ(full_scroll.prefetched, shrunk);
 
     // Stopping scroll drops stock +1 lookahead row from visible to prefetched (visibleRowRange detects the change).
     ASSERT_TRUE(ApplyTodayViewUpdate(&state, {12, 5}));
@@ -683,7 +725,7 @@ TEST(XnuUiScaleSites24B119, TodayViewSeparatesTrueViewportVisibilityFromBoundedP
     EXPECT_TRUE(state.visible.empty());
     EXPECT_TRUE(state.prefetched.empty());
 
-    // Reopening after cleanupViews/hideAllIcons restores both viewport visibility and ahead prefetch.
+    // Reopening after cleanupViews/hideAllIcons starts fresh with bounded ahead prefetch only.
     state.HideAllIcons();
     ASSERT_TRUE(ApplyTodayViewUpdate(&state, {0, 4}));
     EXPECT_EQ(state.visible, RowCells(0, 4, 4));
@@ -694,7 +736,7 @@ TEST(XnuUiScaleSites24B119, TodayViewSeparatesTrueViewportVisibilityFromBoundedP
     small_grid.grid_size = (10u << 16) | 4u;
     ASSERT_TRUE(ApplyTodayViewUpdate(&small_grid, {8, 2}));
     EXPECT_EQ(small_grid.visible, RowCells(8, 10, 4));
-    EXPECT_EQ(small_grid.prefetched, RowCells(4, 8, 4));
+    EXPECT_EQ(small_grid.prefetched, RowCells(0, 8, 4));
 
     ASSERT_TRUE(ApplyTodayViewUpdate(&small_grid, {10, 4}));  // visLoc >= gridRows -> empty prefetch
     EXPECT_TRUE(small_grid.prefetched.empty());
@@ -702,6 +744,38 @@ TEST(XnuUiScaleSites24B119, TodayViewSeparatesTrueViewportVisibilityFromBoundedP
     small_grid.HideAllIcons();
     ASSERT_TRUE(ApplyTodayViewUpdate(&small_grid, {2, UINT64_MAX}));  // 64-bit wrap saturates outer_end to gridRows
     EXPECT_EQ(small_grid.prefetched, RowCells(0, 2, 4));
+}
+
+TEST(XnuUiScaleSites24B119, IconServicesDescriptorScaleTailCallsSanitizedScale)
+{
+    const switch_us_site *site = Named("IconServices integer sanitized descriptor scale");
+    ASSERT_NE(site, nullptr);
+    EXPECT_FALSE(site->every_scale);
+    EXPECT_EQ(site->slot, 5u);
+    ASSERT_EQ(site->edits, 1u);
+
+    const switch_us_edit &edit = site->edit[0];
+    EXPECT_EQ(edit.kind, SWITCH_US_FIXED);
+    EXPECT_EQ(AddressOf(*site, edit, 0), 0x1c24c32f0u);
+    ASSERT_EQ(edit.length, 24u);
+    ASSERT_EQ(edit.at, 12u);
+    ASSERT_EQ(edit.size, 4u);
+    EXPECT_EQ(Word(edit.stock + 12), 0xfd400c00u);  // ldr d0, [x0, #0x18]
+    EXPECT_EQ(Word(edit.stock + 16), 0xd65f03c0u);  // ret
+    EXPECT_EQ(Word(edit.patched) >> 26, 0x5u);      // b
+    EXPECT_EQ(BranchTarget(AddressOf(*site, edit, 12), Word(edit.patched)), 0x1c2512fa4u);
+
+    // -[ISImageDescriptor sanitizedScale] (0x1c2512fa4): clamp(ceil(scale), 1.0, 3.0).
+    auto sanitized = [](double s) {
+        return std::min(std::max(std::ceil(s), 1.0), 3.0);
+    };
+    EXPECT_DOUBLE_EQ(sanitized(0.0), 1.0);
+    EXPECT_DOUBLE_EQ(sanitized(1.0), 1.0);
+    EXPECT_DOUBLE_EQ(sanitized(1.25), 2.0);
+    EXPECT_DOUBLE_EQ(sanitized(1.6), 2.0);
+    EXPECT_DOUBLE_EQ(sanitized(2.0), 2.0);
+    EXPECT_DOUBLE_EQ(sanitized(3.0), 3.0);
+    EXPECT_DOUBLE_EQ(sanitized(4.0), 3.0);
 }
 
 TEST(XnuUiScaleSites24B119, ControlCenterModuleScaleSkipsEmptyBounds)
@@ -952,7 +1026,7 @@ TEST(XnuUiScaleSites24B119, TableReloadUsesEffectiveFocusAndKeepsItsResetAndDrag
     EXPECT_TRUE(site->every_scale);
     ASSERT_EQ(site->edits, 2u);
     EXPECT_EQ(site->slot, 3u);
-    EXPECT_EQ(switch_ui_scale_sites::TextSlots("../xnu-12377.121.6/osfmk/vm/vm_shared_region.c"), 5u);
+    EXPECT_EQ(switch_ui_scale_sites::TextSlots("../xnu-12377.121.6/osfmk/vm/vm_shared_region.c"), 6u);
     EXPECT_EQ(switch_ui_scale_sites::TextSlots("../xnu-10063.141.1/osfmk/vm/vm_shared_region.c"), 5u);
     const switch_us_edit &first = site->edit[0], &second = site->edit[1];
     EXPECT_EQ(AddressOf(*site, first, 0), 0x184c56508u);
