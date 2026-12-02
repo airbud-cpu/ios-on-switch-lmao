@@ -1376,7 +1376,7 @@ vm_page_free_queue_handle_wakeups_and_unlock(vmp_free_list_result_t vmpr)
  * with that too.
  */
 #endif /* HAS_MTE */
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 #define SWITCH_CONTIG64_PAGES        4u
 #define SWITCH_CONTIG64_MAX_BLOCKS   4096u
 #define SWITCH_CONTIG64_SPLIT_MARGIN 1024u
@@ -1534,7 +1534,7 @@ vm_page_free_queue_enter_list(vm_page_list_t list, vmp_release_options_t opts)
 		}
 #endif /* CONFIG_SECLUDED_MEMORY */
 
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 		if (class == VM_MEMORY_CLASS_REGULAR) {
 			if (opts & VMP_RELEASE_STARTUP) {
 				if (switch_contig64_startup_try_absorb(mem, pnum)) {
@@ -2430,7 +2430,7 @@ vm_page_bootstrap(
 	 */
 	vm_page_wire_count -= pmap_tag_storage_in_range_count();
 #endif
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 	vm_page_wire_count -= switch_vm_contig64_reserve_pages();
 #endif
 	vm_page_wire_count_initial = vm_page_wire_count;
@@ -2789,7 +2789,7 @@ pmap_startup(
 
 	vm_free_page_lock();
 
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 	switch_contig64_startup_init(npages);
 #endif
 
@@ -2852,7 +2852,7 @@ pmap_startup(
 		}
 	}
 
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 	switch_contig64_flush_startup_stage();
 #endif
 
@@ -3241,7 +3241,14 @@ vm_page_find_canonical(ppnum_t pnum)
 
 #endif /* XNU_VM_HAS_LINEAR_PAGES_ARRAY */
 
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
+static inline unsigned int
+switch_contig64_blocks_for_pages(unsigned int pages)
+{
+	return pages / SWITCH_CONTIG64_PAGES +
+	    ((pages % SWITCH_CONTIG64_PAGES) != 0u ? 1u : 0u);
+}
+
 static void
 switch_contig64_startup_init(uint32_t npages)
 {
@@ -3249,6 +3256,10 @@ switch_contig64_startup_init(uint32_t npages)
 	switch_contig64_blocks = 0;
 	switch_contig64_stage_cnt = 0;
 	switch_contig64_stage_base = 0;
+	if (PAGE_SHIFT != 14) {
+		switch_contig64_target_blocks = 0;
+		return;
+	}
 	unsigned int cap = npages / 32u;
 	if (cap > SWITCH_CONTIG64_MAX_BLOCKS) {
 		cap = SWITCH_CONTIG64_MAX_BLOCKS;
@@ -3321,11 +3332,11 @@ switch_contig64_try_coalesce_locked(vm_page_t mem, ppnum_t pnum)
 	}
 	const unsigned int self_slot = (unsigned int)(pnum & (SWITCH_CONTIG64_PAGES - 1u));
 	const ppnum_t base_pnum = pnum & ~(ppnum_t)(SWITCH_CONTIG64_PAGES - 1u);
-	if (mem < vm_pages + self_slot) {
+	if (mem < vm_page_get(self_slot)) {
 		return false;
 	}
 	vm_page_t m0 = mem - self_slot;
-	if ((m0 + (SWITCH_CONTIG64_PAGES - 1u)) >= vm_pages + vm_pages_count) {
+	if ((m0 + (SWITCH_CONTIG64_PAGES - 1u)) >= vm_page_get(vm_pages_count)) {
 		return false;
 	}
 	for (unsigned int k = 0; k < SWITCH_CONTIG64_PAGES; ++k) {
@@ -3354,6 +3365,7 @@ switch_contig64_try_coalesce_locked(vm_page_t mem, ppnum_t pnum)
 		if (k != self_slot) {
 			vm_page_free_queue_remove(VM_MEMORY_CLASS_REGULAR, mk, base_pnum + k, VM_PAGE_NOT_ON_Q);
 		}
+		mk->vmp_lopage = false;
 		mk->vmp_q_state = VM_PAGE_NOT_ON_Q;
 		VM_PAGE_ZERO_PAGEQ_ENTRY(mk);
 	}
@@ -3394,7 +3406,7 @@ switch_vm_contig64_reclaim(unsigned int target_free)
 	unsigned int reclaimed = 0;
 	if (switch_contig64_blocks > 0 && vm_page_free_count < target_free) {
 		unsigned int deficit = target_free - vm_page_free_count;
-		unsigned int need = (deficit + SWITCH_CONTIG64_PAGES - 1u) / SWITCH_CONTIG64_PAGES;
+		unsigned int need = switch_contig64_blocks_for_pages(deficit);
 		unsigned int before = switch_contig64_blocks;
 		switch_contig64_split_locked(need);
 		reclaimed = (before - switch_contig64_blocks) * SWITCH_CONTIG64_PAGES;
@@ -3476,7 +3488,7 @@ switch_vm_contig64_ctx_enter(switch_vm_contig64_saved_t *saved, vm_object_t obje
 {
 	saved->active = 0;
 	saved->slot = -1;
-	if (object == VM_OBJECT_NULL || !object->vo_contig_eligible) {
+	if (PAGE_SHIFT != 14 || object == VM_OBJECT_NULL || !object->vo_contig_eligible) {
 		return;
 	}
 	thread_t self = current_thread();
@@ -3559,6 +3571,7 @@ switch_contig64_note_miss(vm_object_t object, vm_object_offset_t offset)
 static vm_page_t
 switch_contig64_grab_for_thread(void)
 {
+	assert(PAGE_SHIFT == 14);
 	struct switch_contig64_ctx *ctx = switch_contig64_find_ctx(current_thread());
 	if (ctx == NULL || !ctx->has_pending) {
 		return VM_PAGE_NULL;
@@ -4408,7 +4421,7 @@ vm_page_lookup(vm_object_t object, vm_object_offset_t offset)
 #if DEBUG_VM_PAGE_LOOKUP
 		OSAddAtomic64(1, &vm_page_lookup_stats.vpl_empty_obj);
 #endif
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 		switch_contig64_note_miss(object, offset);
 #endif
 		return VM_PAGE_NULL;
@@ -4476,7 +4489,7 @@ vm_page_lookup(vm_object_t object, vm_object_offset_t offset)
 #if DEBUG_VM_PAGE_LOOKUP
 		OSAddAtomic64(1, &vm_page_lookup_stats.vpl_bucket_NULL);
 #endif
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 		switch_contig64_note_miss(object, offset);
 #endif
 		return VM_PAGE_NULL;
@@ -4549,7 +4562,7 @@ vm_page_lookup(vm_object_t object, vm_object_offset_t offset)
 
 		object->memq_hint = mem;
 	} else {
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 		switch_contig64_note_miss(object, offset);
 #endif
 	}
@@ -5566,7 +5579,7 @@ again:
 		return mem;
 	}
 
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 	if (__improbable(switch_contig64_blocks > 0 &&
 	    vm_page_free_count <= vm_page_free_target + SWITCH_CONTIG64_SPLIT_MARGIN)) {
 		unsigned int burst = SWITCH_CONTIG64_SPLIT_BURST;
@@ -5723,7 +5736,7 @@ vm_page_grab_options(vm_grab_options_t options)
 		options |= VM_PAGE_GRAB_VM_PRIV;
 	}
 
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 	if (__improbable((options & (VM_PAGE_GRAB_Q_LOCK_HELD | VM_PAGE_GRAB_PRIME)) == 0 &&
 #if HAS_MTE
 	    (options & VM_PAGE_GRAB_MTE) == 0 &&
@@ -5979,7 +5992,7 @@ vm_page_wait(int interruptible)
 
 	vm_free_page_lock_spin();
 
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 	if (__improbable(switch_contig64_blocks > 0 &&
 	    vm_page_free_count < vm_page_free_target)) {
 		unsigned int need = (vm_page_free_target - vm_page_free_count + SWITCH_CONTIG64_PAGES - 1u) / SWITCH_CONTIG64_PAGES;
@@ -8403,7 +8416,7 @@ full_scan_again:
 	vm_page_lock_queues();
 	vm_free_page_lock();
 
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 	if (switch_contig64_blocks > 0) {
 		unsigned int want = vm_page_free_target + SWITCH_CONTIG64_SPLIT_MARGIN;
 		if (vm_page_free_reserved + contig_pages > want) {
@@ -9178,8 +9191,8 @@ vm_page_alloc_list(vm_size_t page_count, kma_flags_t flags, vm_page_t *list)
 	vm_page_t       mem;
 	kern_return_t   kr = KERN_SUCCESS;
 	int             page_grab_count = 0;
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
-	const bool      switch_contig64_bulk = (page_count >= SWITCH_CONTIG64_PAGES);
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
+	const bool      switch_contig64_bulk = (PAGE_SHIFT == 14 && page_count >= SWITCH_CONTIG64_PAGES);
 
 	if (switch_contig64_bulk) {
 		os_atomic_inc(&switch_contig64_bulk_alloc, relaxed);
@@ -9221,7 +9234,7 @@ vm_page_alloc_list(vm_size_t page_count, kma_flags_t flags, vm_page_t *list)
 				break;
 			}
 
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 			if (!(flags & KMA_LOMEM) && switch_vm_contig64_reclaim(~0u) > 0) {
 				continue;
 			}
@@ -9261,7 +9274,7 @@ vm_page_alloc_list(vm_size_t page_count, kma_flags_t flags, vm_page_t *list)
 	}
 
 out:
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 	if (switch_contig64_bulk) {
 		os_atomic_dec(&switch_contig64_bulk_alloc, relaxed);
 	}

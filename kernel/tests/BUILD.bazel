@@ -2704,3 +2704,60 @@ host_test(
         "//kernel/xnu-12377.121.6/osfmk:kern/switch_boot_band.c",
     ],
 )
+
+[genrule(
+    name = "vm_contig64_mark_" + version,
+    srcs = ["//kernel/xnu-" + xnu + "/osfmk:vm/vm_shared_region.c"],
+    outs = ["vm_contig64_mark_" + version + ".h"],
+    cmd = """awk '
+        /^switch_sr_mark_contig_object\\(/ { on = 1; print "static inline void" }
+        on { print }
+        on && /^}$$/ { done = 1; exit }
+        END { if (!done) exit 1 }
+    ' $< > $@""",
+) for version, xnu in [
+    ("17", "10063.141.1"),
+    ("27", "12377.121.6"),
+]]
+
+[genrule(
+    name = "vm_contig64_blocks_" + version,
+    srcs = ["//kernel/xnu-" + xnu + "/osfmk:vm/vm_resident.c"],
+    outs = ["vm_contig64_blocks_" + version + ".h"],
+    cmd = """awk '
+        /^switch_contig64_blocks_for_pages\\(/ { on = 1; print "static inline unsigned int" }
+        on { print }
+        on && /^}$$/ { done = 1; exit }
+        END { if (!done) exit 1 }
+    ' $< > $@""",
+) for version, xnu in [
+    ("17", "10063.141.1"),
+    ("27", "12377.121.6"),
+]]
+
+host_test(
+    name = "switch_vm_contig64_test",
+    srcs = [
+        "switch/pmap_hint.h",
+        "switch_vm_contig64_test.cpp",
+        ":vm_contig64_blocks_17",
+        ":vm_contig64_blocks_27",
+        ":vm_contig64_mark_17",
+        ":vm_contig64_mark_27",
+    ],
+    data = [
+        "//kernel/xnu-10063.141.1/osfmk:mach/arm/vm_param.h",
+        "//kernel/xnu-10063.141.1/osfmk:vm/vm_fault.c",
+        "//kernel/xnu-10063.141.1/osfmk:vm/vm_page.h",
+        "//kernel/xnu-10063.141.1/osfmk:vm/vm_pageout.c",
+        "//kernel/xnu-10063.141.1/osfmk:vm/vm_resident.c",
+        "//kernel/xnu-10063.141.1/osfmk:vm/vm_shared_region.c",
+        "//kernel/xnu-12377.121.6/osfmk:mach/arm/vm_param.h",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_fault.c",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_page.h",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_pageout.c",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_resident.c",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_shared_region.c",
+    ],
+    includes = ["."],
+)

@@ -909,7 +909,7 @@ vm_init_before_launchd()
 }
 
 
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 #define SWITCH_CONTIG64_PAGES        4u
 #define SWITCH_CONTIG64_MAX_BLOCKS   4096u
 #define SWITCH_CONTIG64_SPLIT_MARGIN 1024u
@@ -1251,7 +1251,7 @@ vm_page_bootstrap(
 #if CONFIG_SECLUDED_MEMORY
 	vm_page_wire_count -= vm_page_secluded_count;
 #endif
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 	vm_page_wire_count -= switch_vm_contig64_reserve_pages();
 #endif
 	vm_page_wire_count_initial = vm_page_wire_count;
@@ -1594,7 +1594,7 @@ pmap_startup(
 
 	vm_delayed_count = 0;
 
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 	switch_contig64_startup_init(npages);
 #endif
 	absolutetime_to_nanoseconds(mach_absolute_time(), &start_ns);
@@ -1649,7 +1649,7 @@ pmap_startup(
 			}
 		} while (i != 0);
 	}
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 	switch_contig64_flush_startup_stage();
 #endif
 
@@ -1750,7 +1750,14 @@ vm_page_module_init(void)
 }
 STARTUP(ZALLOC, STARTUP_RANK_SECOND, vm_page_module_init);
 
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
+static inline unsigned int
+switch_contig64_blocks_for_pages(unsigned int pages)
+{
+	return pages / SWITCH_CONTIG64_PAGES +
+	    ((pages % SWITCH_CONTIG64_PAGES) != 0u ? 1u : 0u);
+}
+
 static void
 switch_contig64_startup_init(unsigned int npages)
 {
@@ -1758,6 +1765,10 @@ switch_contig64_startup_init(unsigned int npages)
 	switch_contig64_blocks = 0;
 	switch_contig64_stage_cnt = 0;
 	switch_contig64_stage_base = 0;
+	if (PAGE_SHIFT != 14) {
+		switch_contig64_target_blocks = 0;
+		return;
+	}
 	unsigned int cap = npages / 32u;
 	if (cap > SWITCH_CONTIG64_MAX_BLOCKS) {
 		cap = SWITCH_CONTIG64_MAX_BLOCKS;
@@ -1916,7 +1927,7 @@ switch_vm_contig64_reclaim(unsigned int target_free)
 	unsigned int reclaimed = 0;
 	if (switch_contig64_blocks > 0 && vm_page_free_count < target_free) {
 		unsigned int deficit = target_free - vm_page_free_count;
-		unsigned int need = (deficit + SWITCH_CONTIG64_PAGES - 1u) / SWITCH_CONTIG64_PAGES;
+		unsigned int need = switch_contig64_blocks_for_pages(deficit);
 		unsigned int before = switch_contig64_blocks;
 		switch_contig64_split_locked(need);
 		reclaimed = (before - switch_contig64_blocks) * SWITCH_CONTIG64_PAGES;
@@ -1998,7 +2009,7 @@ switch_vm_contig64_ctx_enter(switch_vm_contig64_saved_t *saved, vm_object_t obje
 {
 	saved->active = 0;
 	saved->slot = -1;
-	if (object == VM_OBJECT_NULL || !object->vo_contig_eligible) {
+	if (PAGE_SHIFT != 14 || object == VM_OBJECT_NULL || !object->vo_contig_eligible) {
 		return;
 	}
 	thread_t self = current_thread();
@@ -2081,6 +2092,7 @@ switch_contig64_note_miss(vm_object_t object, vm_object_offset_t offset)
 static vm_page_t
 switch_contig64_grab_for_thread(void)
 {
+	assert(PAGE_SHIFT == 14);
 	struct switch_contig64_ctx *ctx = switch_contig64_find_ctx(current_thread());
 	if (ctx == NULL || !ctx->has_pending) {
 		return VM_PAGE_NULL;
@@ -2817,7 +2829,7 @@ vm_page_lookup(
 #if DEBUG_VM_PAGE_LOOKUP
 		OSAddAtomic64(1, &vm_page_lookup_stats.vpl_empty_obj);
 #endif
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 		switch_contig64_note_miss(object, offset);
 #endif
 		return VM_PAGE_NULL;
@@ -2885,7 +2897,7 @@ vm_page_lookup(
 #if DEBUG_VM_PAGE_LOOKUP
 		OSAddAtomic64(1, &vm_page_lookup_stats.vpl_bucket_NULL);
 #endif
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 		switch_contig64_note_miss(object, offset);
 #endif
 		return VM_PAGE_NULL;
@@ -2958,7 +2970,7 @@ vm_page_lookup(
 
 		object->memq_hint = mem;
 	} else {
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 		switch_contig64_note_miss(object, offset);
 #endif
 	}
@@ -3629,7 +3641,7 @@ vm_page_grab_options(
 {
 	vm_page_t       mem;
 
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 	if (__improbable((grab_options & VM_PAGE_GRAB_Q_LOCK_HELD) == 0 &&
 	    os_atomic_load(&switch_contig64_active_threads, relaxed) != 0)) {
 		mem = switch_contig64_grab_for_thread();
@@ -3740,7 +3752,7 @@ restart:
 
 	vm_free_page_lock_spin();
 
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 	if (__improbable(switch_contig64_blocks > 0 &&
 	    vm_page_free_count <= vm_page_free_target + SWITCH_CONTIG64_SPLIT_MARGIN)) {
 		unsigned int burst = SWITCH_CONTIG64_SPLIT_BURST;
@@ -4287,7 +4299,7 @@ vm_page_release(
 #endif /* CONFIG_SECLUDED_MEMORY */
 	} else {
 		mem->vmp_lopage = FALSE;
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 		if (vm_page_free_wanted == 0 && vm_page_free_wanted_privileged == 0 &&
 		    switch_contig64_try_coalesce_locked(mem, VM_PAGE_GET_PHYS_PAGE(mem))) {
 			goto switch_contig64_released;
@@ -4337,7 +4349,7 @@ vm_page_release(
 			vm_page_free_wanted--;
 			need_wakeup = 1;
 		}
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 switch_contig64_released:
 		;
 #endif
@@ -4402,7 +4414,7 @@ vm_page_release_startup(
 #endif /* CONFIG_SECLUDED_MEMORY */
 	} else {
 		mem->vmp_lopage = FALSE;
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 		if (switch_contig64_startup_try_absorb(mem, VM_PAGE_GET_PHYS_PAGE(mem))) {
 			return;
 		}
@@ -4451,7 +4463,7 @@ vm_page_wait(
 
 	vm_free_page_lock_spin();
 
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 	if (__improbable(switch_contig64_blocks > 0 &&
 	    vm_page_free_count < vm_page_free_target)) {
 		unsigned int need = (vm_page_free_target - vm_page_free_count + SWITCH_CONTIG64_PAGES - 1u) / SWITCH_CONTIG64_PAGES;
@@ -4942,7 +4954,7 @@ vm_page_free_list(
 				assert(mem->vmp_busy);
 				assert(!mem->vmp_realtime);
 				mem->vmp_lopage = FALSE;
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 				if (vm_page_free_wanted == 0 && vm_page_free_wanted_privileged == 0 &&
 				    switch_contig64_try_coalesce_locked(mem, VM_PAGE_GET_PHYS_PAGE(mem))) {
 					mem = nxt;
@@ -6526,7 +6538,7 @@ full_scan_again:
 	vm_page_lock_queues();
 	vm_free_page_lock();
 
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 	if (switch_contig64_blocks > 0) {
 		unsigned int want = vm_page_free_target + SWITCH_CONTIG64_SPLIT_MARGIN;
 		if (vm_page_free_reserved + contig_pages > want) {
@@ -7447,8 +7459,8 @@ vm_page_alloc_list(
 #if DEVELOPMENT || DEBUG
 	task_t          task;
 #endif /* DEVELOPMENT || DEBUG */
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
-	const bool      switch_contig64_bulk = (page_count >= SWITCH_CONTIG64_PAGES);
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
+	const bool      switch_contig64_bulk = (PAGE_SHIFT == 14 && page_count >= SWITCH_CONTIG64_PAGES);
 
 	if (switch_contig64_bulk) {
 		os_atomic_inc(&switch_contig64_bulk_alloc, relaxed);
@@ -7473,7 +7485,7 @@ vm_page_alloc_list(
 				break;
 			}
 
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 			if (!(flags & KMA_LOMEM) && switch_vm_contig64_reclaim(~0u) > 0) {
 				continue;
 			}
@@ -7513,7 +7525,7 @@ vm_page_alloc_list(
 	}
 
 out:
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 	if (switch_contig64_bulk) {
 		os_atomic_dec(&switch_contig64_bulk_alloc, relaxed);
 	}

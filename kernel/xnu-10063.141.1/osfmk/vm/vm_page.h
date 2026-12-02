@@ -1656,7 +1656,7 @@ extern wait_result_t    vm_page_sleep(
 
 extern void vm_pressure_response(void);
 
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 extern unsigned int     switch_vm_contig64_reserve_pages(void);
 extern unsigned int     switch_vm_contig64_reclaim(unsigned int target_free);
 #define SWITCH_VM_CONTIG64_RESERVE_PAGES()      switch_vm_contig64_reserve_pages()

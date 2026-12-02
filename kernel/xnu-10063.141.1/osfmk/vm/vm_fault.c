@@ -1843,8 +1843,8 @@ vm_fault_page(
 			bool contig64_active = false;
 			bool contig64_boost_cluster = false;
 			vm_size_t contig64_orig_cluster_size = 0;
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
-			if (object->vo_contig_eligible && !data_already_requested && object->paging_offset == 0) {
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
+			if (PAGE_SHIFT == 14 && object->vo_contig_eligible && !data_already_requested && object->paging_offset == 0) {
 				contig64_active = true;
 				uint64_t block_off = 0;
 				if (switch_vm_contig_block_start(vm_object_trunc_page(offset), object->vo_contig_phase,
