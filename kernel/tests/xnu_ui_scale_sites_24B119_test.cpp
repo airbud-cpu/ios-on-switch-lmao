@@ -1182,6 +1182,7 @@ TEST(XnuUiScaleSites24B119, CoreUiAndSecureSlotCeilingScaleConversions)
         uint32_t stock_insn;
         uint32_t patched_insn;
     };
+
     const Case cases[] = {
         {"CoreUI PDF vector image row bytes and mutable asset scale", 1, 0x1bc064dd8u, 0x1e780002u, 0x1e680002u},
         {"CoreUI PDF vector image row bytes and mutable asset scale", 2, 0x1bc065138u, 0x1e790008u, 0x1e690008u},
@@ -1206,7 +1207,9 @@ TEST(XnuUiScaleSites24B119, CoreUiAndSecureSlotCeilingScaleConversions)
         EXPECT_EQ(c.stock_insn & 0xffe0ffffu, c.patched_insn & 0xffe0ffffu);
     }
 
-    auto ceil_scale = [](double scale) { return static_cast<int>(std::ceil(scale)); };
+    auto ceil_scale = [](double scale) {
+        return static_cast<int>(std::ceil(scale));
+    };
     EXPECT_EQ(ceil_scale(0.0), 0);
     EXPECT_EQ(ceil_scale(1.0), 1);
     EXPECT_EQ(ceil_scale(1.25), 2);
