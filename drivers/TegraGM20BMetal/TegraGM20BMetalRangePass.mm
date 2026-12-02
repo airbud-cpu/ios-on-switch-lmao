@@ -9,14 +9,131 @@
 #import "TegraGM20BMetalRotated.h"
 #import "TegraGM20BMetalSplitPlan.h"
 #import "TegraGM20BMetalTargetViews.h"
+#include "attachment_lifetime.h"
 #include "clear.h"
 #include "format_standin.h"
 #include "plain_rows.h"
 #include "planar_target.h"
+#include "shader_test_push.h"
 #include "xr_pools.h"
 
 #include <algorithm>
 #include <iterator>
+
+namespace {
+
+__attribute__((objc_externally_retained)) gm20b::PassMemorylessHints
+passMemorylessHints(SwitchMetalCommandBuffer *cb, size_t begin, size_t end, size_t limit, bool own,
+                    uint8_t candidateColors, bool candidateZeta)
+{
+    if (!candidateColors && !candidateZeta)
+        return {};
+    uint8_t touchedColors = 0;
+    bool touchedZeta = false;
+    bool conservativeAll = false;
+    const auto inspectPipeline = [&](const gm20b::Pipeline *pl) {
+        if (!pl)
+            return;
+        touchedColors |= uint8_t(pl->writeBits | pl->readBits | pl->fetchBits | pl->storageBits | pl->storageWriteBits);
+        if (pl->freeForm.rung != gm20b::FetchNone && pl->freeForm.colour < 8)
+            touchedColors |= uint8_t(1u << pl->freeForm.colour);
+        if (pl->fragmentDepth)
+            touchedZeta = true;
+        if (pl->rec &&
+            (pl->rec->storageTests || pl->rec->shaderTests.flags || gm20b::shadowStencil(pl->rec->shaderTests)))
+            touchedZeta = true;
+    };
+    const auto inspectState = [&](const gm20b::RasterState &state) {
+        if (conservativeAll)
+            return;
+        gm20b::Pipeline *native = nativeOf(state);
+        if (!native) {
+            if (state.pipeline)
+                conservativeAll = true;
+            return;
+        }
+        inspectPipeline(native);
+        inspectPipeline(native->barrierTwin);
+        inspectPipeline(native->blendTwin);
+        inspectPipeline(native->fetchFree);
+        inspectPipeline(native->strideTwin);
+        inspectPipeline(native->turnedTwin);
+        if (candidateZeta && !touchedZeta && (state.set & gm20b::RasterState::DepthStencil) && state.depthStencil) {
+            __unsafe_unretained SwitchMetalDepthStencil *depth = (__bridge SwitchMetalDepthStencil *)state.depthStencil;
+            const gm20b::DepthStencilDesc &d = depth->_raw.desc();
+            if (d.depthWrite || gm20b::testsHiddenZeta(d))
+                touchedZeta = true;
+        }
+    };
+    for (size_t cur = begin; cur < end && !conservativeAll;) {
+        const Op op = own ? cb->_plan.ownOperation(cur).op : cb->_plan.operation(cur).op;
+        if (op != OpRender)
+            return {};
+        const auto &curHeader = own ? cb->_plan.ownBegin(cur) : cb->_plan.begin(cur);
+        if (curHeader.end <= cur || curHeader.end > limit)
+            return {};
+        const SwitchMetalPass &curPass = own ? cb->_passes.own(curHeader.pass) : cb->_passes[curHeader.pass];
+        for (uint8_t m = candidateColors; m; m &= uint8_t(m - 1)) {
+            const uint32_t j = uint32_t(__builtin_ctz(m));
+            const SwitchMetalPass::Color &a = curPass.color[j];
+            if (a.texture && (a.load == MTLLoadActionLoad || a.store != MTLStoreActionDontCare || a.resolve != nil))
+                touchedColors |= uint8_t(1u << j);
+        }
+        if (candidateZeta && ((curPass.zeta[0].texture && (curPass.depthLoad == MTLLoadActionLoad ||
+                                                           curPass.zeta[0].store != MTLStoreActionDontCare)) ||
+                              (curPass.zeta[1].texture && (curPass.stencilLoad == MTLLoadActionLoad ||
+                                                           curPass.zeta[1].store != MTLStoreActionDontCare)) ||
+                              curPass.depthResolve != nil || curPass.stencilResolve != nil ||
+                              curPass.shaderTestsDepth || curPass.testsStencil || curPass.testsHiddenZeta))
+            touchedZeta = true;
+        if (!curHeader.hasZeroDraw) {
+            const void *lastPipe = nullptr, *lastNative = nullptr, *lastVar = nullptr, *lastDs = nullptr;
+            uint32_t lastDsSet = 0;
+            bool haveLast = false;
+            cb->_plan.forEachRasterGroup(
+                cur,
+                [&](const gm20b::RasterState &state, uint32_t) {
+                    const uint32_t dsSet = state.set & gm20b::RasterState::DepthStencil;
+                    if (haveLast && state.pipeline == lastPipe && state.nativePipeline == lastNative &&
+                        state.nativeVariant == lastVar && state.depthStencil == lastDs && dsSet == lastDsSet)
+                        return;
+                    lastPipe = state.pipeline;
+                    lastNative = state.nativePipeline;
+                    lastVar = state.nativeVariant;
+                    lastDs = state.depthStencil;
+                    lastDsSet = dsSet;
+                    haveLast = true;
+                    inspectState(state);
+                },
+                own);
+        } else {
+            for (size_t k = cur + 1; k < curHeader.end && !conservativeAll; ++k) {
+                const SwitchMetalPlanOperation &subOp = own ? cb->_plan.ownOperation(k) : cb->_plan.operation(k);
+                if (subOp.op == OpExecuteCommands) {
+                    conservativeAll = true;
+                    break;
+                }
+                if (!isPlanDraw(subOp.op))
+                    continue;
+                const SwitchMetalPlanDraw &draw = cb->_plan.drawAt(subOp.payload, own);
+                const gm20b::RenderStateRef &ref =
+                    own ? cb->_plan.renderStates.own(draw.state) : cb->_plan.renderStates[draw.state];
+                const gm20b::RasterState &raster =
+                    own ? cb->_plan.raster.own(ref.raster) : cb->_plan.raster[ref.raster];
+                inspectState(raster);
+            }
+        }
+        cur = curHeader.end;
+    }
+    if (conservativeAll)
+        return {};
+    gm20b::PassMemorylessHints out;
+    out.untouchedColorMask = uint8_t(candidateColors & ~touchedColors);
+    out.untouchedZeta = candidateZeta && !touchedZeta;
+    return out;
+}
+
+}  // namespace
 
 // A planar render target's stand-in passes (planar_target.h), the frontend's: the planes' codes into the stand-in before a
 // pass that loads it (its code image from the planes first, the copy engine's remaps), the stand-in into the planes after one
@@ -193,6 +310,7 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
         testsStencil |= subPass.testsStencil;
     }
     const size_t fuseLimit = whole_ ? to_ : std::min(to_, ended_);
+    size_t fusedEnd = sub;
     {
         bool checkedStartGrouped = false;
         bool havePrevFusion = false;
@@ -252,6 +370,7 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
             prevBegin = next;
             prevFusion = nextFusion;
             next = nextEnd;
+            fusedEnd = nextEnd;
         }
     }
     bool hasRotated = false, mayOverlap = false, hasTexelRows = false;
@@ -485,6 +604,22 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
             texelRowsTargets(pass);
     }
     p.metalDraws = true;
+    uint8_t candidateColors = 0;
+    for (uint32_t j = 0; j < p.count && j < 8; ++j)
+        if (const gm20b::Texture *t = p.color[j].texture;
+            t && t->memoryless && p.color[j].load != gm20b::ColorAttachment::Load && !p.color[j].store &&
+            !((p.storageMask | p.arrayedStorageMask) >> j & 1))
+            candidateColors |= uint8_t(1u << j);
+    for (const auto &r : resolves_)
+        candidateColors &= uint8_t(~(1u << r.attachment));
+    for (const auto &ft : formatTargets_)
+        candidateColors &= uint8_t(~(1u << ft.second));
+    const bool candidateZeta = p.depthStencil.texture && p.depthStencil.texture->memoryless && !p.separate.stencil &&
+                               !p.depthStencil.loaded && !p.depthStencil.stored && !p.depthStencil.resolved &&
+                               !p.hiddenZeta && !shaderTestsDepth && !testsStencil;
+    const gm20b::PassMemorylessHints hints =
+        passMemorylessHints(cb, at, fusedEnd, fuseLimit, own, candidateColors, candidateZeta);
+    gm20b::ScopedPassMemorylessHints memorylessHints(hints);
     // the recording failed every pass Metal's validation stops (TegraGM20BMetalPassErrors.h): render() refuses the rest for
     // want of memory alone
     if (!(re_ = rc->render(p, why_))) {

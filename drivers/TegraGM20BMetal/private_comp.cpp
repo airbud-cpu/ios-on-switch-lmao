@@ -32,7 +32,7 @@ void copyImages(BlitEncoder &b, const Texture &from, const Texture &to)
 
 bool Device::compAvailableLocked(uint64_t bytes, uint32_t kind, uint64_t align) const
 {
-    if (bytes <= compChunkMaxAlloc() && compPool_.fits(kind, bytes, align))
+    if (compPool_.fits(kind, bytes, align))
         return true;
     const uint64_t need = compBytes(bytes);
     return std::any_of(comp_.ready.begin(), comp_.ready.end(), [&](const CompBo &r) {
@@ -79,6 +79,13 @@ bool Device::takeCompressed(uint64_t bytes, uint32_t kind, PrivateComp &out, uin
         if (preferPool) {
             compAskChunk(kind, chunkBytes);
             return false;
+        }
+    } else if (compPool_.hasKind(kind)) {
+        CompSpan span;
+        if (compPool_.alloc(kind, bytes, align, span)) {
+            out.span = span;
+            out.kind = kind;
+            return true;
         }
     }
     // its own whole comptag lines: a private texture's memory is its alone and never grows, as a backing's class does
@@ -178,17 +185,9 @@ bool Device::createHeapCompressedTexture(const TextureAsk &ask, uint32_t kind, T
         delete chain;
         return false;
     }
-    if (ask.kind == TextureAsk::Zeta) {
-        t.va = comp.va();
-        t.storage = {t.va, bytes, false};
-        t.comptags = true;
-        compZeta_[t.va] = comp;
-        privateMade_.store(privateMade_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-    } else {
-        TextureAsk noted = ask;
-        noted.compressKind = kind;
-        noteCompressed(noted, comp, bytes, t);
-    }
+    TextureAsk noted = ask;
+    noted.compressKind = kind;
+    noteCompressed(noted, comp, bytes, t);
     if (chain) {
         const FormatInfo *f = formatInfo(ask.format);
         chain->va = t.va;
@@ -222,7 +221,10 @@ bool Device::createCompressedZeta(uint64_t bytes, uint32_t kind, Texture &t)
     t.va = bo.va();
     t.storage = {bo.va(), bytes, false};
     t.comptags = true;
-    compZeta_[bo.va()] = bo;
+    {
+        std::lock_guard<gm20b::UnfairMutex> pl(privateCompLock_);
+        privateComp_[&t] = bo;
+    }
     writeTic(t);
     SWITCH_METAL_DIAGNOSTIC(t.heldBytes = bytes);
     SWITCH_METAL_DIAGNOSTIC(stats.textureBytes += bytes);
@@ -242,6 +244,8 @@ void Device::freeCompressedZeta(uint64_t va, DeferredFrees &deferred)
 
 bool Device::privateCompressed(const Texture &t)
 {
+    if (t.zeta)
+        return false;
     std::lock_guard<gm20b::UnfairMutex> l(privateCompLock_);
     return privateComp_.find(&t) != privateComp_.end();
 }
@@ -290,9 +294,11 @@ void Device::releasePrivateCompressed(const Texture &t, DeferredFrees &deferred)
 
 void Device::compRelease(PrivateComp comp, DeferredFrees &deferred)
 {
-    if (comp.span.valid()) {
+    if (comp.aliased || comp.span.valid()) {
         uint32_t emptyChunk = UINT32_MAX;
-        if (!compPool_.release(comp.span, commits(), compClock(), &emptyChunk))
+        const bool ok = comp.aliased ? compPool_.releaseAlias(comp.span.chunk, commits(), compClock(), &emptyChunk)
+                                     : compPool_.release(comp.span, commits(), compClock(), &emptyChunk);
+        if (!ok)
             return;
         if (emptyChunk != UINT32_MAX && !comp_.refused.empty()) {
             Bo detached;
@@ -308,11 +314,12 @@ void Device::compRelease(PrivateComp comp, DeferredFrees &deferred)
                 compPool_.addChunk(detached, detachedKind, commits(), compClock());
             }
         }
-        for (const auto &[texture, w] : privateWants_)
-            if (w.kind == comp.kind && compPool_.fits(comp.kind, w.bytes)) {
-                privateMoveDue_.store(true, std::memory_order_relaxed);
-                break;
-            }
+        if (!comp.aliased)
+            for (const auto &[texture, w] : privateWants_)
+                if (w.kind == comp.kind && compPool_.fits(comp.kind, w.bytes)) {
+                    privateMoveDue_.store(true, std::memory_order_relaxed);
+                    break;
+                }
         if (!stopping_) {
             compRearm_ = true;
             compStart();
@@ -345,8 +352,8 @@ void Device::compGaveBack(const CompWant *keepRefused)
         for (const auto &[texture, w] : privateWants_) {
             if (!w.views.empty())
                 continue;
-            const bool useChunk = (role_ == Role::RenderServer || compPool_.hasKind(w.kind)) &&
-                                  w.bytes <= maxPooled && w.bytes <= chunkBytes;
+            const bool useChunk = (role_ == Role::RenderServer || compPool_.hasKind(w.kind)) && w.bytes <= maxPooled &&
+                                  w.bytes <= chunkBytes;
             const CompWant ask =
                 useChunk ? CompWant{compBytes(chunkBytes), w.kind, true} : CompWant{compBytes(w.bytes), w.kind, false};
             if (keepRefused && (ask == *keepRefused || ask.bytes >= keepRefused->bytes))
@@ -542,8 +549,8 @@ bool Device::compressedFromPlain(Texture &t)
         moved.zeta = owned->second.first;
         moved.span = owned->second.second;
         ownedZeta_.erase(owned);
-        compZeta_[compVa] = taken;
-    } else {
+    }
+    {
         std::lock_guard<gm20b::UnfairMutex> pl(privateCompLock_);
         privateComp_[&t] = taken;
     }

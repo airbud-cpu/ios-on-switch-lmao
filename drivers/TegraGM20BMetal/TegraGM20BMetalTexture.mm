@@ -288,7 +288,7 @@ void traceSurfaceImage(SwitchMetalTexture *t, const char *what, uint32_t seed)
     if (!_heap || _aliasable)
         return;
     _aliasable = true;
-    if (_raw.arena)
+    if (gRM && _gm20bOk && (_raw.arena || _raw.comptags))
         gRM->raw->makeArenaAliasable(_raw);
     _heap->_used.fetch_sub(_heapBytes, std::memory_order_relaxed);
     _heapBytes = 0;

@@ -112,6 +112,7 @@ struct PrivateComp {
     Bo bo;
     CompSpan span;
     uint32_t kind = 0;
+    bool aliased = false;
 
     uint64_t va() const
     {

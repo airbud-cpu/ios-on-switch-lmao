@@ -5,6 +5,7 @@
 // (clear_box.h).
 #include "device_private_comp.h"
 #include "../record.h"
+#include "../tiled_cache.h"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -469,12 +470,421 @@ TEST(DeviceRenderServerComp, PrewarmsC32AndC64ChunksForFirstFrameSuballocation)
     EXPECT_EQ(a.va & ~(gm20b::kCompTileAlign - 1), a.va);
     EXPECT_EQ(b.va & ~(gm20b::kCompTileAlign - 1), b.va);
     EXPECT_EQ(fp16.va & ~(gm20b::kCompTileAlign - 1), fp16.va);
-    EXPECT_EQ(kernel_model::model.nextHandle, handlesAfterOpen) << "first-frame targets sub-allocate with zero BoAllocs";
+    EXPECT_EQ(kernel_model::model.nextHandle, handlesAfterOpen)
+        << "first-frame targets sub-allocate with zero BoAllocs";
 
     dev.destroyTexture(a);
     dev.destroyTexture(b);
     dev.destroyTexture(fp16);
     EXPECT_EQ(kernel_model::model.freed.size(), freedAfterOpen) << "sub-allocated spans return to the pool chunk";
+}
+
+TEST_F(DevicePrivateComp, HeapCompressedTextureMakeAliasableReusesSpanAndRespectsShortageLease)
+{
+    gm20b::TextureAsk ask;
+    ask.kind = gm20b::TextureAsk::Plain;
+    ask.width = 256;
+    ask.height = 256;
+    ask.format = kBGRA8;
+    ask.tiled = true;
+
+    gm20b::Texture probe;
+    ASSERT_FALSE(dev.createHeapCompressedTexture(ask, gm20b::kCompKindC32, probe));
+    settle();
+    ASSERT_GT(gm20b::DeviceHarness::compPoolChunks(dev, gm20b::kCompKindC32), 0u);
+
+    gm20b::Texture t0;
+    ASSERT_TRUE(dev.createHeapCompressedTexture(ask, gm20b::kCompKindC32, t0));
+    ASSERT_TRUE(t0.comptags);
+    ASSERT_FALSE(t0.arena);
+    const uint64_t va0 = t0.va;
+    const uint64_t handlesBeforeAlias = kernel_model::model.nextHandle;
+
+    dev.makeArenaAliasable(t0);
+    dev.makeArenaAliasable(t0);
+
+    gm20b::Texture t1;
+    ASSERT_TRUE(dev.createHeapCompressedTexture(ask, gm20b::kCompKindC32, t1));
+    EXPECT_TRUE(t1.comptags);
+    EXPECT_EQ(t1.va, va0);
+    EXPECT_EQ(kernel_model::model.nextHandle, handlesBeforeAlias) << "zero new BoAllocs on aliased reuse";
+
+    const uint64_t refusedBefore = dev.stats.compFailed.load();
+    kernel_model::model.refuseAllocCount = 1;
+    gm20b::Texture larger;
+    ASSERT_FALSE(dev.createCompressedTexture(2 * kW, kH, kBGRA8, gm20b::kCompKindC32, larger));
+    settle();
+    ASSERT_GT(dev.stats.compFailed.load(), refusedBefore);
+
+    const size_t freedWhileAliased = kernel_model::model.freed.size();
+    dev.destroyTexture(t1);
+    EXPECT_EQ(kernel_model::model.freed.size(), freedWhileAliased)
+        << "chunk stays mapped while aliased t0 is still alive";
+
+    dev.destroyTexture(t0);
+    EXPECT_GT(kernel_model::model.freed.size(), freedWhileAliased)
+        << "dropping t0 releases the alias lease and frees the chunk for the shortage";
+}
+
+TEST_F(DevicePrivateComp, HeapCompressedZetaMakeAliasableReusesSpanWithoutVaCollision)
+{
+    constexpr uint32_t kDepth32F = 252;
+    gm20b::TextureAsk ask;
+    ask.kind = gm20b::TextureAsk::Zeta;
+    ask.width = 256;
+    ask.height = 256;
+    ask.format = kDepth32F;
+    ask.levels = 1;
+    ask.layers = 1;
+    ask.samples = 1;
+
+    gm20b::Texture warm;
+    ASSERT_FALSE(dev.createHeapCompressedTexture(ask, gm20b::kCompKindZF32, warm));
+    settle();
+    ASSERT_GT(gm20b::DeviceHarness::compPoolChunks(dev, gm20b::kCompKindZF32), 0u);
+
+    gm20b::Texture z0;
+    ASSERT_TRUE(dev.createHeapCompressedTexture(ask, gm20b::kCompKindZF32, z0));
+    ASSERT_TRUE(z0.comptags);
+    ASSERT_TRUE(z0.zeta);
+    const uint64_t va0 = z0.va;
+    const uint64_t handlesBefore = kernel_model::model.nextHandle;
+
+    dev.makeArenaAliasable(z0);
+    gm20b::Texture z1;
+    ASSERT_TRUE(dev.createOwnedZeta(256, 256, kDepth32F, 1, true, z1));
+    EXPECT_TRUE(z1.comptags);
+    EXPECT_EQ(z1.va, va0);
+    EXPECT_EQ(kernel_model::model.nextHandle, handlesBefore);
+
+    const size_t freedBefore = kernel_model::model.freed.size();
+    dev.destroyTexture(z0);
+    EXPECT_EQ(kernel_model::model.freed.size(), freedBefore);
+
+    gm20b::Texture z2;
+    ASSERT_TRUE(dev.createHeapCompressedTexture(ask, gm20b::kCompKindZF32, z2));
+    EXPECT_NE(z2.va, z1.va) << "z1's span is still reserved and not handed out again";
+
+    dev.destroyTexture(z2);
+    dev.destroyTexture(z1);
+}
+
+TEST_F(DevicePrivateComp, StandaloneHeapCompressedTextureMakeAliasableAdoptsAndReusesBo)
+{
+    // 2048x1024 BGRA8 is 8 MiB, exceeding compChunkMaxAlloc(), so it takes a standalone Bo.
+    gm20b::TextureAsk ask;
+    ask.kind = gm20b::TextureAsk::Plain;
+    ask.width = 2048;
+    ask.height = 1024;
+    ask.format = kBGRA8;
+    ask.tiled = true;
+
+    gm20b::Texture warm;
+    ASSERT_FALSE(dev.createHeapCompressedTexture(ask, gm20b::kCompKindC32, warm));
+    awaitMade();
+
+    gm20b::Texture big0;
+    ASSERT_TRUE(dev.createHeapCompressedTexture(ask, gm20b::kCompKindC32, big0));
+    ASSERT_TRUE(big0.comptags);
+    const uint64_t va0 = big0.va;
+    const uint64_t handlesBefore = kernel_model::model.nextHandle;
+
+    dev.makeArenaAliasable(big0);
+    gm20b::Texture big1;
+    ASSERT_TRUE(dev.createHeapCompressedTexture(ask, gm20b::kCompKindC32, big1));
+    EXPECT_TRUE(big1.comptags);
+    EXPECT_EQ(big1.va, va0);
+    EXPECT_EQ(kernel_model::model.nextHandle, handlesBefore) << "standalone BO adopted into pool and reused";
+
+    dev.destroyTexture(big1);
+    dev.destroyTexture(big0);
+}
+
+namespace {
+
+std::vector<std::pair<uint32_t, uint32_t>> decodeSubc0(size_t firstJob)
+{
+    std::vector<std::pair<uint32_t, uint32_t>> out;
+    const auto &jobs = kernel_model::model.jobs;
+    for (size_t j = firstJob; j < jobs.size(); ++j)
+        for (const TegraGM20BAbiPush &push : jobs[j].pushes) {
+            const auto *w = reinterpret_cast<const uint32_t *>(kernel_model::model.host(push.va));
+            for (uint32_t i = 0; w && i < push.dwords;) {
+                const uint32_t hdr = w[i++], op = hdr >> 29, subc = (hdr >> 13) & 7, m = (hdr & 0xfff) << 2,
+                               n = (hdr >> 16) & 0x1fff;
+                if (!hdr)
+                    continue;
+                if (op == 7)
+                    break;
+                if (op == 4) {
+                    if (subc == 0)
+                        out.push_back({m, n});
+                    continue;
+                }
+                for (uint32_t k = 0; k < n && i < push.dwords; ++k, ++i) {
+                    const uint32_t method = m + 4 * (op == 1 ? k : op == 5 && k ? 1 : 0);
+                    if (subc == 0)
+                        out.push_back({method, w[i]});
+                }
+            }
+        }
+    return out;
+}
+
+gm20b::Pipeline *makePassPipeline(gm20b::Device &dev, const char *key, uint64_t hash)
+{
+    gm20b::RuntimeRecord r;
+    r.keyString = key;
+    for (gm20b::CapturedProgram &p : r.programs) {
+        p.image.assign(80 + 64, 0);
+        p.gprs = 8;
+    }
+    r.pipeline.keyHash = hash;
+    r.blob = {0x1a00, 0x1111};
+    std::string why;
+    gm20b::Pipeline *pl = dev.addRecord(r, false, why);
+    EXPECT_NE(pl, nullptr) << why;
+    return pl;
+}
+
+}  // namespace
+
+TEST(DeviceMemorylessElision, UntouchedC1C2SkipBackingsCTBindingAndKeep128x128TiledCache)
+{
+    constexpr uint32_t kR32F = 55;
+    kernel_model::model = {};
+    kernel_model::model.infoFlags = TegraGM20BInfoHostImport | TegraGM20BInfoTiledCache | TegraGM20BInfoCompression;
+    gm20b::Device dev;
+    std::string why;
+    ASSERT_TRUE(dev.open(harness::emptyPack().c_str(), 0, why)) << why;
+
+    gm20b::Texture c0, c1, c2;
+    ASSERT_TRUE(dev.createTexture(256, 256, kBGRA8, c0, false, true));
+    ASSERT_TRUE(dev.createMemoryless(256, 256, kRGBA16F, c1));
+    ASSERT_TRUE(dev.createMemoryless(256, 256, kR32F, c2));
+
+    gm20b::Pipeline *a1Pipe = makePassPipeline(dev, "samples=1 c0=80:15:0 ds=0/0 ", 0xa101);
+    gm20b::Pipeline *a3Pipe = makePassPipeline(dev, "samples=1 c0=80:15:0 c1=115:0:0 c2=55:0:0 ds=0/0 ", 0xa301);
+    ASSERT_NE(a1Pipe, nullptr);
+    ASSERT_NE(a3Pipe, nullptr);
+
+    {
+        gm20b::CommandBuffer *warm = dev.begin();
+        uint32_t seq = 0;
+        ASSERT_TRUE(warm->commit(seq));
+    }
+
+    const uint64_t handlesBefore = kernel_model::model.nextHandle;
+    const size_t firstJob = kernel_model::model.jobs.size();
+    gm20b::CommandBuffer *cb = dev.begin();
+    ASSERT_NE(cb, nullptr);
+
+    {
+        gm20b::PassDesc p;
+        p.color[0] = {&c0, nullptr, 0, 0, gm20b::ColorAttachment::Clear, true, false, {0, 0, 0, 1}};
+        p.count = 1;
+        p.mayFetch = false;
+        gm20b::RenderEncoder *e = cb->render(p);
+        ASSERT_NE(e, nullptr);
+        e->setPipeline(a1Pipe);
+        const char *drawWhy = nullptr;
+        ASSERT_TRUE(e->draw(kTriangle, 0, 3, 1, 0, &drawWhy)) << (drawWhy ? drawWhy : "");
+        e->end();
+    }
+
+    {
+        gm20b::PassDesc p;
+        p.color[0] = {&c0, nullptr, 0, 0, gm20b::ColorAttachment::Load, true, false, {}};
+        p.color[1] = {&c1, nullptr, 0, 0, gm20b::ColorAttachment::Clear, false, true, {}};
+        p.color[2] = {&c2, nullptr, 0, 0, gm20b::ColorAttachment::Clear, false, true, {}};
+        p.count = 3;
+        p.mayFetch = false;
+        gm20b::RenderEncoder *e = nullptr;
+        {
+            gm20b::ScopedPassMemorylessHints hints({0b110u, false});
+            e = cb->render(p);
+        }
+        ASSERT_NE(e, nullptr);
+        e->setPipeline(a3Pipe);
+        const char *drawWhy = nullptr;
+        ASSERT_TRUE(e->draw(kTriangle, 0, 3, 1, 0, &drawWhy)) << (drawWhy ? drawWhy : "");
+        e->end();
+        EXPECT_EQ(cb->skips, 0u) << "A3 draw must NOT be skipped for format mismatch";
+        EXPECT_NE(e->target(0), nullptr);
+        EXPECT_EQ(e->target(1), nullptr);
+        EXPECT_EQ(e->target(2), nullptr);
+        EXPECT_TRUE(gm20b::DeviceHarness::clears(*e).empty());
+    }
+
+    uint32_t seq = 0;
+    ASSERT_TRUE(cb->commit(seq));
+    EXPECT_EQ(kernel_model::model.nextHandle, handlesBefore) << "zero DRAM backings allocated for untouched c1/c2";
+
+    const auto methods = decodeSubc0(firstJob);
+    std::vector<uint32_t> ctSelects, tileSizes;
+    for (const auto &[m, v] : methods) {
+        if (m == NVB197_SET_CT_SELECT)
+            ctSelects.push_back(v);
+        else if (m == gm20b::SET_TILED_CACHE_TILE_SIZE)
+            tileSizes.push_back(v);
+    }
+    ASSERT_EQ(ctSelects.size(), 2u);
+    EXPECT_EQ(ctSelects[0], gm20b::targetSelect(1));
+    EXPECT_EQ(ctSelects[1], gm20b::targetSelect(1)) << "A3 elides c1/c2 so CT_SELECT stays count=1";
+    EXPECT_TRUE(tileSizes.empty()) << "128x128 tile size never shrinks from 4 B/px to 16 B/px";
+
+    dev.destroyTexture(c2);
+    dev.destroyTexture(c1);
+    dev.destroyTexture(c0);
+}
+
+TEST(DeviceMemorylessElision, SparseUntouchedMemorylessPreservesMrtSlotIndicesAndBpp)
+{
+    constexpr uint32_t kR32F = 55;
+    kernel_model::model = {};
+    kernel_model::model.infoFlags = TegraGM20BInfoHostImport | TegraGM20BInfoTiledCache | TegraGM20BInfoCompression;
+    gm20b::Device dev;
+    std::string why;
+    ASSERT_TRUE(dev.open(harness::emptyPack().c_str(), 0, why)) << why;
+
+    gm20b::Texture c0, c1, c2;
+    ASSERT_TRUE(dev.createTexture(128, 128, kBGRA8, c0, false, true));
+    ASSERT_TRUE(dev.createMemoryless(128, 128, kRGBA16F, c1));
+    ASSERT_TRUE(dev.createMemoryless(128, 128, kR32F, c2));
+    gm20b::Pipeline *pipe = makePassPipeline(dev, "samples=1 c0=80:15:0 c1=115:0:0 c2=55:15:0 ds=0/0 ", 0xa302);
+    ASSERT_NE(pipe, nullptr);
+
+    const size_t firstJob = kernel_model::model.jobs.size();
+    gm20b::CommandBuffer *cb = dev.begin();
+    gm20b::PassDesc p;
+    p.color[0] = {&c0, nullptr, 0, 0, gm20b::ColorAttachment::Clear, true, false, {}};
+    p.color[1] = {&c1, nullptr, 0, 0, gm20b::ColorAttachment::Clear, false, true, {}};
+    p.color[2] = {&c2, nullptr, 0, 0, gm20b::ColorAttachment::Clear, false, true, {}};
+    p.count = 3;
+    p.mayFetch = false;
+    gm20b::RenderEncoder *e = nullptr;
+    {
+        gm20b::ScopedPassMemorylessHints hints({0b010u, false});
+        e = cb->render(p);
+    }
+    ASSERT_NE(e, nullptr);
+    e->setPipeline(pipe);
+    const char *drawWhy = nullptr;
+    ASSERT_TRUE(e->draw(kTriangle, 0, 3, 1, 0, &drawWhy)) << (drawWhy ? drawWhy : "");
+    e->end();
+    EXPECT_NE(e->target(0), nullptr);
+    EXPECT_EQ(e->target(1), nullptr);
+    EXPECT_NE(e->target(2), nullptr) << "touched c2 stays backed at slot 2";
+    uint32_t seq = 0;
+    ASSERT_TRUE(cb->commit(seq));
+
+    const auto methods = decodeSubc0(firstJob);
+    uint32_t ctSelect = 0, slot1Fmt = ~0u, slot2Fmt = 0, tileSize = gm20b::kTiledCacheDefaultSize;
+    for (const auto &[m, v] : methods) {
+        if (m == NVB197_SET_CT_SELECT)
+            ctSelect = v;
+        else if (m == NVB197_SET_COLOR_TARGET_FORMAT(1))
+            slot1Fmt = v;
+        else if (m == NVB197_SET_COLOR_TARGET_FORMAT(2))
+            slot2Fmt = v;
+        else if (m == gm20b::SET_TILED_CACHE_TILE_SIZE)
+            tileSize = v;
+    }
+    EXPECT_EQ(ctSelect, gm20b::targetSelect(3)) << "slot 2 stays at index 2 without renumbering";
+    EXPECT_EQ(slot1Fmt, 0u) << "elided hole at slot 1 is written with FORMAT=DISABLED";
+    EXPECT_NE(slot2Fmt, 0u) << "slot 2 carries R32F target format";
+    EXPECT_EQ(tileSize, gm20b::tiledCacheTileSize(8)) << "totalBpp = 4 (c0) + 4 (c2) = 8, excluding elided 8 B/px c1";
+
+    dev.destroyTexture(c2);
+    dev.destroyTexture(c1);
+    dev.destroyTexture(c0);
+}
+
+TEST(DeviceMemorylessElision, TouchedOrLoadedOrStoredOrUntouchedDepthRespectAllInvariants)
+{
+    constexpr uint32_t kDepth32F = 252;
+    kernel_model::model = {};
+    kernel_model::model.infoFlags = TegraGM20BInfoHostImport | TegraGM20BInfoTiledCache | TegraGM20BInfoCompression;
+    gm20b::Device dev;
+    std::string why;
+    ASSERT_TRUE(dev.open(harness::emptyPack().c_str(), 0, why)) << why;
+
+    gm20b::Texture c0, c1, z;
+    ASSERT_TRUE(dev.createTexture(128, 128, kBGRA8, c0, false, true));
+    ASSERT_TRUE(dev.createMemoryless(128, 128, kRGBA16F, c1));
+    ASSERT_TRUE(dev.createMemoryless(64, 64, kDepth32F, z));
+
+    for (int mode = 0; mode < 4; ++mode) {
+        SCOPED_TRACE(mode);
+        gm20b::CommandBuffer *cb = dev.begin();
+        gm20b::PassDesc p;
+        p.color[0] = {&c0, nullptr, 0, 0, gm20b::ColorAttachment::Clear, true, false, {}};
+        p.color[1] = {
+            &c1,       nullptr,   0, 0, mode == 1 ? gm20b::ColorAttachment::Load : gm20b::ColorAttachment::Clear,
+            mode == 2, mode != 2, {}};
+        p.count = 2;
+        if (mode == 3)
+            p.storageMask = 0b10u;
+        gm20b::RenderEncoder *e = nullptr;
+        {
+            gm20b::ScopedPassMemorylessHints hints({mode == 0 ? uint8_t(0) : uint8_t(0b10u), false});
+            e = cb->render(p);
+        }
+        ASSERT_NE(e, nullptr);
+        e->end();
+        EXPECT_NE(e->target(1), nullptr) << "must not elide when touched/loaded/stored/storage-bound";
+        uint32_t seq = 0;
+        ASSERT_TRUE(cb->commit(seq));
+    }
+
+    {
+        const size_t firstJob = kernel_model::model.jobs.size();
+        gm20b::CommandBuffer *cb = dev.begin();
+        gm20b::PassDesc p;
+        p.color[0] = {&c0, nullptr, 0, 0, gm20b::ColorAttachment::Clear, true, false, {}};
+        p.count = 1;
+        p.depthStencil = {&z, true, false, 1.0f, 0, false, false, false, true, false};
+        gm20b::RenderEncoder *e = nullptr;
+        {
+            gm20b::ScopedPassMemorylessHints hints({0, true});
+            e = cb->render(p);
+        }
+        ASSERT_NE(e, nullptr);
+        EXPECT_EQ(e->areaWidth(), 64u);
+        EXPECT_EQ(e->areaHeight(), 64u);
+        EXPECT_EQ(e->depthTarget(), nullptr);
+        e->end();
+        uint32_t seq = 0;
+        ASSERT_TRUE(cb->commit(seq));
+        const auto methods = decodeSubc0(firstJob);
+        uint32_t ztSelect = ~0u;
+        for (const auto &[m, v] : methods)
+            if (m == NVB197_SET_ZT_SELECT)
+                ztSelect = v;
+        EXPECT_EQ(ztSelect, 0u);
+    }
+
+    {
+        gm20b::CommandBuffer *cb = dev.begin();
+        gm20b::PassDesc p;
+        p.color[0] = {&c0, nullptr, 0, 0, gm20b::ColorAttachment::Clear, true, false, {}};
+        p.count = 1;
+        p.depthStencil = {&z, true, false, 1.0f, 0, false, true, false, true, false};
+        gm20b::RenderEncoder *e = nullptr;
+        {
+            gm20b::ScopedPassMemorylessHints hints({0, true});
+            e = cb->render(p);
+        }
+        ASSERT_NE(e, nullptr);
+        EXPECT_NE(e->depthTarget(), nullptr);
+        e->end();
+        uint32_t seq = 0;
+        ASSERT_TRUE(cb->commit(seq));
+    }
+
+    dev.destroyTexture(z);
+    dev.destroyTexture(c1);
+    dev.destroyTexture(c0);
 }
 
 }  // namespace

@@ -474,4 +474,53 @@ TEST(GM20BComp, CompPoolSuballocatesByKindAlignsAndCoalesces)
     EXPECT_EQ(pool.liveChunkCount(gm20b::kCompKindC64), 1u);
     EXPECT_EQ(idxB, 1u);
 }
+
+TEST(GM20BComp, CompPoolAliasLeasesReuseSpanAndBlockEvictionUntilReleased)
+{
+    gm20b::CompPool pool;
+    const gm20b::Bo chunk{10, 0x4000000, 1u << 20, nullptr};
+    const uint32_t idx = pool.addChunk(chunk, gm20b::kCompKindC32, 1, 100);
+
+    gm20b::CompSpan s0, s1;
+    ASSERT_TRUE(pool.alloc(gm20b::kCompKindC32, 65536, 16384, s0));
+    ASSERT_TRUE(pool.releaseAliased(s0));
+    EXPECT_EQ(pool.freeBytes(gm20b::kCompKindC32), 1u << 20);
+    EXPECT_EQ(pool.nextIdleDeadline(), 0u) << "an alias lease pins the chunk off idle trim";
+
+    ASSERT_TRUE(pool.alloc(gm20b::kCompKindC32, 65536, 16384, s1));
+    EXPECT_EQ(s1.va, s0.va);
+    uint32_t emptied = UINT32_MAX;
+    ASSERT_TRUE(pool.release(s1, 2, 200, &emptied));
+    EXPECT_EQ(emptied, UINT32_MAX) << "still pinned by s0's alias lease";
+
+    gm20b::Bo detached;
+    uint32_t kind = 0;
+    EXPECT_FALSE(pool.detachChunkIfEmpty(idx, detached, kind));
+    std::vector<gm20b::Bo> evicted;
+    EXPECT_EQ(pool.takeEmptyForShortage({2u << 20, gm20b::kCompKindZF32}, true, 0, evicted), 0u);
+    pool.takeIdle(gm20b::kCompIdleCommits + 10, gm20b::kCompIdleNs * 2, true, evicted);
+    EXPECT_TRUE(evicted.empty());
+
+    ASSERT_TRUE(pool.releaseAlias(idx, 3, 300, &emptied));
+    EXPECT_EQ(emptied, idx);
+    EXPECT_EQ(pool.nextIdleDeadline(), 300u + gm20b::kCompIdleNs);
+    EXPECT_TRUE(pool.detachChunkIfEmpty(idx, detached, kind));
+    EXPECT_EQ(detached.handle, chunk.handle);
+    EXPECT_EQ(kind, gm20b::kCompKindC32);
+
+    const gm20b::Bo big{11, 0x8000000, 8u << 20, nullptr};
+    const uint32_t bigIdx = pool.addAliasedChunk(big, gm20b::kCompKindC32, 4, 400);
+    gm20b::CompSpan bigSpan;
+    ASSERT_TRUE(pool.alloc(gm20b::kCompKindC32, 8u << 20, 16384, bigSpan));
+    EXPECT_EQ(bigSpan.chunk, bigIdx);
+    EXPECT_EQ(bigSpan.va, big.va);
+    emptied = UINT32_MAX;
+    ASSERT_TRUE(pool.release(bigSpan, 5, 500, &emptied));
+    EXPECT_EQ(emptied, UINT32_MAX);
+    EXPECT_FALSE(pool.detachChunkIfEmpty(bigIdx, detached, kind));
+    ASSERT_TRUE(pool.releaseAlias(bigIdx, 6, 600, &emptied));
+    EXPECT_EQ(emptied, bigIdx);
+    EXPECT_TRUE(pool.detachChunkIfEmpty(bigIdx, detached, kind));
+    EXPECT_EQ(detached.handle, big.handle);
+}
 }  // namespace

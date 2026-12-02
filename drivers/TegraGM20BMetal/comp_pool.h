@@ -30,6 +30,7 @@ struct CompChunk {
     Bo bo;
     uint32_t kind = 0;
     uint64_t used = 0;
+    uint32_t aliasLeases = 0;
     uint64_t idleCommit = 0;
     uint64_t idleNs = 0;
     std::map<uint64_t, uint64_t> free;
@@ -37,6 +38,11 @@ struct CompChunk {
     bool live() const
     {
         return bo.handle != 0;
+    }
+
+    bool empty() const
+    {
+        return used == 0 && aliasLeases == 0;
     }
 };
 
@@ -67,19 +73,12 @@ public:
 
     uint32_t addChunk(const Bo &bo, uint32_t kind, uint64_t commit, uint64_t now)
     {
-        CompChunk ch;
-        ch.bo = bo;
-        ch.kind = kind;
-        ch.idleCommit = commit;
-        ch.idleNs = now;
-        ch.free[0] = bo.bytes;
-        for (uint32_t i = 0; i < chunks_.size(); ++i)
-            if (!chunks_[i].live()) {
-                chunks_[i] = std::move(ch);
-                return i;
-            }
-        chunks_.push_back(std::move(ch));
-        return uint32_t(chunks_.size() - 1);
+        return insertChunk(bo, kind, commit, now, 0);
+    }
+
+    uint32_t addAliasedChunk(const Bo &bo, uint32_t kind, uint64_t commit, uint64_t now)
+    {
+        return insertChunk(bo, kind, commit, now, 1);
     }
 
     bool alloc(uint32_t kind, uint64_t bytes, uint64_t align, CompSpan &out)
@@ -87,11 +86,11 @@ public:
         uint64_t need = 0, a = 0;
         if (!kind || !alignedSize(bytes, align, need, a))
             return false;
-        // Prefer partially-used chunks first so empty chunks remain eligible for idle trim.
-        for (const bool wantUsed : {true, false}) {
+        // Prefer chunks already in use or leased so truly idle chunks remain eligible for idle trim.
+        for (const bool wantActive : {true, false}) {
             for (uint32_t i = 0; i < chunks_.size(); ++i) {
                 CompChunk &ch = chunks_[i];
-                if (!ch.live() || ch.kind != kind || (ch.used != 0) != wantUsed || ch.bo.bytes - ch.used < need)
+                if (!ch.live() || ch.kind != kind || (!ch.empty()) != wantActive || ch.bo.bytes - ch.used < need)
                     continue;
                 for (auto it = ch.free.begin(); it != ch.free.end(); ++it) {
                     const uint64_t start = it->first, len = it->second;
@@ -121,28 +120,42 @@ public:
         CompChunk &ch = chunks_[s.chunk];
         if (!ch.live() || ch.used < s.bytes)
             return false;
-        ch.used -= s.bytes;
-        uint64_t offset = s.offset, bytes = s.bytes;
-        auto next = ch.free.lower_bound(offset);
-        if (next != ch.free.end() && offset + bytes == next->first) {
-            bytes += next->second;
-            next = ch.free.erase(next);
-        }
-        bool merged = false;
-        if (next != ch.free.begin()) {
-            auto prev = std::prev(next);
-            if (prev->first + prev->second == offset) {
-                prev->second += bytes;
-                merged = true;
-            }
-        }
-        if (!merged)
-            ch.free[offset] = bytes;
-        if (!ch.used) {
+        returnSpan(ch, s.offset, s.bytes);
+        if (ch.empty()) {
             ch.idleCommit = commit;
             ch.idleNs = now;
             if (becameEmptyChunk)
                 *becameEmptyChunk = s.chunk;
+        }
+        return true;
+    }
+
+    // Returns the span for immediate reuse while pinning the chunk BO mapped until releaseAlias().
+    bool releaseAliased(const CompSpan &s)
+    {
+        if (!s.valid() || s.chunk >= chunks_.size())
+            return false;
+        CompChunk &ch = chunks_[s.chunk];
+        if (!ch.live() || ch.used < s.bytes)
+            return false;
+        returnSpan(ch, s.offset, s.bytes);
+        ++ch.aliasLeases;
+        return true;
+    }
+
+    bool releaseAlias(uint32_t chunk, uint64_t commit, uint64_t now, uint32_t *becameEmptyChunk = nullptr)
+    {
+        if (chunk >= chunks_.size())
+            return false;
+        CompChunk &ch = chunks_[chunk];
+        if (!ch.live() || !ch.aliasLeases)
+            return false;
+        --ch.aliasLeases;
+        if (ch.empty()) {
+            ch.idleCommit = commit;
+            ch.idleNs = now;
+            if (becameEmptyChunk)
+                *becameEmptyChunk = chunk;
         }
         return true;
     }
@@ -152,7 +165,7 @@ public:
         if (index >= chunks_.size())
             return false;
         CompChunk &ch = chunks_[index];
-        if (!ch.live() || ch.used != 0)
+        if (!ch.live() || !ch.empty())
             return false;
         out = ch.bo;
         kindOut = ch.kind;
@@ -198,7 +211,7 @@ public:
     {
         uint64_t at = 0;
         for (const CompChunk &ch : chunks_) {
-            if (!ch.live() || ch.used != 0)
+            if (!ch.live() || !ch.empty())
                 continue;
             const uint64_t due = ch.idleNs + kCompIdleNs;
             at = at ? std::min(at, due) : due;
@@ -209,7 +222,7 @@ public:
     void takeIdle(uint64_t commits, uint64_t now, bool keepProbeKinds, std::vector<Bo> &out)
     {
         for (CompChunk &ch : chunks_) {
-            if (!ch.live() || ch.used != 0)
+            if (!ch.live() || !ch.empty())
                 continue;
             if (readyStale(commits, ch.idleCommit, now, ch.idleNs) || (!keepProbeKinds && probeOnlyKind(ch.kind))) {
                 out.push_back(ch.bo);
@@ -223,7 +236,7 @@ public:
     {
         uint64_t freed = 0;
         for (CompChunk &ch : chunks_) {
-            if (!ch.live() || ch.used != 0)
+            if (!ch.live() || !ch.empty())
                 continue;
             const bool fitsWant = ch.kind == want.kind && ch.bo.bytes >= want.bytes;
             const bool needMore = comptagExhausted || alreadyFreed + freed < want.bytes;
@@ -255,6 +268,44 @@ public:
     }
 
 private:
+    uint32_t insertChunk(const Bo &bo, uint32_t kind, uint64_t commit, uint64_t now, uint32_t aliasLeases)
+    {
+        CompChunk ch;
+        ch.bo = bo;
+        ch.kind = kind;
+        ch.aliasLeases = aliasLeases;
+        ch.idleCommit = commit;
+        ch.idleNs = now;
+        ch.free[0] = bo.bytes;
+        for (uint32_t i = 0; i < chunks_.size(); ++i)
+            if (!chunks_[i].live()) {
+                chunks_[i] = std::move(ch);
+                return i;
+            }
+        chunks_.push_back(std::move(ch));
+        return uint32_t(chunks_.size() - 1);
+    }
+
+    static void returnSpan(CompChunk &ch, uint64_t offset, uint64_t bytes)
+    {
+        ch.used -= bytes;
+        auto next = ch.free.lower_bound(offset);
+        if (next != ch.free.end() && offset + bytes == next->first) {
+            bytes += next->second;
+            next = ch.free.erase(next);
+        }
+        bool merged = false;
+        if (next != ch.free.begin()) {
+            auto prev = std::prev(next);
+            if (prev->first + prev->second == offset) {
+                prev->second += bytes;
+                merged = true;
+            }
+        }
+        if (!merged)
+            ch.free[offset] = bytes;
+    }
+
     std::vector<CompChunk> chunks_;
 };
 

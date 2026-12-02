@@ -141,6 +141,8 @@ void RenderEncoder::end()
     SWITCH_METAL_ENCODE_SPAN(PassEnd);
     Device &d = *dev_;
     endShaderTests();
+    for (uint8_t m = elidedMemorylessMask_; m; m &= uint8_t(m - 1))
+        pass_.color[__builtin_ctz(m)].texture = nullptr;
     if (p_.room() < 64 + kSampleWords + kTirWords + 2 * kMaxViewports + kDrawStampWords)
         reserve();
     if (zcull_.store && !zcull_.invalidated) {
@@ -426,6 +428,10 @@ void RenderEncoder::end()
             disabledTarget(p, j, layers);
         }
     }
+    if (mayFetch_ && elidedMemorylessMask_)
+        for (uint32_t j = count; j < pass_.count && j < 8; j++)
+            if (elidedMemorylessMask_ >> j & 1)
+                disabledTarget(p, j, layers);
     // targets map to themselves (NVK writes all eight slots of the map; the hardware reads the first `count`), drawn from
     // (0, 0) over the render area
     const Rect area = planeArea();

@@ -20,6 +20,19 @@
 
 namespace gm20b {
 
+namespace {
+thread_local PassMemorylessHints gPassMemorylessHints{};
+}
+
+ScopedPassMemorylessHints::ScopedPassMemorylessHints(PassMemorylessHints hints)
+    : prev_(std::exchange(gPassMemorylessHints, hints))
+{}
+
+ScopedPassMemorylessHints::~ScopedPassMemorylessHints()
+{
+    gPassMemorylessHints = prev_;
+}
+
 bool Device::makeZcullSlot(Bo &bo, uint64_t bytes)
 {
     if (!k_.allocControl(bytes, bo, ControlUse::ZcullStorage))
@@ -142,6 +155,7 @@ void RenderEncoder::remake()
 
 RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
 {
+    const PassMemorylessHints memorylessHints = std::exchange(gPassMemorylessHints, {});
     const auto refused = [why](const char *rule) -> RenderEncoder * {
         if (why)
             *why = rule;
@@ -215,15 +229,28 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
     const auto shortOf = [layers](const Texture &t) {
         return layers > 1 && !t.memoryless && std::max(t.layers, 1u) < layers;
     };
+    const bool elideZeta = zeta && canElideMemorylessZeta(zeta->memoryless, memorylessHints.untouchedZeta,
+                                                          pass.separate.stencil != nullptr, pass.depthStencil.loaded,
+                                                          pass.depthStencil.stored, pass.depthStencil.resolved,
+                                                          pass.hiddenZeta, e.rasterSamples_ > e.samples_, pass.drawn);
+    const Texture *const activeZeta = elideZeta ? nullptr : zeta;
+    if (elideZeta)
+        e.pass_.depthStencil = {};
     const bool hidden = !zeta && pass.hiddenZeta;
-    bool blockLinear = zeta != nullptr || hidden || layers > 1, pitchTarget = false;
-    uint8_t baseScratchMask = 0, pitchMask = 0;
+    bool blockLinear = activeZeta != nullptr || hidden || layers > 1, pitchTarget = false;
+    uint8_t baseScratchMask = 0, pitchMask = 0, elidedColorMask = 0;
     bool needsColorCheck = false;
     for (uint32_t j = 0; j < colorCount; j++) {
         const Texture *t = pass.color[j].texture;
         if (!t)
             continue;
-        needsColorCheck |= !t->renderable;
+        needsColorCheck |= !t->renderable || t->zeta;
+        if (canElideMemorylessColor(t->memoryless, (memorylessHints.untouchedColorMask >> j & 1) != 0,
+                                    pass.color[j].load == ColorAttachment::Load, pass.color[j].store,
+                                    ((pass.storageMask | pass.arrayedStorageMask) >> j & 1) != 0, pass.drawn)) {
+            elidedColorMask |= uint8_t(1u << j);
+            continue;
+        }
         if (backed(*t)) {
             baseScratchMask |= uint8_t(1u << j);
         } else {
@@ -237,6 +264,7 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
                 baseScratchMask |= uint8_t(1u << j);
         }
     }
+    e.elidedMemorylessMask_ = elidedColorMask;
     blockLinear |= !pitchTarget;
     // the device's backings: those the last passes asked the same of with no lock, else under the device's lock once a
     // pass however many attachments need one (the compression thread trims them under it)
@@ -253,9 +281,10 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
         }
         return dev_->backing(backingLock, *deferred, shape, tag, linear, compression, copied);
     };
-    if (zeta && (backed(*zeta) || (!pass.separate.stencil && (!zeta->zeta || shortOf(*zeta))))) {
-        const Texture zetaShape = !zeta->zeta ? colourAsDepthShape(*zeta) : *zeta;
-        if (backed(*zeta)) {
+    if (activeZeta &&
+        (backed(*activeZeta) || (!pass.separate.stencil && (!activeZeta->zeta || shortOf(*activeZeta))))) {
+        const Texture zetaShape = !activeZeta->zeta ? colourAsDepthShape(*activeZeta) : *activeZeta;
+        if (backed(*activeZeta)) {
             Texture *b = backing(layered(planeShaped(zetaShape, e.rot_)), 0, false, true);
             if (!b)
                 return refused(kNoMemory);
@@ -271,7 +300,7 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
             if (!b)
                 return refused(kNoMemory);
             e.pass_.depthStencil.texture = b;
-            e.zetaShadowOf_ = zeta;
+            e.zetaShadowOf_ = activeZeta;
             backings_.push_back(b);
         }
     }
@@ -291,6 +320,8 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
                                "multisampled one, or of a format with no colour twin");
             if (!t->renderable && !t->shadowTarget && !depthColour)
                 return refused("a colour attachment the driver does not render to (pass.fmt's at record)");
+            if (elidedColorMask >> j & 1)
+                continue;
             const bool isBacked = backed(*t);
             const bool mixed = blockLinear && !t->blockLinear && !isBacked;
             const bool needsShadow =
@@ -372,10 +403,10 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
         deferred->flush();
     encodersOpened_++;
     // the depth's stored region (zcull_planes.h), taken before this pass's own write leaves it stale
-    ZcullStored zcullHeld = zeta ? scratch_->zcullPlanes.held(zeta->va) : ZcullStored();
+    ZcullStored zcullHeld = activeZeta ? scratch_->zcullPlanes.held(activeZeta->va) : ZcullStored();
     bool zcullFromPersistent = false;
-    if (zeta && !zcullHeld.zetaVa && !pass.depthStencil.clearDepth) {
-        zcullHeld = dev_->zcullCarry_.findPersistent(zeta->va, dev_->channelGeneration());
+    if (activeZeta && !zcullHeld.zetaVa && !pass.depthStencil.clearDepth) {
+        zcullHeld = dev_->zcullCarry_.findPersistent(activeZeta->va, dev_->channelGeneration());
         zcullFromPersistent = zcullHeld.zetaVa != 0;
     }
     // the render area: from the origin, the smallest attachment's extent, each axis within the pass's target size where it
@@ -396,8 +427,12 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
         const Texture *texture = a.texture;
         const Texture *shadow = e.shadowOf_[j];
         if (texture) {
-            use(*texture, true);
             minExtent(texture);
+            // Elided memoryless slots keep `texture` until end() so draw_prepare.cpp's format check still matches
+            // pipelines compiled against the declared descriptor, without backing, use(), or clear tracking.
+            if (elidedColorMask >> j & 1)
+                continue;
+            use(*texture, true);
             if (a.load != ColorAttachment::Load) {
                 e.attachmentWrites_.rop |= uint8_t(1u << j);
                 e.clearableMask_ |= uint8_t(1u << j);
@@ -438,35 +473,36 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
     // (a separate depth and stencil pair renders a scratch zeta of the pass's, which keeps zcull off)
     // (a mixed pass keeps zcull off: which sample layout its regions take under target-independent rasterisation is not
     // in the class header)
-    if (zeta) {
+    if (activeZeta) {
         ZcullAsk zask;
         zask.on = dev_->zcullOn_ && e.rasterSamples_ <= e.samples_;
 #if SWITCH_METAL_DIAGNOSTICS
         e.tirProbe_ = e.samples_ == 1 && e.rasterSamples_ == 4 ? dev_->probeTir.load(std::memory_order_relaxed) : 0;
         zask.on |= dev_->zcullOn_ && (e.tirProbe_ & kTirProbeZcull);
 #endif
-        zask.depth = !pass.separate.stencil && zetaHasDepth(zeta->format) && pass.depthStencil.depthEnabled;
+        zask.depth = !pass.separate.stencil && zetaHasDepth(activeZeta->format) && pass.depthStencil.depthEnabled;
         zask.cleared = pass.depthStencil.clearDepth && !std::isnan(pass.depthStencil.depth);
         zask.layers = layers;
-        zask.zetaLayers = std::max(zeta->layers, 1u);
-        zask.atStorageBase = !zeta->storage.va || zeta->va == zeta->storage.va;
+        zask.zetaLayers = std::max(activeZeta->layers, 1u);
+        zask.atStorageBase = !activeZeta->storage.va || activeZeta->va == activeZeta->storage.va;
         Rect zcullArea = e.planeArea();
 #if SWITCH_METAL_DIAGNOSTICS
         if (e.tirProbe_ & kTirProbeSampleGrid)
             zcullArea = {zcullArea.x0 * 2, zcullArea.y0 * 2, zcullArea.x1 * 2, zcullArea.y1 * 2};
 #endif
-        const bool zcullKeep = e.pass_.depthStencil.texture == zeta && pass.depthStencil.stored;
+        const bool zcullKeep = e.pass_.depthStencil.texture == activeZeta && pass.depthStencil.stored;
         zcullBegin(e.zcull_, zask, dev_->zcullInfo_, zcullArea.x0, zcullArea.y0, zcullArea.x1 - zcullArea.x0,
                    zcullArea.y1 - zcullArea.y0, layers, zcullHeld, zcullKeep, [&](uint64_t bytes, int &slot) {
-                       return zcullSlot(zeta->va, bytes, slot);
+                       return zcullSlot(activeZeta->va, bytes, slot);
                    });
         if (e.zcull_.load) {
-            [[maybe_unused]] const bool carried = zcullFromPersistent ? true : scratch_->zcullPlanes.loaded(zeta->va);
+            [[maybe_unused]] const bool carried =
+                zcullFromPersistent ? true : scratch_->zcullPlanes.loaded(activeZeta->va);
             SWITCH_METAL_DIAGNOSTIC(zcullCounts_.carried += carried);
             if (zcullFromPersistent)
-                dev_->zcullCarry_.noteWanted(zeta->va);
+                dev_->zcullCarry_.noteWanted(activeZeta->va);
         } else if (!pass.depthStencil.clearDepth && zask.on && zask.depth) {
-            dev_->zcullCarry_.noteWanted(zeta->va);
+            dev_->zcullCarry_.noteWanted(activeZeta->va);
         }
     }
     e.passHasVolatileColor_ = volatileColor;

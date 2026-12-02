@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 #include "alpha_control.h"
+#include "attachment_lifetime.h"
 #include "attachment_order.h"
 #include "attachment_view.h"
 #include "band_rates.h"
@@ -173,6 +174,7 @@ struct RenderEncoderPass {
     uint16_t streamsBound_ = 0;
     uint8_t shadowMask_ = 0;
     uint8_t memorylessMask_ = 0;
+    uint8_t elidedMemorylessMask_ = 0;
     uint8_t clearableMask_ = 0;
     uint8_t startStampCount_ = 0;
     uint32_t reachStep_ = 0, reachW_ = 0, reachH_ = 0;
@@ -864,6 +866,17 @@ private:
     {
         return planeRect(0, 0, areaW_, areaH_);
     }
+};
+
+class ScopedPassMemorylessHints {
+public:
+    explicit ScopedPassMemorylessHints(PassMemorylessHints hints);
+    ~ScopedPassMemorylessHints();
+    ScopedPassMemorylessHints(const ScopedPassMemorylessHints &) = delete;
+    ScopedPassMemorylessHints &operator=(const ScopedPassMemorylessHints &) = delete;
+
+private:
+    PassMemorylessHints prev_;
 };
 
 }  // namespace gm20b

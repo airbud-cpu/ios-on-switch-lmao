@@ -13,6 +13,7 @@
 #include "srgb_pair.h"
 #include "xr.h"
 #include "ycbcr.h"
+#include "zeta.h"
 
 namespace {
 
@@ -53,7 +54,8 @@ id<MTLBuffer> makeArenaBuffer(SwitchMetalHeap *h, NSUInteger length, MTLResource
     gm20b::Buffer raw{};
     if (!gRM->raw->arenaBuffer(h->_arena - 1, length, raw, offset))
         return nil;
-    if (!offset && h->_used.load(std::memory_order_relaxed) + gRM->raw->arenaUsed(h->_arena - 1) > h->_descriptor.size) {
+    if (!offset &&
+        h->_used.load(std::memory_order_relaxed) + gRM->raw->arenaUsed(h->_arena - 1) > h->_descriptor.size) {
         gRM->raw->destroyBuffer(raw);
         return nil;
     }
@@ -107,7 +109,8 @@ id<MTLTexture> makeArenaTexture(SwitchMetalHeap *h, MTLTextureDescriptor *d, con
     gm20b::Texture raw{};
     if (!gRM->raw->arenaTexture({h->_arena - 1, offset}, ask, raw))
         return nil;
-    if (!offset && h->_used.load(std::memory_order_relaxed) + gRM->raw->arenaUsed(h->_arena - 1) > h->_descriptor.size) {
+    if (!offset &&
+        h->_used.load(std::memory_order_relaxed) + gRM->raw->arenaUsed(h->_arena - 1) > h->_descriptor.size) {
         gRM->raw->destroyTexture(raw);
         return nil;
     }
@@ -244,6 +247,66 @@ static uint64_t noTextureAlignment(const gm20b::shapes::TextureShape &s)
     default:
         return 16 << 10;
     }
+}
+
+static uint32_t privateCompressedKindFromShape(const gm20b::shapes::TextureShape &s)
+{
+    const gm20b::FormatInfo *f = gm20b::formatInfo(s.format);
+    gm20b::PrivateTextureFacts facts;
+    facts.privateStorage = s.storage == uint32_t(MTLStorageModePrivate);
+    facts.levels = uint32_t(s.levels);
+    facts.samples = uint32_t(std::max<uint64_t>(s.samples, 1));
+    facts.shape = s.type == uint32_t(MTLTextureType2D)              ? gm20b::PrivateShape2D::Plain
+                  : s.type == uint32_t(MTLTextureType2DArray)       ? gm20b::PrivateShape2D::Array
+                  : s.type == uint32_t(MTLTextureType2DMultisample) ? gm20b::PrivateShape2D::Multisample
+                                                                    : gm20b::PrivateShape2D::Other;
+    constexpr uint64_t kCompressibleUsage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead |
+                                            MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView;
+    const bool writable = s.usage == MTLTextureUsageUnknown ||
+                          (s.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0;
+    facts.compressibleUsage = writable && !(s.usage & ~kCompressibleUsage);
+    facts.plainColour = f && f->rt && !gm20b::blockCompressed(f) && gm20b::xrForm(s.format) == gm20b::XrForm::None;
+    facts.zeta = gm20b::zetaFormatIndex(s.format) < gm20b::kZetaFormats ? s.format : 0;
+    const bool cube = s.type == uint32_t(MTLTextureTypeCube) || s.type == uint32_t(MTLTextureTypeCubeArray);
+    facts.layers = uint32_t(std::max<uint64_t>(s.array, 1)) * (cube ? 6 : 1);
+    facts.bpp = f ? f->bpp : 0;
+    facts.compression = (gRM->raw->kernelInfo().flags & TegraGM20BInfoCompression) != 0;
+    return gm20b::privateCompressedKind(facts);
+}
+
+static MTLSizeAndAlign heapTextureSizeAndAlignFromShape(gm20b::shapes::TextureShape s)
+{
+    if (s.storage == uint32_t(MTLStorageModeMemoryless)) {
+        SWITCH_REFUSE("gm20b", "heap.memoryless",
+                      "a heap's size of a Memoryless %lux%lu texture of format %lu: no heap holds one: 0 bytes",
+                      (unsigned long)s.width, (unsigned long)s.height, (unsigned long)s.format);
+        return {0, 0};
+    }
+    s.ownMemory = true;
+    if (gm20b::shapes::metalRefusal(s) || gm20b::shapes::identityRefusal(s, gm20b::answers::kThisKind) ||
+        gm20b::shapes::hardwareRefusal(s))
+        return {0, NSUInteger(noTextureAlignment(s))};
+    // a texture buffer: its texels' bytes at 16 (m2v texture/heap.rs; an RGB10A8_2P_XR10 one's alpha bytes past its words,
+    // xr.h texelBufferBytes: an M4 Max), the buffer the device makes it in
+    if (const gm20b::FormatInfo *f = gm20b::formatInfo(s.format); f && s.type == uint32_t(MTLTextureTypeTextureBuffer))
+        return {NSUInteger((gm20b::texelBufferBytes(s.format, s.width, f->bpp) + 15) & ~uint64_t(15)), 16};
+    gm20b::shapes::TextureShape asked = s;
+    if (asked.storage == gm20b::shapes::kManaged)
+        asked.storage = uint32_t(MTLStorageModeShared);
+    bool blockLinear;
+    gm20b::TextureAsk ask;
+    uint64_t bytes = 0, align = 0;
+    if (arenaKind(MTLStorageMode(asked.storage), blockLinear) &&
+        textureAskFromShape(asked, blockLinear, ask, false, &bytes, &align))
+        return {NSUInteger(bytes), NSUInteger(align)};
+    // every shape the device makes has a footprint (textureAsk takes route()'s creators in its order): one with none is
+    // too large to lay out, which the device makes none of either
+    os_log_error(gm20bLog(),
+                 "SwitchMetal: %{public}s: a heap's size of a %lux%lux%lu format %lu texture the device lays out none "
+                 "of: 0 bytes",
+                 getprogname(), (unsigned long)s.width, (unsigned long)s.height, (unsigned long)s.depth,
+                 (unsigned long)s.format);
+    return {0, NSUInteger(noTextureAlignment(s))};
 }
 
 void gm20bHeapHold(SwitchMetalHeap *heap, const gm20b::HeapMember &member)
@@ -391,15 +454,21 @@ void gm20bHeapForget(SwitchMetalHeap *heap, uint64_t va)
 {
     if (_descriptor.type == MTLHeapTypePlacement)
         return nil;
-    bool blockLinear;
+    const gm20b::shapes::TextureShape shape = textureShape(d);
+    bool blockLinear = false;
     gm20b::TextureAsk ask;
-    if (_arena && arenaKind(_descriptor.storageMode, blockLinear) && heapTextureAsk(d, blockLinear, ask)) {
-        if (blockLinear && matchingOptions(self, d.resourceOptions) && !gm20b::decodedFormat(uint32_t(d.pixelFormat)) &&
-            d.pixelFormat != MTLPixelFormatX32_Stencil8 && !ask.standIn) {
-            if (const uint32_t compKind = privateCompressedKind(d)) {
-                const MTLSizeAndAlign need = [(id<MTLDevice>)_device heapTextureSizeAndAlignWithDescriptor:d];
-                if (need.size) {
-                    if (![self gm20bTake:need.size])
+    uint64_t bytes = 0, align = 0;
+    if (_arena && arenaKind(_descriptor.storageMode, blockLinear) &&
+        textureAskFromShape(shape, blockLinear, ask, true, &bytes, &align)) {
+        if (blockLinear && matchingOptions(self, d.resourceOptions) && !gm20b::decodedFormat(shape.format) &&
+            shape.format != uint32_t(MTLPixelFormatX32_Stencil8) && !ask.standIn) {
+            if (const uint32_t compKind = privateCompressedKindFromShape(shape)) {
+                gm20b::shapes::TextureShape own = shape;
+                own.ownMemory = true;
+                if (bytes && !gm20b::shapes::metalRefusal(own) &&
+                    !gm20b::shapes::identityRefusal(own, gm20b::answers::kThisKind) &&
+                    !gm20b::shapes::hardwareRefusal(own)) {
+                    if (![self gm20bTake:bytes])
                         return nil;
                     SwitchMetalTexture *t = [SwitchMetalTexture new];
                     t->_device = _device;
@@ -408,19 +477,19 @@ void gm20bHeapForget(SwitchMetalHeap *heap, uint64_t va)
                     if (gRM->raw->createHeapCompressedTexture(ask, compKind, t->_raw)) {
                         t->_gm20bOk = true;
                         t->_heap = self;
-                        t->_heapBytes = need.size;
+                        t->_heapBytes = bytes;
                         const gm20b::Texture::StorageRange storage = t->_raw.storageRange();
-                        gm20bHeapHold(self, {storage.bytes ? storage.va : t->_raw.va,
-                                             storage.bytes ? storage.bytes : 1, false, false});
+                        gm20bHeapHold(self, {storage.bytes ? storage.va : t->_raw.va, storage.bytes ? storage.bytes : 1,
+                                             false, false});
                         return swizzled((id<MTLTexture>)t, d.swizzle);
                     }
-                    _used.fetch_sub(need.size, std::memory_order_relaxed);
+                    _used.fetch_sub(bytes, std::memory_order_relaxed);
                 }
             }
         }
         return makeArenaTexture(self, d, ask);
     }
-    const MTLSizeAndAlign need = [(id<MTLDevice>)_device heapTextureSizeAndAlignWithDescriptor:d];
+    const MTLSizeAndAlign need = heapTextureSizeAndAlignFromShape(shape);
     if (![self gm20bTake:need.size])
         return nil;
     id t = [(id<MTLDevice>)_device newTextureWithDescriptor:d];
@@ -477,40 +546,7 @@ void gm20bHeapForget(SwitchMetalHeap *heap, uint64_t va)
 // Memoryless one, which no heap holds (Metal's validation stops the query)
 - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)d
 {
-    if (d.storageMode == MTLStorageModeMemoryless) {
-        SWITCH_REFUSE("gm20b", "heap.memoryless",
-                      "a heap's size of a Memoryless %lux%lu texture of format %lu: no heap holds one: 0 bytes",
-                      (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.pixelFormat);
-        return {0, 0};
-    }
-    gm20b::shapes::TextureShape s = textureShape(d);
-    s.ownMemory = true;
-    if (gm20b::shapes::metalRefusal(s) || gm20b::shapes::identityRefusal(s, gm20b::answers::kThisKind) ||
-        gm20b::shapes::hardwareRefusal(s))
-        return {0, NSUInteger(noTextureAlignment(s))};
-    // a texture buffer: its texels' bytes at 16 (m2v texture/heap.rs; an RGB10A8_2P_XR10 one's alpha bytes past its words,
-    // xr.h texelBufferBytes: an M4 Max), the buffer the device makes it in
-    if (const gm20b::FormatInfo *f = gm20b::formatInfo(uint32_t(d.pixelFormat));
-        f && d.textureType == MTLTextureTypeTextureBuffer)
-        return {NSUInteger((gm20b::texelBufferBytes(uint32_t(d.pixelFormat), d.width, f->bpp) + 15) & ~uint64_t(15)),
-                16};
-    gm20b::shapes::TextureShape asked = s;
-    if (asked.storage == gm20b::shapes::kManaged)
-        asked.storage = uint32_t(MTLStorageModeShared);
-    bool blockLinear;
-    gm20b::TextureAsk ask;
-    uint64_t bytes = 0, align = 0;
-    if (arenaKind(MTLStorageMode(asked.storage), blockLinear) &&
-        textureAskFromShape(asked, blockLinear, ask, false, &bytes, &align))
-        return {NSUInteger(bytes), NSUInteger(align)};
-    // every shape the device makes has a footprint (textureAsk takes route()'s creators in its order): one with none is
-    // too large to lay out, which the device makes none of either
-    os_log_error(gm20bLog(),
-                 "SwitchMetal: %{public}s: a heap's size of a %lux%lux%lu format %lu texture the device lays out none "
-                 "of: 0 bytes",
-                 getprogname(), (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.depth,
-                 (unsigned long)d.pixelFormat);
-    return {0, NSUInteger(noTextureAlignment(s))};
+    return heapTextureSizeAndAlignFromShape(textureShape(d));
 }
 
 - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(MTLResourceOptions)options

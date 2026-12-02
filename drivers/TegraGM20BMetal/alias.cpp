@@ -368,6 +368,45 @@ void Device::makeArenaAliasable(Texture &t)
     for (Texture *placed : {&t, t.standIn})
         if (placed && placed->arena)
             makeArenaAliasable(placed->span, placed->lease);
+    if (t.arena || t.view || !t.comptags)
+        return;
+    std::lock_guard<gm20b::Mutex> l(lock_);
+    PrivateComp comp;
+    {
+        std::lock_guard<gm20b::UnfairMutex> pl(privateCompLock_);
+        const auto it = privateComp_.find(&t);
+        if (it == privateComp_.end() || it->second.aliased)
+            return;
+        comp = it->second;
+    }
+    uint32_t releasedKind = 0;
+    if (comp.span.valid()) {
+        if (!compPool_.releaseAliased(comp.span))
+            return;
+        releasedKind = comp.kind;
+        comp.span.offset = 0;
+        comp.span.bytes = 0;
+        comp.aliased = true;
+    } else if (comp.bo.handle && comp.kind) {
+        const uint32_t chunk = compPool_.addAliasedChunk(comp.bo, comp.kind, commits(), compClock());
+        const uint64_t va = comp.bo.va;
+        releasedKind = comp.kind;
+        comp.bo = {};
+        comp.span = {chunk, 0, 0, va, releasedKind};
+        comp.aliased = true;
+    } else {
+        return;
+    }
+    {
+        std::lock_guard<gm20b::UnfairMutex> pl(privateCompLock_);
+        if (const auto it = privateComp_.find(&t); it != privateComp_.end())
+            it->second = comp;
+    }
+    for (const auto &[texture, w] : privateWants_)
+        if (w.kind == releasedKind && compPool_.fits(releasedKind, w.bytes)) {
+            privateMoveDue_.store(true, std::memory_order_relaxed);
+            break;
+        }
 }
 
 void Device::dropLocked(std::unique_lock<gm20b::Mutex> &l, Lease *lease, DeferredFrees &deferred)
