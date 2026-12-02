@@ -528,11 +528,11 @@ bool Device::finishPackWindow(std::string &err)
         return false;
     const PackHeader &h = *pack_.header();
     const uint64_t page = k_.info().page_size;
-    uint64_t mapped = 0;
-    for (const PackSection &section : h.section)
-        mapped = std::max(mapped, (section.offset + section.bytes + page - 1) / page * page);
-    const uint64_t heapStart = h.section[PackHeap].offset + packWindowBytes_;
-    packPages_.reset(heapStart, mapped, mapped, packWindowBytes_);
+    const Pack::Mapping *heapMap = pack_.sectionMapping(PackHeap);
+    const uint64_t heapBaseOff = heapMap ? h.section[PackHeap].offset - heapMap->fileOffset : 0;
+    const uint64_t heapMapped = heapMap ? (heapMap->bytes + page - 1) / page * page : 0;
+    const uint64_t heapStart = heapBaseOff + packWindowBytes_;
+    packPages_.reset(heapStart, heapMapped, heapMapped, packWindowBytes_);
     const uint64_t packEnd = std::max(packWindowBytes_, packPages_.windowEnd());
     heapCopiesAt_ = heapPlaced_ = (packEnd + kHeapStep - 1) & ~(kHeapStep - 1);
     heapBound_.store(heapCopiesAt_, std::memory_order_relaxed);
@@ -821,8 +821,7 @@ bool Device::initPackWindow(std::string &err)
         TegraGM20BAbiPackCpuRange cpuRanges[kPackWindowMaxCpuRanges] = {};
         uint32_t cpuRangeCount = 0;
         if (role_ == Role::RenderServer) {
-            const auto *base = reinterpret_cast<const uint8_t *>(pack_.header());
-            cpuRangeCount = packWindowCollectCpuRanges(base, h, uint64_t(vm_page_size), cpuRanges);
+            cpuRangeCount = packWindowCollectCpuRanges(pack_, uint64_t(vm_page_size), cpuRanges);
             for (uint32_t i = 0; i < cpuRangeCount; ++i)
                 madvise(reinterpret_cast<void *>(uintptr_t(cpuRanges[i].address)), size_t(cpuRanges[i].bytes),
                         MADV_SEQUENTIAL);
@@ -908,10 +907,12 @@ bool Device::place(uint32_t prog, uint32_t &program, uint64_t &data)
     auto it = placedCold_.find(prog);
     if (it == placedCold_.end()) {
         uint64_t at = 0;
-        const uint8_t *file = reinterpret_cast<const uint8_t *>(pack_.header());
-        const uint64_t fileOffset = pack_.header()->section[PackHeap].offset + p.heapOffset;
-        const bool inPlace = packWindowBytes_ != 0 || p.bytes >= k_.info().page_size ||
-                             packPages_.bound(fileOffset, p.bytes + kHeapSlack);
+        const Pack::Mapping *heapMap = pack_.sectionMapping(PackHeap);
+        const uint8_t *file = heapMap ? heapMap->base : nullptr;
+        const uint64_t fileOffset =
+            heapMap ? (pack_.header()->section[PackHeap].offset - heapMap->fileOffset) + p.heapOffset : 0;
+        const bool inPlace = file && (packWindowBytes_ != 0 || p.bytes >= k_.info().page_size ||
+                                      packPages_.bound(fileOffset, p.bytes + kHeapSlack));
         if (!(inPlace && placeInPlace(packPages_, file, fileOffset, p.bytes, false, at)) &&
             !heapPlace(pack_.section<uint8_t>(PackHeap) + p.heapOffset, p.bytes, at))
             return false;
@@ -1206,8 +1207,10 @@ const uint8_t *Device::heapCpu(uint64_t at) const
 {
     if (at < packWindowBytes_)
         return packWindowCpu_ ? packWindowCpu_ + at : pack_.section<uint8_t>(PackHeap) + at;
-    if (packPages_.holdsWindow(at))
-        return reinterpret_cast<const uint8_t *>(pack_.header()) + packPages_.fileOffset(at);
+    if (packPages_.holdsWindow(at)) {
+        const Pack::Mapping *heapMap = pack_.sectionMapping(PackHeap);
+        return heapMap ? heapMap->base + packPages_.fileOffset(at) : nullptr;
+    }
     for (const StoreRegion &r : storeRegions_)
         if (r.pages.holdsWindow(at))
             return r.mapping + r.pages.fileOffset(at);

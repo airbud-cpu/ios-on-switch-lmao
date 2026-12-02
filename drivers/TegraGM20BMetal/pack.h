@@ -96,6 +96,12 @@ struct PackHeader {
 };
 
 constexpr uint64_t kPackTierAlign = 128 << 10;
+constexpr uint64_t kPackMapGrain = 64 << 10;
+constexpr uint64_t kPackProgramPrefetchBytes = 0x1000;
+// Soft per-mmap cap in Pack::load so every mapping stays strictly under XNU's 1 GiB
+// kGUARD_EXC_LARGE_ALLOCATION_TELEMETRY threshold.
+constexpr uint64_t kPackMapSoftLimit = 512ULL << 20;
+constexpr uint64_t kPackMapGuardLimit = 1ULL << 30;
 
 // A program's constant buffer as the pack and the runtime's capture name it: its nvk_cbuf_type in bits 0-2, and for a uniform
 // buffer's descriptor (CbufUbo) its byte offset in set 0 / 16 in bits 3-7, or 0 where the offset is past 496 bytes and the
@@ -841,24 +847,68 @@ struct PackRun {
 
 class Pack {
 public:
+    struct Mapping {
+        const uint8_t *base = nullptr;
+        uint64_t fileOffset = 0;
+        uint64_t bytes = 0;
+        uint64_t mappedBytes = 0;
+    };
+
     ~Pack();
     // `stack`: the plugin's own key; a pack of another build (another m2v, NVK or frontend) is refused. 0 takes any (host tests).
     bool load(const char *path, uint64_t stack, std::string &err);
+    bool loadWithMapLimit(const char *path, uint64_t stack, uint64_t mapSoftLimit, std::string &err);
 
     const PackHeader *header() const
     {
         return hdr_;
     }
 
-    // The mapping's bytes: the whole file
     size_t size() const
     {
         return size_;
     }
 
+    size_t mappingCount() const
+    {
+        return mappings_.size();
+    }
+
+    uint64_t maxMappingBytes() const
+    {
+        uint64_t best = 0;
+        for (const Mapping &m : mappings_)
+            best = std::max(best, m.mappedBytes);
+        return best;
+    }
+
+    const Mapping *sectionMapping(PackSectionId s) const
+    {
+        return mappings_.empty() ? nullptr : &mappings_[sectionMap_[s]];
+    }
+
+    const Mapping *mappingAtOffset(uint64_t fileOffset) const
+    {
+        for (const Mapping &m : mappings_)
+            if (fileOffset >= m.fileOffset && fileOffset - m.fileOffset < m.bytes)
+                return &m;
+        return nullptr;
+    }
+
+    const Mapping *mappingContaining(const void *ptr) const
+    {
+        const uintptr_t addr = uintptr_t(ptr);
+        for (const Mapping &m : mappings_) {
+            const uintptr_t lo = uintptr_t(m.base);
+            if (addr >= lo && addr - lo < m.bytes)
+                return &m;
+        }
+        return nullptr;
+    }
+
     template <class T> const T *section(PackSectionId s) const
     {
-        return reinterpret_cast<const T *>(base_ + hdr_->section[s].offset);
+        return reinterpret_cast<const T *>(sectionBase_[s]);
     }
 
     uint64_t bytes(PackSectionId s) const
@@ -918,7 +968,11 @@ public:
     static uint64_t fnv(const void *p, size_t n);
 
 private:
-    const uint8_t *base_ = nullptr;
+    void reset();
+
+    std::vector<Mapping> mappings_;
+    const uint8_t *sectionBase_[PackSectionCount] = {};
+    uint8_t sectionMap_[PackSectionCount] = {};
     size_t size_ = 0;
     const PackHeader *hdr_ = nullptr;
 };
