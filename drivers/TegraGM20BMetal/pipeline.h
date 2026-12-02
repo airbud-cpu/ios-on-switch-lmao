@@ -222,6 +222,7 @@ struct VariantTable {
     std::vector<std::unique_ptr<Pipeline>> pipelines;
     std::vector<PackVariant> runtimeVariants[2];  // a runtime record's: `variants` points at them
     bool runtime = false;
+    bool hasSplit = false;
 };
 
 // A state's fragment program split (pack.h PackSplit): the twin that draws of rec.thresholdPixels pixels or more take, and

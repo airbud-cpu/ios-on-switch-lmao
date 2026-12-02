@@ -389,7 +389,8 @@ bool encodePatches(gm20b::RenderEncoder *re, gm20b::CommandBuffer *rc, const Swi
 // false where that had no memory, header or pack state (*why); `be` the blit encoder encoding goes on with
 class SwitchMetalStandInFresh;
 bool encodeBlit(SwitchMetalCommandBuffer *cb, const Cmd &c, gm20b::CommandBuffer *rc, gm20b::BlitEncoder *&be,
-                std::set<SwitchMetalTexture *> &fresh, SwitchMetalStandInFresh &standInFresh, const char **why);
+                std::set<__unsafe_unretained SwitchMetalTexture *> &fresh, SwitchMetalStandInFresh &standInFresh,
+                const char **why);
 // Levels first + 1 .. last of a chain by a pass of the pack's mip state a level (mip.h); false where the pack has none or a
 // pass is refused (*why)
 bool mipPasses(gm20b::CommandBuffer *rc, SwitchMetalTexture *t, uint32_t first, uint32_t last, const char **why);

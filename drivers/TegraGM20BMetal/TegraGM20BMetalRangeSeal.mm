@@ -197,7 +197,7 @@ bool SwitchMetalRangeEncode::closeEncoders()
         planarImagesCurrent_.erase(
             std::remove_if(
                 planarImagesCurrent_.begin(), planarImagesCurrent_.end(),
-                [&](SwitchMetalTexture *p) {
+                [&](__unsafe_unretained SwitchMetalTexture *p) {
                     const bool storedHere = std::find(encoderPlanarCurrent_.begin(), encoderPlanarCurrent_.end(), p) !=
                                             encoderPlanarCurrent_.end();
                     bool invalidated = false;
@@ -205,7 +205,8 @@ bool SwitchMetalRangeEncode::closeEncoders()
                         encoder_, encEnd, SwitchMetalResourceKind::Texture, [&](const SwitchMetalRangeResource &use) {
                             if (!(use.access & gm20b::ResourceUse::Write))
                                 return;
-                            SwitchMetalTexture *owner = gm20bStorageOwner((__bridge SwitchMetalTexture *)use.object);
+                            __unsafe_unretained SwitchMetalTexture *owner =
+                                gm20bStorageOwner((__bridge SwitchMetalTexture *)use.object);
                             const bool sameSurface =
                                 p->_surfaceWrites ? use.facts.surfaceWrites == p->_surfaceWrites : owner == p;
                             if (sameSurface && (!storedHere || owner != p))
@@ -355,13 +356,13 @@ bool SwitchMetalRangeEncode::seal(size_t to)
     }
     {
         const bool needWrittenTargets = !fresh_.empty() || !standInFresh_.empty();
-        std::vector<std::pair<void *, SwitchMetalTexture *>> writtenTargets;
+        std::vector<std::pair<void *, __unsafe_unretained SwitchMetalTexture *>> writtenTargets;
         cb->_plan.forEachResource(
             from_, to, SwitchMetalResourceKind::Texture, [&](const SwitchMetalRangeResource &use) {
                 if (!(use.access & gm20b::ResourceUse::Write))
                     return;
                 __unsafe_unretained SwitchMetalTexture *t = (__bridge SwitchMetalTexture *)use.object;
-                SwitchMetalTexture *owner = gm20bStorageOwner(t);
+                __unsafe_unretained SwitchMetalTexture *owner = gm20bStorageOwner(t);
                 owner->_ownerWriteGen++;
                 __atomic_store_n(&t->_shadowCurrent, false, __ATOMIC_RELEASE);
                 __atomic_store_n(&owner->_shadowCurrent, false, __ATOMIC_RELEASE);
@@ -373,14 +374,15 @@ bool SwitchMetalRangeEncode::seal(size_t to)
                     writtenTargets.emplace_back(key, t);
                 }
             });
-        const auto aliasedWrite = [&](SwitchMetalTexture *owner, SwitchMetalTexture *self) {
+        const auto aliasedWrite = [&](__unsafe_unretained SwitchMetalTexture *owner,
+                                      __unsafe_unretained SwitchMetalTexture *self) {
             void *key = owner->_surfaceWrites ? static_cast<void *>(owner->_surfaceWrites) : (__bridge void *)owner;
             for (const auto &[k, writer] : writtenTargets)
                 if (k == key && writer != self)
                     return true;
             return false;
         };
-        const auto nativeGen = [&](SwitchMetalTexture *owner, bool xrPlanes) -> uint64_t {
+        const auto nativeGen = [&](__unsafe_unretained SwitchMetalTexture *owner, bool xrPlanes) -> uint64_t {
             if (xrPlanes) {
                 const gm20b::Texture *l = rc->readTexture(owner->_raw.luma);
                 const gm20b::Texture *c = rc->readTexture(owner->_raw.chroma);
@@ -391,7 +393,7 @@ bool SwitchMetalRangeEncode::seal(size_t to)
             const gm20b::Texture *r = rc->readTexture(&owner->_raw);
             return r ? r->nativeGeneration : 0;
         };
-        for (SwitchMetalTexture *t : fresh_) {
+        for (__unsafe_unretained SwitchMetalTexture *t : fresh_) {
             const gm20b::Texture &x = t->_raw;
             if (x.surfaceView || x.texelRows || t->_kind == SwitchMetalTextureBuffer)
                 continue;
@@ -416,7 +418,7 @@ bool SwitchMetalRangeEncode::seal(size_t to)
                     __unsafe_unretained SwitchMetalTexture *holder = gm20bStandInHolder(t);
                     if (!holder->_raw.standIn || !standInFresh_.count(holder))
                         return;
-                    SwitchMetalTexture *owner = gm20bStorageOwner(holder);
+                    __unsafe_unretained SwitchMetalTexture *owner = gm20bStorageOwner(holder);
                     const gm20b::Texture &x = holder->_raw;
                     if (x.type == gm20b::fx::kTexOneDBuffer || x.texelRows || owner->_buffer)
                         return;

@@ -12,17 +12,19 @@
 
 namespace {
 
-// The converted texture `use` samples the image of, nil for none: a view samples its texture's image
-SwitchMetalTexture *sampledImage(const SwitchMetalRangeResource &use)
+// The converted texture `use` samples the image of, nullptr for none: a view samples its texture's image
+void *sampledImagePtr(const SwitchMetalRangeResource &use)
 {
     if (!(use.access & gm20b::ResourceUse::Sample) || !(use.facts.roles & SwitchMetalResourceFacts::Converted))
-        return nil;
-    return gm20bStorageOwner((__bridge SwitchMetalTexture *)use.object);
+        return nullptr;
+    return gm20bStorageOwnerPtr((__bridge SwitchMetalTexture *)use.object);
 }
+
+#define sampledImage(use) ((__bridge SwitchMetalTexture *)sampledImagePtr((use)))
 
 // Whether `use` writes the planes `t`'s image is made from: through `t`, a view of it, or any other texture over its
 // surface (a plane's own texture, the _sRGB twin)
-bool writesPlanesOf(const SwitchMetalRangeResource &use, SwitchMetalTexture *t)
+bool writesPlanesOf(const SwitchMetalRangeResource &use, __unsafe_unretained SwitchMetalTexture *t)
 {
     if (!(use.access & gm20b::ResourceUse::Write))
         return false;
@@ -41,7 +43,7 @@ template <class Visit> void forEachEncoder(const SwitchMetalCommandPlan &plan, s
         }
 }
 
-bool sampledIn(const SwitchMetalCommandPlan &plan, size_t from, size_t to, SwitchMetalTexture *t)
+bool sampledIn(const SwitchMetalCommandPlan &plan, size_t from, size_t to, __unsafe_unretained SwitchMetalTexture *t)
 {
     bool sampled = false;
     forEachEncoder(plan, from, to, [&](size_t begin, size_t end) {
@@ -58,7 +60,8 @@ bool sampledIn(const SwitchMetalCommandPlan &plan, size_t from, size_t to, Switc
 // one pass, its write landing after the last of them; `t` as an attachment fuses with no pass. A write through another
 // texture over the surface may sit in a pass fused with one that samples `t`, so it is not taken; nor is a range begun
 // inside an encoder read past.
-bool writtenFirst(SwitchMetalCommandBuffer *cb, size_t from, size_t to, SwitchMetalTexture *t)
+bool writtenFirst(__unsafe_unretained SwitchMetalCommandBuffer *cb, size_t from, size_t to,
+                  __unsafe_unretained SwitchMetalTexture *t)
 {
     const SwitchMetalCommandPlan &plan = cb->_plan;
     if (!SwitchMetalCommandPlan::isEncoderBegin(plan.operation(from).op))

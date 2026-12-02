@@ -122,6 +122,14 @@ __attribute__((objc_externally_retained)) inline void planSplitPrograms(SwitchMe
     if (!scanned)
         encoder.beginSplitPlan();
     bool added = false;
+    const auto candidateHasSplit = [](const gm20b::Pipeline *cand) -> bool {
+        if (!cand)
+            return false;
+        if (__atomic_load_n(&cand->splitSource, __ATOMIC_ACQUIRE))
+            return true;
+        const auto *variants = __atomic_load_n(&cand->variantTable, __ATOMIC_ACQUIRE);
+        return variants && variants->hasSplit;
+    };
     const auto planCandidate = [&](gm20b::Pipeline *cand, uint32_t draws, uint64_t pixels, const void *owner) {
         if (!cand)
             return;
@@ -129,7 +137,8 @@ __attribute__((objc_externally_retained)) inline void planSplitPrograms(SwitchMe
             encoder.addSplitCandidates(cand, draws, pixels, owner);
             added = true;
         }
-        if (const auto *variants = __atomic_load_n(&cand->variantTable, __ATOMIC_ACQUIRE)) {
+        if (const auto *variants = __atomic_load_n(&cand->variantTable, __ATOMIC_ACQUIRE);
+            variants && variants->hasSplit) {
             for (const auto &vp : variants->pipelines)
                 if (vp && __atomic_load_n(&vp->splitSource, __ATOMIC_ACQUIRE)) {
                     encoder.addSplitCandidates(vp.get(), draws, pixels, owner);
@@ -142,6 +151,7 @@ __attribute__((objc_externally_retained)) inline void planSplitPrograms(SwitchMe
         gm20b::Pipeline *lastDrawn = nullptr;
         const gm20b::SplitSource *lastSource = nullptr;
         const gm20b::VariantTable *lastVariants = nullptr;
+        gm20b::Pipeline *lastFetchFree = nullptr, *lastBlendTwin = nullptr, *lastBarrierTwin = nullptr;
         bool lastMaySplit = false;
         bool haveLast = false;
         cb->_plan.forEachRasterGroupArea(
@@ -153,10 +163,25 @@ __attribute__((objc_externally_retained)) inline void planSplitPrograms(SwitchMe
                     lastNative = state.nativePipeline;
                     lastVar = state.nativeVariant;
                     lastDrawn = nativeOf(state);
-                    lastSource = lastDrawn ? __atomic_load_n(&lastDrawn->splitSource, __ATOMIC_ACQUIRE) : nullptr;
+                    lastSource = lastDrawn && !(turned && lastDrawn->turnedVariant)
+                                     ? __atomic_load_n(&lastDrawn->splitSource, __ATOMIC_ACQUIRE)
+                                     : nullptr;
                     lastVariants = lastDrawn ? __atomic_load_n(&lastDrawn->variantTable, __ATOMIC_ACQUIRE) : nullptr;
-                    lastMaySplit = lastDrawn && ((lastSource && !(turned && lastDrawn->turnedVariant)) ||
-                                                 lastVariants || lastDrawn->storageBits);
+                    if (lastVariants && !lastVariants->hasSplit)
+                        lastVariants = nullptr;
+                    lastFetchFree = lastBlendTwin = lastBarrierTwin = nullptr;
+                    if (lastDrawn && lastDrawn->storageBits) {
+                        gm20b::Pipeline *ff = __atomic_load_n(&lastDrawn->fetchFree, __ATOMIC_ACQUIRE);
+                        gm20b::Pipeline *bt = __atomic_load_n(&lastDrawn->blendTwin, __ATOMIC_ACQUIRE);
+                        gm20b::Pipeline *rt = __atomic_load_n(&lastDrawn->barrierTwin, __ATOMIC_ACQUIRE);
+                        if (candidateHasSplit(ff))
+                            lastFetchFree = ff;
+                        if (candidateHasSplit(bt))
+                            lastBlendTwin = bt;
+                        if (candidateHasSplit(rt))
+                            lastBarrierTwin = rt;
+                    }
+                    lastMaySplit = lastSource || lastVariants || lastFetchFree || lastBlendTwin || lastBarrierTwin;
                     haveLast = true;
                 }
                 if (!lastMaySplit)
@@ -164,7 +189,7 @@ __attribute__((objc_externally_retained)) inline void planSplitPrograms(SwitchMe
                 uint64_t pixels = gm20b::rasterPixelLimit(state, areaW, areaH);
                 if (scissorBounded && uint64_t(maxScissorPixels) < pixels)
                     pixels = maxScissorPixels;
-                if (lastSource && !(turned && lastDrawn->turnedVariant)) {
+                if (lastSource) {
                     encoder.addSplitCandidates(lastDrawn, draws, pixels, lastDrawn);
                     added = true;
                 }
@@ -172,11 +197,12 @@ __attribute__((objc_externally_retained)) inline void planSplitPrograms(SwitchMe
                     for (const auto &vp : lastVariants->pipelines)
                         planCandidate(vp.get(), draws, pixels, lastDrawn);
                 }
-                if (lastDrawn->storageBits) {
-                    planCandidate(__atomic_load_n(&lastDrawn->fetchFree, __ATOMIC_ACQUIRE), draws, pixels, lastDrawn);
-                    planCandidate(__atomic_load_n(&lastDrawn->blendTwin, __ATOMIC_ACQUIRE), draws, pixels, lastDrawn);
-                    planCandidate(__atomic_load_n(&lastDrawn->barrierTwin, __ATOMIC_ACQUIRE), draws, pixels, lastDrawn);
-                }
+                if (lastFetchFree)
+                    planCandidate(lastFetchFree, draws, pixels, lastDrawn);
+                if (lastBlendTwin)
+                    planCandidate(lastBlendTwin, draws, pixels, lastDrawn);
+                if (lastBarrierTwin)
+                    planCandidate(lastBarrierTwin, draws, pixels, lastDrawn);
             },
             ownRead);
     };

@@ -251,7 +251,7 @@ void CommandBuffer::use(const Texture &texture, bool write)
     noteArenaKind(range.arena);
     SWITCH_METAL_ENCODE_SPAN(Use);
     const Texture *view = write ? writeTexture(&texture) : readTexture(&texture);
-    const auto storage = view->storageRange();
+    const auto storage = view == &texture ? range : view->storageRange();
     const bool hostVisible = storage.hostVisible || (view->import && !view->import->id);
     const bool gpuVolatile = storage.gpuVolatile && !(view->import && !view->import->id);
     const bool cachedHost = hostVisible && !gpuVolatile;
@@ -264,11 +264,15 @@ void CommandBuffer::use(const Texture &texture, bool write)
             return;
         }
         const uint64_t dirty = __atomic_load_n(&t->cpuDirtyGen, __ATOMIC_ACQUIRE);
+        if (dirty == t->cpuSeenGen.gen)
+            return;
         const auto it = dev_->textureCpuSeen_.find(t->dirtyId);
         const uint64_t seen = it == dev_->textureCpuSeen_.end() ? 0 : it->second;
         if (dirty != seen) {
             dirtyTextures_.push_back({t->dirtyId, dirty});
             hostWritten = true;
+        } else {
+            t->cpuSeenGen.gen = seen;
         }
     };
     if (cachedHost) {

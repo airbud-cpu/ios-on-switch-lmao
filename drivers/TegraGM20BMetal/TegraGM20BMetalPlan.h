@@ -6,6 +6,7 @@
 #include "pointer_map.h"
 #include "semantic_state.h"
 #include <algorithm>
+#include <cstring>
 #include <deque>
 #include <map>
 #include <unordered_map>
@@ -291,7 +292,23 @@ class SwitchMetalCommandPlan {
     uint32_t saveUses(const gm20b::ResourceUse *uses, size_t count);
     uint32_t saveUses(const std::vector<gm20b::ResourceUse> &uses);
     void applyRenderUses(uint32_t state, uint32_t span);
+    void recordDrawRasterGroup(SwitchMetalPlanBegin &enc, const gm20b::RenderStateRef &stateRef, bool captured);
     bool setter(const Cmd &c, const uint64_t *extra);
+
+    template <typename Apply> void updateRaster(uint32_t bit, Apply &&apply)
+    {
+        const bool changed = raster.update([&](gm20b::RasterState &state) {
+            bool diff = apply(state);
+            diff |= !(state.set & bit);
+            state.set |= bit;
+            return diff;
+        });
+        if (changed) {
+            touchedTables_ |= kTabRaster;
+            renderDirty_ |= uint8_t(kTabRaster);
+            ++renderGeneration_;
+        }
+    }
 
     void resetEncoderTables()
     {
@@ -346,6 +363,8 @@ public:
     bool record(const Cmd &c, const uint64_t *extra, size_t extraWords = 0, bool resolvesUses = false);
     void recordDraw(uint8_t primitive, uint32_t first, uint32_t count, uint32_t instances, uint32_t baseInstance,
                     bool resolvesUses, bool emptyUses = false);
+    void recordDrawIndexed(uint8_t primitive, uint32_t count, uint8_t indexType, void *indices, uint64_t indexOffset,
+                           uint32_t instances, int32_t baseVertex, uint32_t baseInstance, bool resolvesUses);
 
     // A binding or raster command (record's setters, one that takes no operation), as record takes it
     void bind(const Cmd &c, const uint64_t *extra)
@@ -499,6 +518,74 @@ public:
             renderDirty_ |= uint8_t(kTabRaster);
             ++renderGeneration_;
         }
+    }
+
+    void bindViewport(double originX, double originY, double width, double height, double znear, double zfar)
+    {
+        const double d[6] = {originX, originY, width, height, znear, zfar};
+        std::array<uint64_t, 6> value;
+        memcpy(value.data(), d, sizeof value);
+        updateRaster(gm20b::RasterState::Viewport, [&](gm20b::RasterState &state) {
+            bool diff = gm20b::assignState(state.viewport, value);
+            diff |= gm20b::assignState(state.viewports, uint16_t(1));
+            diff |= gm20b::assignState(state.viewportsAt, uint32_t(0));
+            return diff;
+        });
+    }
+
+    void bindCull(uint32_t mode)
+    {
+        updateRaster(gm20b::RasterState::Cull, [&](gm20b::RasterState &state) {
+            return gm20b::assignState(state.cull, mode);
+        });
+    }
+
+    void bindWinding(uint32_t winding)
+    {
+        updateRaster(gm20b::RasterState::Winding, [&](gm20b::RasterState &state) {
+            return gm20b::assignState(state.winding, winding);
+        });
+    }
+
+    void bindFillMode(uint32_t mode)
+    {
+        updateRaster(gm20b::RasterState::Fill, [&](gm20b::RasterState &state) {
+            return gm20b::assignState(state.fill, mode);
+        });
+    }
+
+    void bindDepthClip(uint32_t mode)
+    {
+        updateRaster(gm20b::RasterState::DepthClip, [&](gm20b::RasterState &state) {
+            return gm20b::assignState(state.depthClip, mode);
+        });
+    }
+
+    void bindBlendColor(float r, float g, float b, float a)
+    {
+        const float f[4] = {r, g, b, a};
+        std::array<uint32_t, 4> value;
+        memcpy(value.data(), f, sizeof value);
+        updateRaster(gm20b::RasterState::Blend, [&](gm20b::RasterState &state) {
+            return gm20b::assignState(state.blend, value);
+        });
+    }
+
+    void bindStencilRef(uint32_t front, uint32_t back)
+    {
+        updateRaster(gm20b::RasterState::Stencil, [&](gm20b::RasterState &state) {
+            return gm20b::assignState(state.stencil, std::array<uint32_t, 2>{front, back});
+        });
+    }
+
+    void bindDepthBias(float bias, float slope, float clamp)
+    {
+        const float f[3] = {bias, slope, clamp};
+        std::array<uint32_t, 3> value;
+        memcpy(value.data(), f, sizeof value);
+        updateRaster(gm20b::RasterState::DepthBias, [&](gm20b::RasterState &state) {
+            return gm20b::assignState(state.depthBias, value);
+        });
     }
 
     void bindTexture(uint32_t stage, uint32_t slot, void *object)

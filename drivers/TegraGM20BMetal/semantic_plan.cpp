@@ -452,6 +452,35 @@ void SwitchMetalCommandPlan::setRenderUses(uint32_t state, const std::vector<gm2
     applyRenderUses(state, saveUses(uses));
 }
 
+void SwitchMetalCommandPlan::recordDrawRasterGroup(SwitchMetalPlanBegin &enc, const gm20b::RenderStateRef &stateRef,
+                                                   bool captured)
+{
+    if (!captured && lastRasterGroup_ != gm20b::kNoSnapshot &&
+        rasterGroups_.own(lastRasterGroup_).state == stateRef.raster) {
+        ++rasterGroups_.own(lastRasterGroup_).draws;
+        return;
+    }
+    const uint32_t rasterIndex = stateRef.raster;
+    const bool bounded = stateRef.scissorMode == 1;
+    const uint32_t pixels = bounded ? uint32_t(stateRef.scissor[2]) * uint32_t(stateRef.scissor[3]) : 0u;
+    if (lastRasterGroup_ == gm20b::kNoSnapshot || rasterGroups_.own(lastRasterGroup_).state != rasterIndex) {
+        lastRasterGroup_ = uint32_t(rasterGroups_.size());
+        rasterGroups_.push_back({rasterIndex, 0, pixels, bounded});
+        ++enc.rasterCount;
+    } else {
+        auto &group = rasterGroups_.own(lastRasterGroup_);
+        if (group.scissorBounded) {
+            if (bounded) {
+                if (pixels > group.maxScissorPixels)
+                    group.maxScissorPixels = pixels;
+            } else {
+                group.scissorBounded = false;
+            }
+        }
+    }
+    ++rasterGroups_.own(lastRasterGroup_).draws;
+}
+
 void SwitchMetalCommandPlan::recordDraw(uint8_t primitive, uint32_t first, uint32_t count, uint32_t instances,
                                         uint32_t baseInstance, bool resolvesUses, bool emptyUses)
 {
@@ -471,34 +500,10 @@ void SwitchMetalCommandPlan::recordDraw(uint8_t primitive, uint32_t first, uint3
             ++enc.unfinalDraws;
         if (operation.uses)
             noteUseSpan(enc, operation.uses);
-        if (count && instances) {
-            if (!captured && lastRasterGroup_ != gm20b::kNoSnapshot) {
-                ++rasterGroups_.own(lastRasterGroup_).draws;
-            } else {
-                const uint32_t rasterIndex = stateRef.raster;
-                const bool bounded = stateRef.scissorMode == 1;
-                const uint32_t pixels = bounded ? uint32_t(stateRef.scissor[2]) * uint32_t(stateRef.scissor[3]) : 0u;
-                if (lastRasterGroup_ == gm20b::kNoSnapshot ||
-                    rasterGroups_.own(lastRasterGroup_).state != rasterIndex) {
-                    lastRasterGroup_ = uint32_t(rasterGroups_.size());
-                    rasterGroups_.push_back({rasterIndex, 0, pixels, bounded});
-                    ++enc.rasterCount;
-                } else {
-                    auto &group = rasterGroups_.own(lastRasterGroup_);
-                    if (group.scissorBounded) {
-                        if (bounded) {
-                            if (pixels > group.maxScissorPixels)
-                                group.maxScissorPixels = pixels;
-                        } else {
-                            group.scissorBounded = false;
-                        }
-                    }
-                }
-                ++rasterGroups_.own(lastRasterGroup_).draws;
-            }
-        } else {
+        if (count && instances)
+            recordDrawRasterGroup(enc, stateRef, captured);
+        else
             enc.hasZeroDraw = true;
-        }
     } else if (encoder_ != OpEnd && recordingError_ == SwitchMetalPlanError::None) {
         recordingError_ = SwitchMetalPlanError::CommandAfterOtherWork;
     }
@@ -518,6 +523,51 @@ void SwitchMetalCommandPlan::recordDraw(uint8_t primitive, uint32_t first, uint3
     draw->indexType = 0;
     draw->patches = gm20b::kNoSnapshot;
     operation.payload = payload;
+    operations_.push_back(operation);
+}
+
+void SwitchMetalCommandPlan::recordDrawIndexed(uint8_t primitive, uint32_t count, uint8_t indexType, void *indices,
+                                               uint64_t indexOffset, uint32_t instances, int32_t baseVertex,
+                                               uint32_t baseInstance, bool resolvesUses)
+{
+    const bool captured = savedRender_ != renderGeneration_;
+    const uint32_t stateIndex = captureRender(!resolvesUses);
+    const auto &stateRef = renderStates.own(stateIndex);
+    SwitchMetalPlanOperation operation;
+    operation.op = OpDrawIndexed;
+    operation.uses = stateRef.uses;
+    if (encoder_ == OpRender) {
+        SwitchMetalPlanBegin &enc = begins_.own(encoderBeginPayload_);
+        if (!stateRef.usesFinal)
+            ++enc.unfinalDraws;
+        if (count && instances)
+            recordDrawRasterGroup(enc, stateRef, captured);
+        else
+            enc.hasZeroDraw = true;
+    } else if (encoder_ != OpEnd && recordingError_ == SwitchMetalPlanError::None) {
+        recordingError_ = SwitchMetalPlanError::CommandAfterOtherWork;
+    }
+    const uint32_t payload = static_cast<uint32_t>(draws_.size());
+    SwitchMetalPlanDraw *draw = draws_.emplaceUninit();
+    draw->state = stateIndex;
+    draw->first = 0;
+    draw->count = count;
+    draw->instances = instances;
+    draw->baseInstance = baseInstance;
+    draw->baseVertex = baseVertex;
+    draw->indices = indices;
+    draw->indexOffset = indexOffset;
+    draw->arguments = nullptr;
+    draw->argumentOffset = 0;
+    draw->primitive = primitive;
+    draw->indexType = indexType;
+    draw->patches = gm20b::kNoSnapshot;
+    operation.payload = payload;
+    const bool resolvedAfter = resolvesUses && !stateRef.usesFinal;
+    if (!resolvedAfter)
+        operation.uses = drawUses(operation.uses, indices, nullptr);
+    if (encoder_ == OpRender)
+        noteUseSpan(begins_.own(encoderBeginPayload_), operation.uses);
     operations_.push_back(operation);
 }
 

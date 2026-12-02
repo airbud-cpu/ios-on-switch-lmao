@@ -1932,6 +1932,19 @@ host_test(
 )
 
 host_test(
+    name = "facade_hot_path_source_test",
+    srcs = ["facade_hot_path_source_test.cpp"],
+    data = [
+        "//drivers/TegraGM20BMetal:TegraGM20BMetalCommandBuffer.mm",
+        "//drivers/TegraGM20BMetal:TegraGM20BMetalDevice.mm",
+        "//drivers/TegraGM20BMetal:TegraGM20BMetalRangeSeal.mm",
+        "//drivers/TegraGM20BMetal:TegraGM20BMetalRenderEncoder.mm",
+        "//drivers/TegraGM20BMetal:TegraGM20BMetalSplitPlan.h",
+        "//drivers/TegraGM20BMetal:TegraGM20BMetalStandIns.h",
+    ],
+)
+
+host_test(
     name = "cbuf_test",
     srcs = [
         "cbuf_test.cpp",

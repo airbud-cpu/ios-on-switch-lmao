@@ -435,12 +435,15 @@
 // Metal's, the identity's and GM20B's refusal of a descriptor's texture: one error line per rule, and nil
 static bool refusedTexture(const gm20b::shapes::TextureShape &s)
 {
-    char shape[160];
-    snprintf(shape, sizeof shape,
-             "%llux%llux%llu of format %u, type %u, %llu levels, %llu samples, array %llu, storage %u",
-             (unsigned long long)s.width, (unsigned long long)s.height, (unsigned long long)s.depth, s.format, s.type,
-             (unsigned long long)s.levels, (unsigned long long)s.samples, (unsigned long long)s.array, s.storage);
+    const auto formatShape = [&s](char (&buf)[160]) {
+        snprintf(
+            buf, sizeof buf, "%llux%llux%llu of format %u, type %u, %llu levels, %llu samples, array %llu, storage %u",
+            (unsigned long long)s.width, (unsigned long long)s.height, (unsigned long long)s.depth, s.format, s.type,
+            (unsigned long long)s.levels, (unsigned long long)s.samples, (unsigned long long)s.array, s.storage);
+    };
     if (const char *why = gm20b::shapes::metalRefusal(s)) {
+        char shape[160];
+        formatShape(shape);
         SWITCH_REFUSE_DETAIL("gm20b", "tex.metal", uintptr_t(why),
                              "no %s texture: nil, as Metal makes none (%s; MTLDevice.h newTextureWithDescriptor:, "
                              "nullable)",
@@ -448,6 +451,8 @@ static bool refusedTexture(const gm20b::shapes::TextureShape &s)
         return true;
     }
     if (const char *why = gm20b::shapes::identityRefusal(s, gm20b::answers::kThisKind)) {
+        char shape[160];
+        formatShape(shape);
         SWITCH_REFUSE_DETAIL("gm20b", "tex.identity", uintptr_t(why),
                              "no %s texture: nil, as the identity's Metal makes none (%s; MTLDevice.h "
                              "newTextureWithDescriptor:, nullable)",
@@ -455,6 +460,8 @@ static bool refusedTexture(const gm20b::shapes::TextureShape &s)
         return true;
     }
     if (const char *why = gm20b::shapes::hardwareRefusal(s)) {
+        char shape[160];
+        formatShape(shape);
         SWITCH_REFUSE_DETAIL("gm20b", "tex.gm20b", uintptr_t(why),
                              "no %s texture: nil (%s; MTLDevice.h newTextureWithDescriptor:, nullable)", shape, why);
         return true;

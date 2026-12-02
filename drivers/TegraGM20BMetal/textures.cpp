@@ -593,19 +593,6 @@ bool Device::createStandIn(Texture &t, const ArenaAt *at)
     return true;
 }
 
-Texture::StorageRange Texture::storageRange() const
-{
-    if (storage.bytes)
-        return storage;
-    if (span.bytes)
-        return {span.va, span.bytes, false, span.storage};
-    if (chain)
-        return {chain->va, chain->layout.bytes, false};
-    if ((blockLinear || nativeGeneration) && layerBytes && layers && layerBytes <= UINT64_MAX / layers)
-        return {va, layerBytes * layers, false};
-    return {};
-}
-
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
 bool Device::probeRetarget(const Texture &a, const Texture *to)
 {

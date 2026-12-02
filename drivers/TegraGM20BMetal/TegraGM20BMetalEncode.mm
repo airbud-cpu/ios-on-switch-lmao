@@ -569,7 +569,8 @@ uint32_t SwitchMetalRangeEncode::ineligible(size_t from, size_t until, size_t &s
             if (veto || !(use.access & gm20b::ResourceUse::Sample))
                 return;
             if (use.facts.roles & SwitchMetalResourceFacts::Converted) {
-                SwitchMetalTexture *owner = gm20bStorageOwner((__bridge SwitchMetalTexture *)use.object);
+                __unsafe_unretained SwitchMetalTexture *owner =
+                    gm20bStorageOwner((__bridge SwitchMetalTexture *)use.object);
                 uint32_t seed = 0;
                 uint64_t writes = 0, nativeGen = 0;
                 if (!convertedCurrentNow(rc_, owner, seed, writes, nativeGen) ||
@@ -594,7 +595,7 @@ uint32_t SwitchMetalRangeEncode::ineligible(size_t from, size_t until, size_t &s
             // halts ahead encoding with VetoShadows before any encoder that falls back to an xrPlanes stand-in.
             if (raw.standIn && !raw.xrPlanes) {
                 __unsafe_unretained SwitchMetalTexture *holder = gm20bStandInHolder(t);
-                SwitchMetalTexture *owner = gm20bStorageOwner(holder);
+                __unsafe_unretained SwitchMetalTexture *owner = gm20bStorageOwner(holder);
                 if ((use.access & gm20b::ResourceUse::Write) ||
                     (!standInFresh_.count(holder) && !standInCurrentNow(rc_, generation_, holder)) ||
                     textureWrittenInRange(plan, from_, end, owner)) {
@@ -737,7 +738,7 @@ bool SwitchMetalRangeEncode::resume(size_t to, const char **why)
         }
     }
     for (auto it = fresh_.begin(); it != fresh_.end();) {
-        SwitchMetalTexture *t = *it;
+        __unsafe_unretained SwitchMetalTexture *t = *it;
         if (!shadowCurrentNow(rc_, generation_, t)) {
             rc_->abandon();
             abandoned_ = true;
@@ -750,7 +751,7 @@ bool SwitchMetalRangeEncode::resume(size_t to, const char **why)
     }
     if (!standInFresh_.empty()) {
         bool stale = false;
-        std::vector<SwitchMetalTexture *> drop;
+        std::vector<__unsafe_unretained SwitchMetalTexture *> drop;
         for (size_t at = from_; at < at_ && !stale;) {
             const Op op = plan.ownOperation(at).op;
             if (!SwitchMetalCommandPlan::isEncoderBegin(op)) {
@@ -781,7 +782,7 @@ bool SwitchMetalRangeEncode::resume(size_t to, const char **why)
             abandoned_ = true;
             return stop(VetoShadows);
         }
-        for (SwitchMetalTexture *holder : drop)
+        for (__unsafe_unretained SwitchMetalTexture *holder : drop)
             standInFresh_.erase(holder);
     }
     if (at_ < to_ && (sampledShadows_ || standIns_)) {
@@ -803,7 +804,7 @@ bool SwitchMetalRangeEncode::resume(size_t to, const char **why)
                     fresh_.insert(t);
                 if (standIns_) {
                     __unsafe_unretained SwitchMetalTexture *holder = gm20bStandInHolder(t);
-                    SwitchMetalTexture *owner = gm20bStorageOwner(holder);
+                    __unsafe_unretained SwitchMetalTexture *owner = gm20bStorageOwner(holder);
                     if (!standInFresh_.count(holder) && standInCurrentNow(rc_, generation_, holder) &&
                         !textureWrittenInRange(plan, from_, to_, owner, holder))
                         standInFresh_.insert(holder);
@@ -1477,16 +1478,15 @@ __attribute__((objc_externally_retained)) SwitchMetalDirectResult encodeDirectRe
     static thread_local std::vector<const gm20b::Buffer *> cached;
     cached.clear();
     for (__unsafe_unretained SwitchMetalTexture *t : writtenTex) {
-        SwitchMetalTexture *owner = gm20bStorageOwner(t);
+        __unsafe_unretained SwitchMetalTexture *owner = gm20bStorageOwner(t);
         owner->_ownerWriteGen++;
         __atomic_store_n(&t->_shadowCurrent, false, __ATOMIC_RELEASE);
         __atomic_store_n(&owner->_shadowCurrent, false, __ATOMIC_RELEASE);
         __atomic_store_n(&t->_standInCurrent, false, __ATOMIC_RELEASE);
         __atomic_store_n(&owner->_standInCurrent, false, __ATOMIC_RELEASE);
-        SwitchMetalTexture *root = t->_levelsOwner ?: t;
-        noteSurfaceWrite(root->_surfaceWrites);
+        noteSurfaceWrite(owner->_surfaceWrites);
         writes.textures.push_back((__bridge void *)t);
-        if (SwitchMetalBuffer *buf = root->_buffer) {
+        if (__unsafe_unretained SwitchMetalBuffer *buf = owner->_buffer) {
             void *bp = (__bridge void *)buf;
             if (std::find(writes.buffers.begin(), writes.buffers.end(), bp) == writes.buffers.end()) {
                 writes.buffers.push_back(bp);

@@ -88,6 +88,11 @@ void publishVariants(Pipeline &pl, std::unique_ptr<VariantTable> t)
 {
     if (pl.ownedVariantTable)
         return;
+    for (const auto &vp : t->pipelines)
+        if (vp && (vp->splitSource || (vp->variantTable && vp->variantTable->hasSplit))) {
+            t->hasSplit = true;
+            break;
+        }
     pl.ownedVariantTable = std::move(t);
     __atomic_store_n(&pl.variantTable, pl.ownedVariantTable.get(), __ATOMIC_RELEASE);
 }

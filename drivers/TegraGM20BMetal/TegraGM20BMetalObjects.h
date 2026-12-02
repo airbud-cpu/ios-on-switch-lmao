@@ -1039,6 +1039,10 @@ static inline void gm20bRetain(__unsafe_unretained SwitchMetalCommandBuffer *cb,
 void gm20bRecordDraw(__unsafe_unretained SwitchMetalCommandBuffer *cb, uint8_t primitive, uint32_t start,
                      uint32_t count, uint32_t instances, uint32_t base, const gm20b::Pipeline *native,
                      bool hasResources = true, bool hasBuffers = true);
+void gm20bRecordDrawIndexed(__unsafe_unretained SwitchMetalCommandBuffer *cb, uint8_t primitive, uint32_t count,
+                            uint8_t indexType, void *indices, uint64_t indexOffset, uint32_t instances,
+                            int32_t baseVertex, uint32_t baseInstance, const gm20b::Pipeline *native,
+                            bool hasResources = true, bool hasBuffers = true);
 void gm20bBeginKeptRender(__unsafe_unretained SwitchMetalCommandBuffer *cb, uint32_t passAt);
 void gm20bEndEncoder(__unsafe_unretained SwitchMetalCommandBuffer *cb);
 

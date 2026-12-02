@@ -227,7 +227,7 @@ struct Texture {
         bool gpuVolatile = false;
     } storage;
 
-    StorageRange storageRange() const;
+    inline StorageRange storageRange() const;
     uint64_t va = 0;
     uint8_t *cpu = nullptr;  // the CPU's view of va (null: memoryless)
     uint32_t width = 0, height = 0, format = 0, pitch = 0;
@@ -404,6 +404,22 @@ struct Texture {
     uint8_t rotation = 0;
     uint64_t dirtyId = 0;
     mutable uint64_t cpuDirtyGen = 1;
+
+    // Submit-thread cache of dev_->textureCpuSeen_[dirtyId]; copy-reset avoids racing concurrent Texture value copies.
+    struct SeenGen {
+        mutable uint64_t gen = 0;
+        SeenGen() = default;
+
+        SeenGen(const SeenGen &) noexcept
+        {}
+
+        SeenGen &operator=(const SeenGen &) noexcept
+        {
+            gen = 0;
+            return *this;
+        }
+    } cpuSeenGen;
+
     mutable UseStamp useStamp;
     bool volatileState = false;
     bool purged = false;
@@ -414,6 +430,19 @@ struct Texture {
         __atomic_add_fetch(&cpuDirtyGen, uint64_t(1), __ATOMIC_RELEASE);
     }
 };
+
+inline Texture::StorageRange Texture::storageRange() const
+{
+    if (storage.bytes)
+        return storage;
+    if (span.bytes)
+        return {span.va, span.bytes, false, span.storage};
+    if (chain)
+        return {chain->va, chain->layout.bytes, false};
+    if ((blockLinear || nativeGeneration) && layerBytes && layers && layerBytes <= UINT64_MAX / layers)
+        return {va, layerBytes * layers, false};
+    return {};
+}
 
 struct NativeSurface {
     Bo bo;

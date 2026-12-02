@@ -159,7 +159,6 @@ void gm20bPoolCommandBuffers()
         return;
     }
     _owners.push_back(object);
-    _plan.setSlotLookup(gm20bPlanSlotOf);
     SwitchMetalResourceFacts facts;
     if (__unsafe_unretained SwitchMetalTexture *texture = gm20bAsTexture(object)) {
         facts.kind = SwitchMetalResourceKind::Texture;
@@ -189,7 +188,6 @@ void gm20bRetainTextureSlow(__unsafe_unretained SwitchMetalCommandBuffer *cb,
         return;
     cb->_ownerStamps[slot] = cb->_ownerEpoch;
     cb->_owners.push_back(texture);
-    cb->_plan.setSlotLookup(gm20bPlanSlotOf);
     SwitchMetalResourceFacts facts;
     facts.kind = SwitchMetalResourceKind::Texture;
     facts.roles = uint8_t(texture->_raw.converted() ? SwitchMetalResourceFacts::Converted : 0);
@@ -278,7 +276,7 @@ static void emitDrawBindingUses(const SwitchMetalCommandPlan &plan, const gm20b:
 }
 
 static void resolveDrawUses(__unsafe_unretained SwitchMetalCommandBuffer *cb, const gm20b::Pipeline *native,
-                            bool captures, bool hasBuffers = true)
+                            bool captures, bool hasBuffers = true, bool hasResources = true)
 {
     auto &plan = cb->_plan;
     const uint32_t index = plan.ownDraw(plan.size() - 1).state;
@@ -291,11 +289,14 @@ static void resolveDrawUses(__unsafe_unretained SwitchMetalCommandBuffer *cb, co
         return;
     if (plan.inRenderEncoder()) {
         plan.resolveRenderDrawUses(index, [&](auto add) {
-            emitDrawBindingUses(plan, native, hasBuffers, add);
+            if (hasResources)
+                emitDrawBindingUses(plan, native, hasBuffers, add);
         });
         return;
     }
     plan.resolveRenderUses(index, native, [&](std::vector<gm20b::ResourceUse> &bound) {
+        if (!hasResources)
+            return;
         emitDrawBindingUses(plan, native, hasBuffers, [&](void *object, uint8_t access, uint32_t slot) {
             bound.push_back({object, access, slot});
         });
@@ -347,6 +348,20 @@ void gm20bRecordDraw(__unsafe_unretained SwitchMetalCommandBuffer *cb, uint8_t p
     }
     cb->_plan.recordDraw(primitive, start, count, instances, base, resolves, false);
     resolveDrawUses(cb, native, captures, hasBuffers);
+}
+
+void gm20bRecordDrawIndexed(__unsafe_unretained SwitchMetalCommandBuffer *cb, uint8_t primitive, uint32_t count,
+                            uint8_t indexType, void *indices, uint64_t indexOffset, uint32_t instances,
+                            int32_t baseVertex, uint32_t baseInstance, const gm20b::Pipeline *native, bool hasResources,
+                            bool hasBuffers)
+{
+    if (!cb->_encOpen)
+        cb->_directIneligible = true;
+    const bool captures = cb->_plan.capturesRender();
+    const bool resolves = captures && native && native->rec;
+    cb->_plan.recordDrawIndexed(primitive, count, indexType, indices, indexOffset, instances, baseVertex, baseInstance,
+                                resolves);
+    resolveDrawUses(cb, native, captures, hasBuffers, hasResources);
 }
 
 void gm20bBeginKeptRender(__unsafe_unretained SwitchMetalCommandBuffer *cb, uint32_t passAt)

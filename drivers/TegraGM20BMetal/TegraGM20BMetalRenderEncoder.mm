@@ -133,6 +133,48 @@ static void forwardCall(SwitchMetalEncoder *e, SEL selector, const void *argumen
     [_cb record:m];
 }
 
+static void recordDrawIndexed(__unsafe_unretained SwitchMetalRenderEncoder *e, MTLPrimitiveType type, NSUInteger count,
+                              MTLIndexType indexType, __unsafe_unretained id<MTLBuffer> buffer, NSUInteger offset,
+                              NSUInteger instances, NSInteger baseVertex, NSUInteger baseInstance)
+{
+    SWITCH_API(ApiDraw);
+    __unsafe_unretained SwitchMetalBuffer *indexBuffer = gm20bAsBuffer(buffer);
+    __unsafe_unretained SwitchMetalCommandBuffer *cb = e->_cb;
+    if (!indexBuffer)
+        return gm20bCallInvalid(cb, PredCallBufForeign, 0xffff, 0,
+                                buffer ? "an index buffer not made by this device" : "a nil index buffer");
+    if (indexType != MTLIndexTypeUInt16 && indexType != MTLIndexTypeUInt32)
+        return skip(cb, PredEncIndexedRange, offset, indexType, "an index type Metal has none of: the draw skipped");
+    e->_drew = true;
+    if (__builtin_expect(!e->_drawReady || cb->_encFailed || e->_ended, 0)) {
+        if (![e checkDraw])
+            return;
+    } else {
+        SWITCH_METAL_DIAGNOSTIC(if (e->_pipe->_caCatchAll)
+                                    gm20b::gCaCatchAllDraws.fetch_add(1, std::memory_order_relaxed));
+    }
+    gm20bRetainObject(cb, indexBuffer);
+    if (!cb->_commandLog) {
+        const SwitchMetalRenderSlots &slots = cb->_renderSlots;
+        const uint32_t bufMask = e->_bufBound[0] | e->_bufBound[1];
+        const bool hasResources = (bufMask | slots.touchedAny) != 0;
+        gm20bRecordDrawIndexed(cb, uint8_t(type), uint32_t(count), uint8_t(indexType), (__bridge void *)buffer,
+                               uint64_t(offset), uint32_t(instances), int32_t(baseVertex), uint32_t(baseInstance),
+                               e->_drawn, hasResources, bufMask != 0);
+        return;
+    }
+    Cmd m = cmd(OpDrawIndexed, uint8_t(type));
+    m.a = uint32_t(count);
+    m.b = uint32_t(indexType);
+    m.c = offset;
+    m.obj = (__bridge void *)buffer;
+    m.x = cb->_extra.size();
+    cb->_extra.push_back(instances);
+    cb->_extra.push_back(uint64_t(baseVertex));
+    cb->_extra.push_back(baseInstance);
+    [cb record:m];
+}
+
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type
                    indexCount:(NSUInteger)count
                     indexType:(MTLIndexType)indexType
@@ -142,25 +184,7 @@ static void forwardCall(SwitchMetalEncoder *e, SEL selector, const void *argumen
                    baseVertex:(NSInteger)baseVertex
                  baseInstance:(NSUInteger)baseInstance
 {
-    SWITCH_API(ApiDraw);
-    if (!gm20bAsBuffer(buffer))
-        return gm20bCallInvalid(_cb, PredCallBufForeign, 0xffff, 0,
-                                buffer ? "an index buffer not made by this device" : "a nil index buffer");
-    if (indexType != MTLIndexTypeUInt16 && indexType != MTLIndexTypeUInt32)
-        return skip(_cb, PredEncIndexedRange, offset, indexType, "an index type Metal has none of: the draw skipped");
-    if (![self checkDraw])
-        return;
-    gm20bRetain(_cb, buffer);
-    Cmd m = cmd(OpDrawIndexed, uint8_t(type));
-    m.a = uint32_t(count);
-    m.b = uint32_t(indexType);
-    m.c = offset;
-    m.obj = (__bridge void *)buffer;
-    m.x = _cb->_extra.size();
-    _cb->_extra.push_back(instances);
-    _cb->_extra.push_back(uint64_t(baseVertex));
-    _cb->_extra.push_back(baseInstance);
-    [_cb record:m];
+    recordDrawIndexed(self, type, count, indexType, buffer, offset, instances, baseVertex, baseInstance);
 }
 
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type
@@ -170,15 +194,7 @@ static void forwardCall(SwitchMetalEncoder *e, SEL selector, const void *argumen
             indexBufferOffset:(NSUInteger)offset
                 instanceCount:(NSUInteger)instances
 {
-    SWITCH_API(ApiDraw);
-    [self drawIndexedPrimitives:type
-                     indexCount:count
-                      indexType:indexType
-                    indexBuffer:buffer
-              indexBufferOffset:offset
-                  instanceCount:instances
-                     baseVertex:0
-                   baseInstance:0];
+    recordDrawIndexed(self, type, count, indexType, buffer, offset, instances, 0, 0);
 }
 
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type
@@ -187,15 +203,7 @@ static void forwardCall(SwitchMetalEncoder *e, SEL selector, const void *argumen
                   indexBuffer:(__unsafe_unretained id<MTLBuffer>)buffer
             indexBufferOffset:(NSUInteger)offset
 {
-    SWITCH_API(ApiDraw);
-    [self drawIndexedPrimitives:type
-                     indexCount:count
-                      indexType:indexType
-                    indexBuffer:buffer
-              indexBufferOffset:offset
-                  instanceCount:1
-                     baseVertex:0
-                   baseInstance:0];
+    recordDrawIndexed(self, type, count, indexType, buffer, offset, 1, 0, 0);
 }
 
 - (void)setRenderPipelineState:(__unsafe_unretained id<MTLRenderPipelineState>)state
@@ -298,6 +306,10 @@ static void forwardCall(SwitchMetalEncoder *e, SEL selector, const void *argumen
 - (void)setViewport:(MTLViewport)v
 {
     SWITCH_API(ApiState);
+    if (!_cb->_commandLog) {
+        _cb->_plan.bindViewport(v.originX, v.originY, v.width, v.height, v.znear, v.zfar);
+        return;
+    }
     Cmd m = cmd(OpViewport);
     m.x = _cb->_extra.size();
     const double d[6] = {v.originX, v.originY, v.width, v.height, v.znear, v.zfar};
@@ -311,6 +323,10 @@ static void forwardCall(SwitchMetalEncoder *e, SEL selector, const void *argumen
 
 - (void)setCullMode:(MTLCullMode)mode
 {
+    if (!_cb->_commandLog) {
+        _cb->_plan.bindCull(uint32_t(mode));
+        return;
+    }
     Cmd m = cmd(OpCull);
     m.a = uint32_t(mode);
     [_cb record:m];
@@ -318,6 +334,10 @@ static void forwardCall(SwitchMetalEncoder *e, SEL selector, const void *argumen
 
 - (void)setFrontFacingWinding:(MTLWinding)w
 {
+    if (!_cb->_commandLog) {
+        _cb->_plan.bindWinding(uint32_t(w));
+        return;
+    }
     Cmd m = cmd(OpWinding);
     m.a = uint32_t(w);
     [_cb record:m];
@@ -373,6 +393,10 @@ static void forwardCall(SwitchMetalEncoder *e, SEL selector, const void *argumen
 
 - (void)setTriangleFillMode:(MTLTriangleFillMode)mode
 {
+    if (!_cb->_commandLog) {
+        _cb->_plan.bindFillMode(uint32_t(mode));
+        return;
+    }
     Cmd m = cmd(OpFillMode);
     m.a = uint32_t(mode);
     [_cb record:m];
@@ -380,6 +404,10 @@ static void forwardCall(SwitchMetalEncoder *e, SEL selector, const void *argumen
 
 - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a
 {
+    if (!_cb->_commandLog) {
+        _cb->_plan.bindBlendColor(r, g, b, a);
+        return;
+    }
     Cmd m = cmd(OpBlendColor);
     m.x = _cb->_extra.size();
     const float f[4] = {r, g, b, a};
@@ -393,6 +421,10 @@ static void forwardCall(SwitchMetalEncoder *e, SEL selector, const void *argumen
 
 - (void)setStencilReferenceValue:(uint32_t)value
 {
+    if (!_cb->_commandLog) {
+        _cb->_plan.bindStencilRef(value, value);
+        return;
+    }
     Cmd m = cmd(OpStencilRef);
     m.a = value;
     m.b = value;
@@ -401,6 +433,10 @@ static void forwardCall(SwitchMetalEncoder *e, SEL selector, const void *argumen
 
 - (void)setStencilFrontReferenceValue:(uint32_t)front backReferenceValue:(uint32_t)back
 {
+    if (!_cb->_commandLog) {
+        _cb->_plan.bindStencilRef(front, back);
+        return;
+    }
     Cmd m = cmd(OpStencilRef);
     m.a = front;
     m.b = back;
@@ -409,6 +445,10 @@ static void forwardCall(SwitchMetalEncoder *e, SEL selector, const void *argumen
 
 - (void)setDepthBias:(float)bias slopeScale:(float)slope clamp:(float)clamp
 {
+    if (!_cb->_commandLog) {
+        _cb->_plan.bindDepthBias(bias, slope, clamp);
+        return;
+    }
     Cmd m = cmd(OpDepthBias);
     m.x = _cb->_extra.size();
     const float f[3] = {bias, slope, clamp};
@@ -677,6 +717,10 @@ static NSUInteger viewportCount(NSUInteger count)
 
 - (void)setDepthClipMode:(MTLDepthClipMode)mode
 {
+    if (!_cb->_commandLog) {
+        _cb->_plan.bindDepthClip(uint32_t(mode));
+        return;
+    }
     Cmd m = cmd(OpDepthClip);
     m.a = uint32_t(mode);
     [_cb record:m];

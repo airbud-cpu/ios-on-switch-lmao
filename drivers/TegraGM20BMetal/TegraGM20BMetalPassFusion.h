@@ -63,7 +63,8 @@ inline size_t &gm20bAheadStepUntil()
 // this pass, so only textures this pass itself would need to refresh or draw a stand-in for make it unsafe to fuse.
 __attribute__((objc_externally_retained)) inline gm20b::FusionPass
 fusionPass(SwitchMetalCommandBuffer *cb, size_t begin, bool own = false,
-           const std::set<SwitchMetalTexture *> *fresh = nullptr, const SwitchMetalStandInFresh *standInFresh = nullptr)
+           const std::set<__unsafe_unretained SwitchMetalTexture *> *fresh = nullptr,
+           const SwitchMetalStandInFresh *standInFresh = nullptr)
 {
     SWITCH_METAL_ENCODE_SPAN(Fusion);
     const auto &header = own ? cb->_plan.ownBegin(begin) : cb->_plan.begin(begin);

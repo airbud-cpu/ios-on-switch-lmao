@@ -255,7 +255,7 @@ private:
     // the converted textures the range samples whose surface it also writes: drawn again after each encoder that writes
     // it, ahead of the next work that samples them (remakeImages)
     std::vector<__unsafe_unretained SwitchMetalTexture *> rewritten_;
-    std::set<SwitchMetalTexture *> fresh_;
+    std::set<__unsafe_unretained SwitchMetalTexture *> fresh_;
     gm20b::Texture levelTargets_[8];  // the open pass's level targets: the encoder reads them until its end()
     gm20b::Texture zetaPart_;         // and its depth/stencil attachment's layer
     gm20b::Texture separatePart_[2];  // a separate depth and stencil texture's layers from their slices
