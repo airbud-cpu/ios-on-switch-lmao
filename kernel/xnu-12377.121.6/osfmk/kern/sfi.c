@@ -52,6 +52,8 @@
 
 #include <sys/kdebug.h>
 
+#include <switch/sfi_overlay.h>
+
 #if CONFIG_SCHED_SFI
 
 #define SFI_DEBUG 0
@@ -111,6 +113,31 @@ boolean_t sfi_window_is_set;
 uint64_t sfi_window_usecs;
 uint64_t sfi_window_interval;
 uint64_t sfi_next_off_deadline;
+
+static uint64_t sfi_ext_window_usecs;
+static uint64_t sfi_ext_offtime_usecs[MAX_SFI_CLASS_ID];
+static boolean_t sfi_interactive_active;
+static bool switch_sfi_interactive_active;
+
+static_assert(MAX_SFI_CLASS_ID <= 32, "wakeup_mask fits in uint32_t");
+static_assert(SWITCH_SFI_CLASS_UNSPECIFIED == SFI_CLASS_UNSPECIFIED, "SFI class mismatch");
+static_assert(SWITCH_SFI_CLASS_DARWIN_BG == SFI_CLASS_DARWIN_BG, "SFI class mismatch");
+static_assert(SWITCH_SFI_CLASS_APP_NAP == SFI_CLASS_APP_NAP, "SFI class mismatch");
+static_assert(SWITCH_SFI_CLASS_MANAGED_FOCAL == SFI_CLASS_MANAGED_FOCAL, "SFI class mismatch");
+static_assert(SWITCH_SFI_CLASS_MANAGED_NONFOCAL == SFI_CLASS_MANAGED_NONFOCAL, "SFI class mismatch");
+static_assert(SWITCH_SFI_CLASS_DEFAULT_FOCAL == SFI_CLASS_DEFAULT_FOCAL, "SFI class mismatch");
+static_assert(SWITCH_SFI_CLASS_DEFAULT_NONFOCAL == SFI_CLASS_DEFAULT_NONFOCAL, "SFI class mismatch");
+static_assert(SWITCH_SFI_CLASS_KERNEL == SFI_CLASS_KERNEL, "SFI class mismatch");
+static_assert(SWITCH_SFI_CLASS_OPTED_OUT == SFI_CLASS_OPTED_OUT, "SFI class mismatch");
+static_assert(SWITCH_SFI_CLASS_UTILITY == SFI_CLASS_UTILITY, "SFI class mismatch");
+static_assert(SWITCH_SFI_CLASS_LEGACY_FOCAL == SFI_CLASS_LEGACY_FOCAL, "SFI class mismatch");
+static_assert(SWITCH_SFI_CLASS_LEGACY_NONFOCAL == SFI_CLASS_LEGACY_NONFOCAL, "SFI class mismatch");
+static_assert(SWITCH_SFI_CLASS_USER_INITIATED_FOCAL == SFI_CLASS_USER_INITIATED_FOCAL, "SFI class mismatch");
+static_assert(SWITCH_SFI_CLASS_USER_INITIATED_NONFOCAL == SFI_CLASS_USER_INITIATED_NONFOCAL, "SFI class mismatch");
+static_assert(SWITCH_SFI_CLASS_USER_INTERACTIVE_FOCAL == SFI_CLASS_USER_INTERACTIVE_FOCAL, "SFI class mismatch");
+static_assert(SWITCH_SFI_CLASS_USER_INTERACTIVE_NONFOCAL == SFI_CLASS_USER_INTERACTIVE_NONFOCAL, "SFI class mismatch");
+static_assert(SWITCH_SFI_CLASS_MAINTENANCE == SFI_CLASS_MAINTENANCE, "SFI class mismatch");
+static_assert(SWITCH_SFI_CLASS_RUNAWAY_MITIGATION == SFI_CLASS_RUNAWAY_MITIGATION, "SFI class mismatch");
 
 typedef struct {
 	sfi_class_id_t          class_id;
@@ -232,10 +259,14 @@ sfi_init(void)
 	simple_lock_init(&sfi_lock, 0);
 	timer_call_setup(&sfi_timer_call_entry, sfi_timer_global_off, NULL);
 	sfi_window_is_set = FALSE;
+	sfi_ext_window_usecs = 0;
+	sfi_interactive_active = FALSE;
+	os_atomic_init(&switch_sfi_interactive_active, false);
 	os_atomic_init(&sfi_enabled_class_count, 0);
 	sfi_is_enabled = FALSE;
 
 	for (i = 0; i < MAX_SFI_CLASS_ID; i++) {
+		sfi_ext_offtime_usecs[i] = 0;
 		/* If the class was set up in sfi_early_init(), initialize remaining fields */
 		if (sfi_classes[i].continuation) {
 			sfi_classes[i].on_timer = thread_call_allocate_with_options(
@@ -403,14 +434,190 @@ sfi_timer_per_class_on(
 }
 
 
+static uint32_t
+sfi_recompute_locked(uint64_t now)
+{
+	uint64_t eff_window_usecs = 0;
+	uint64_t eff_offtime_usecs[MAX_SFI_CLASS_ID];
+	uint64_t old_window_interval = sfi_window_interval;
+	boolean_t was_enabled = sfi_is_enabled;
+	uint32_t wakeup_mask = 0;
+	int enabled_count = 0;
+
+	switch_sfi_compose(sfi_ext_offtime_usecs, MAX_SFI_CLASS_ID, sfi_ext_window_usecs,
+	    sfi_interactive_active != FALSE, MIN_SFI_WINDOW_USEC,
+	    &eff_window_usecs, eff_offtime_usecs);
+
+	for (sfi_class_id_t i = SFI_CLASS_UNSPECIFIED + 1; i < MAX_SFI_CLASS_ID; i++) {
+		uint64_t off_us = eff_offtime_usecs[i];
+		if (off_us != 0) {
+			uint64_t off_interval = 0;
+			clock_interval_to_absolutetime_interval((uint32_t)off_us, NSEC_PER_USEC, &off_interval);
+			sfi_classes[i].off_time_usecs = off_us;
+			sfi_classes[i].off_time_interval = off_interval;
+			sfi_classes[i].class_sfi_is_enabled = TRUE;
+			enabled_count++;
+		} else {
+			boolean_t had_off = !sfi_classes[i].class_in_on_phase || sfi_classes[i].on_timer_programmed;
+			sfi_classes[i].off_time_usecs = 0;
+			sfi_classes[i].off_time_interval = 0;
+			sfi_classes[i].class_sfi_is_enabled = FALSE;
+			if (had_off) {
+				sfi_classes[i].class_in_on_phase = TRUE;
+				if (sfi_classes[i].on_timer_programmed) {
+					sfi_classes[i].on_timer_programmed = FALSE;
+					sfi_classes[i].on_timer_deadline = ~0ULL;
+					thread_call_cancel(sfi_classes[i].on_timer);
+				}
+				wakeup_mask |= (1U << i);
+			}
+		}
+	}
+
+	os_atomic_store(&sfi_enabled_class_count, enabled_count, relaxed);
+
+	if (eff_window_usecs != 0) {
+		uint64_t eff_window_interval = 0;
+		clock_interval_to_absolutetime_interval((uint32_t)eff_window_usecs, NSEC_PER_USEC, &eff_window_interval);
+		sfi_window_usecs = eff_window_usecs;
+		sfi_window_interval = eff_window_interval;
+		sfi_window_is_set = TRUE;
+
+		if (enabled_count == 0) {
+			sfi_is_enabled = FALSE;
+			sfi_next_off_deadline = 0;
+		} else if (!was_enabled) {
+			sfi_is_enabled = TRUE;
+			sfi_next_off_deadline = now + eff_window_interval;
+			timer_call_enter1(&sfi_timer_call_entry,
+			    NULL,
+			    sfi_next_off_deadline,
+			    TIMER_CALL_SYS_CRITICAL);
+		} else if (eff_window_interval != old_window_interval) {
+			uint64_t deadline = now + eff_window_interval;
+			if (deadline >= sfi_next_off_deadline) {
+				sfi_next_off_deadline = deadline;
+			} else {
+				sfi_next_off_deadline = deadline;
+				timer_call_enter1(&sfi_timer_call_entry,
+				    NULL,
+				    sfi_next_off_deadline,
+				    TIMER_CALL_SYS_CRITICAL);
+			}
+		}
+	} else {
+		sfi_window_is_set = FALSE;
+		sfi_window_usecs = 0;
+		sfi_window_interval = 0;
+		sfi_next_off_deadline = 0;
+		sfi_is_enabled = FALSE;
+	}
+
+	return wakeup_mask;
+}
+
+static void
+sfi_wakeup_classes_unlocked(uint32_t wakeup_mask)
+{
+	for (sfi_class_id_t i = SFI_CLASS_UNSPECIFIED + 1; i < MAX_SFI_CLASS_ID; i++) {
+		if ((wakeup_mask & (1U << i)) != 0) {
+			__assert_only kern_return_t kret = waitq_wakeup64_all(&sfi_classes[i].waitq,
+			    CAST_EVENT64_T(i),
+			    THREAD_AWAKENED, WAITQ_WAKEUP_DEFAULT);
+			assert(kret == KERN_SUCCESS || kret == KERN_NOT_WAITING);
+		}
+	}
+}
+
+void
+switch_sfi_set_interactive(bool active)
+{
+	uint64_t now = mach_absolute_time();
+	uint32_t wakeup_mask = 0;
+	spl_t s = splsched();
+
+	simple_lock(&sfi_lock, LCK_GRP_NULL);
+	if ((sfi_interactive_active != FALSE) == active) {
+		simple_unlock(&sfi_lock);
+		splx(s);
+		return;
+	}
+	sfi_interactive_active = active ? TRUE : FALSE;
+	os_atomic_store(&switch_sfi_interactive_active, active, relaxed);
+	wakeup_mask = sfi_recompute_locked(now);
+	simple_unlock(&sfi_lock);
+	splx(s);
+
+	if (wakeup_mask != 0) {
+		sfi_wakeup_classes_unlocked(wakeup_mask);
+	}
+}
+
+bool
+switch_sfi_should_demote_io(void *thread_ptr)
+{
+	if (!os_atomic_load(&switch_sfi_interactive_active, relaxed)) {
+		return false;
+	}
+	thread_t thread = (thread_t)thread_ptr;
+	if (thread == THREAD_NULL) {
+		return false;
+	}
+	task_t task = get_threadtask(thread);
+	if (task == TASK_NULL || task == kernel_task) {
+		return false;
+	}
+	if (thread->sched_mode == TH_MODE_REALTIME || thread->sched_mode == TH_MODE_FIXED) {
+		return false;
+	}
+	if (thread->iotier_override != THROTTLE_LEVEL_NONE) {
+		return false;
+	}
+	if (thread->kern_promotion_schedpri != 0 ||
+	    thread->user_promotion_basepri > MAXPRI_THROTTLE ||
+	    (thread->sched_flags & TH_SFLAG_PROMOTE_REASON_MASK) != 0 ||
+	    thread->effective_policy.thep_promote_above_task) {
+		return false;
+	}
+	if (thread->effective_policy.thep_terminated || task->effective_policy.tep_terminated) {
+		return false;
+	}
+	switch (task->effective_policy.tep_role) {
+	case TASK_GRAPHICS_SERVER:
+	case TASK_CONTROL_APPLICATION:
+	case TASK_FOREGROUND_APPLICATION:
+		return false;
+	case TASK_BACKGROUND_APPLICATION:
+	case TASK_DEFAULT_APPLICATION:
+	case TASK_UNSPECIFIED:
+		if (task_coalition_focal_count(task) > 0) {
+			return false;
+		}
+		break;
+	default:
+		break;
+	}
+	return true;
+}
+
+bool
+switch_sfi_active_or_waiting(thread_t thread)
+{
+	return os_atomic_load(&sfi_enabled_class_count, relaxed) != 0 ||
+	       thread->sfi_wait_class != SFI_CLASS_UNSPECIFIED;
+}
+
+
 kern_return_t
 sfi_set_window(uint64_t window_usecs)
 {
-	uint64_t        interval, deadline;
+	uint64_t        interval;
 	uint64_t        now = mach_absolute_time();
 	sfi_class_id_t  i;
 	spl_t           s;
-	uint64_t        largest_class_off_interval = 0;
+	uint64_t        largest_ext_off_usecs = 0;
+	uint64_t        largest_ext_off_interval = 0;
+	uint32_t        wakeup_mask = 0;
 
 	if (window_usecs < MIN_SFI_WINDOW_USEC) {
 		window_usecs = MIN_SFI_WINDOW_USEC;
@@ -423,61 +630,39 @@ sfi_set_window(uint64_t window_usecs)
 	KERNEL_DEBUG_CONSTANT(MACHDBG_CODE(DBG_MACH_SFI, SFI_SET_WINDOW), window_usecs, 0, 0, 0, 0);
 
 	clock_interval_to_absolutetime_interval((uint32_t)window_usecs, NSEC_PER_USEC, &interval);
-	deadline = now + interval;
 
 	s = splsched();
 
 	simple_lock(&sfi_lock, LCK_GRP_NULL);
 
-	/* Check that we are not bringing in the SFI window smaller than any class */
-	for (i = 0; i < MAX_SFI_CLASS_ID; i++) {
-		if (sfi_classes[i].class_sfi_is_enabled) {
-			largest_class_off_interval = MAX(largest_class_off_interval, sfi_classes[i].off_time_interval);
+	for (i = SFI_CLASS_UNSPECIFIED + 1; i < MAX_SFI_CLASS_ID; i++) {
+		if (sfi_ext_offtime_usecs[i] > largest_ext_off_usecs) {
+			largest_ext_off_usecs = sfi_ext_offtime_usecs[i];
 		}
+	}
+	if (largest_ext_off_usecs != 0) {
+		clock_interval_to_absolutetime_interval((uint32_t)largest_ext_off_usecs, NSEC_PER_USEC, &largest_ext_off_interval);
 	}
 
 	/*
 	 * Off window must be strictly greater than all enabled classes,
 	 * otherwise threads would build up on ready queue and never be able to run.
 	 */
-	if (interval <= largest_class_off_interval) {
+	if (window_usecs <= largest_ext_off_usecs || interval <= largest_ext_off_interval) {
 		simple_unlock(&sfi_lock);
 		splx(s);
 		return KERN_INVALID_ARGUMENT;
 	}
 
-	/*
-	 * If the new "off" deadline is further out than the current programmed timer,
-	 * just let the current one expire (and the new cadence will be established thereafter).
-	 * If the new "off" deadline is nearer than the current one, bring it in, so we
-	 * can start the new behavior sooner. Note that this may cause the "off" timer to
-	 * fire before some of the class "on" timers have fired.
-	 */
-	sfi_window_usecs = window_usecs;
-	sfi_window_interval = interval;
-	sfi_window_is_set = TRUE;
-
-	if (os_atomic_load(&sfi_enabled_class_count, relaxed) == 0) {
-		/* Can't program timer yet */
-	} else if (!sfi_is_enabled) {
-		sfi_is_enabled = TRUE;
-		sfi_next_off_deadline = deadline;
-		timer_call_enter1(&sfi_timer_call_entry,
-		    NULL,
-		    sfi_next_off_deadline,
-		    TIMER_CALL_SYS_CRITICAL);
-	} else if (deadline >= sfi_next_off_deadline) {
-		sfi_next_off_deadline = deadline;
-	} else {
-		sfi_next_off_deadline = deadline;
-		timer_call_enter1(&sfi_timer_call_entry,
-		    NULL,
-		    sfi_next_off_deadline,
-		    TIMER_CALL_SYS_CRITICAL);
-	}
+	sfi_ext_window_usecs = window_usecs;
+	wakeup_mask = sfi_recompute_locked(now);
 
 	simple_unlock(&sfi_lock);
 	splx(s);
+
+	if (wakeup_mask != 0) {
+		sfi_wakeup_classes_unlocked(wakeup_mask);
+	}
 
 	return KERN_SUCCESS;
 }
@@ -485,22 +670,24 @@ sfi_set_window(uint64_t window_usecs)
 kern_return_t
 sfi_window_cancel(void)
 {
+	uint64_t        now = mach_absolute_time();
+	uint32_t        wakeup_mask = 0;
 	spl_t           s;
 
 	s = splsched();
 
 	KERNEL_DEBUG_CONSTANT(MACHDBG_CODE(DBG_MACH_SFI, SFI_CANCEL_WINDOW), 0, 0, 0, 0, 0);
 
-	/* Disable globals so that global "off-timer" is not re-armed */
 	simple_lock(&sfi_lock, LCK_GRP_NULL);
-	sfi_window_is_set = FALSE;
-	sfi_window_usecs = 0;
-	sfi_window_interval = 0;
-	sfi_next_off_deadline = 0;
-	sfi_is_enabled = FALSE;
+	sfi_ext_window_usecs = 0;
+	wakeup_mask = sfi_recompute_locked(now);
 	simple_unlock(&sfi_lock);
 
 	splx(s);
+
+	if (wakeup_mask != 0) {
+		sfi_wakeup_classes_unlocked(wakeup_mask);
+	}
 
 	return KERN_SUCCESS;
 }
@@ -575,8 +762,10 @@ kern_return_t
 sfi_set_class_offtime(sfi_class_id_t class_id, uint64_t offtime_usecs)
 {
 	uint64_t        interval;
+	uint64_t        now = mach_absolute_time();
 	spl_t           s;
-	uint64_t        off_window_interval;
+	uint64_t        ext_window_interval = 0;
+	uint32_t        wakeup_mask = 0;
 
 	if (offtime_usecs < MIN_SFI_WINDOW_USEC) {
 		offtime_usecs = MIN_SFI_WINDOW_USEC;
@@ -597,36 +786,25 @@ sfi_set_class_offtime(sfi_class_id_t class_id, uint64_t offtime_usecs)
 	s = splsched();
 
 	simple_lock(&sfi_lock, LCK_GRP_NULL);
-	off_window_interval = sfi_window_interval;
-
-	/* Check that we are not bringing in class off-time larger than the SFI window */
-	if (off_window_interval && (interval >= off_window_interval)) {
-		simple_unlock(&sfi_lock);
-		splx(s);
-		return KERN_INVALID_ARGUMENT;
+	if (sfi_ext_window_usecs != 0) {
+		clock_interval_to_absolutetime_interval((uint32_t)sfi_ext_window_usecs, NSEC_PER_USEC, &ext_window_interval);
+		if (offtime_usecs >= sfi_ext_window_usecs || interval >= ext_window_interval) {
+			simple_unlock(&sfi_lock);
+			splx(s);
+			return KERN_INVALID_ARGUMENT;
+		}
 	}
 
-	/* We never re-program the per-class on-timer, but rather just let it expire naturally */
-	if (!sfi_classes[class_id].class_sfi_is_enabled) {
-		os_atomic_inc(&sfi_enabled_class_count, relaxed);
-	}
-	sfi_classes[class_id].off_time_usecs = offtime_usecs;
-	sfi_classes[class_id].off_time_interval = interval;
-	sfi_classes[class_id].class_sfi_is_enabled = TRUE;
-
-	if (sfi_window_is_set && !sfi_is_enabled) {
-		/* start global off timer */
-		sfi_is_enabled = TRUE;
-		sfi_next_off_deadline = mach_absolute_time() + sfi_window_interval;
-		timer_call_enter1(&sfi_timer_call_entry,
-		    NULL,
-		    sfi_next_off_deadline,
-		    TIMER_CALL_SYS_CRITICAL);
-	}
+	sfi_ext_offtime_usecs[class_id] = offtime_usecs;
+	wakeup_mask = sfi_recompute_locked(now);
 
 	simple_unlock(&sfi_lock);
 
 	splx(s);
+
+	if (wakeup_mask != 0) {
+		sfi_wakeup_classes_unlocked(wakeup_mask);
+	}
 
 	return KERN_SUCCESS;
 }
@@ -634,6 +812,8 @@ sfi_set_class_offtime(sfi_class_id_t class_id, uint64_t offtime_usecs)
 kern_return_t
 sfi_class_offtime_cancel(sfi_class_id_t class_id)
 {
+	uint64_t        now = mach_absolute_time();
+	uint32_t        wakeup_mask = 0;
 	spl_t           s;
 
 	if (class_id == SFI_CLASS_UNSPECIFIED || class_id >= MAX_SFI_CLASS_ID) {
@@ -645,22 +825,15 @@ sfi_class_offtime_cancel(sfi_class_id_t class_id)
 	KERNEL_DEBUG_CONSTANT(MACHDBG_CODE(DBG_MACH_SFI, SFI_CANCEL_CLASS_OFFTIME), class_id, 0, 0, 0, 0);
 
 	simple_lock(&sfi_lock, LCK_GRP_NULL);
-
-	/* We never re-program the per-class on-timer, but rather just let it expire naturally */
-	if (sfi_classes[class_id].class_sfi_is_enabled) {
-		os_atomic_dec(&sfi_enabled_class_count, relaxed);
-	}
-	sfi_classes[class_id].off_time_usecs = 0;
-	sfi_classes[class_id].off_time_interval = 0;
-	sfi_classes[class_id].class_sfi_is_enabled = FALSE;
-
-	if (os_atomic_load(&sfi_enabled_class_count, relaxed) == 0) {
-		sfi_is_enabled = FALSE;
-	}
-
+	sfi_ext_offtime_usecs[class_id] = 0;
+	wakeup_mask = sfi_recompute_locked(now);
 	simple_unlock(&sfi_lock);
 
 	splx(s);
+
+	if (wakeup_mask != 0) {
+		sfi_wakeup_classes_unlocked(wakeup_mask);
+	}
 
 	return KERN_SUCCESS;
 }
@@ -721,6 +894,14 @@ sfi_thread_classify(thread_t thread)
 
 	/* no need to re-classify threads unless there is at least one enabled SFI class */
 	if (os_atomic_load(&sfi_enabled_class_count, relaxed) == 0) {
+		return SFI_CLASS_OPTED_OUT;
+	}
+
+	/* Never force-idle a thread holding a promoted lock or synchronous waiter. */
+	if (thread->kern_promotion_schedpri != 0 ||
+	    thread->user_promotion_basepri > MAXPRI_THROTTLE ||
+	    (thread->sched_flags & TH_SFLAG_PROMOTE_REASON_MASK) != 0 ||
+	    thread->effective_policy.thep_promote_above_task) {
 		return SFI_CLASS_OPTED_OUT;
 	}
 
@@ -1147,6 +1328,23 @@ sfi_thread_classify(thread_t thread)
 	}
 
 	return SFI_CLASS_OPTED_OUT;
+}
+
+void
+switch_sfi_set_interactive(bool active __unused)
+{
+}
+
+bool
+switch_sfi_should_demote_io(void *thread __unused)
+{
+	return false;
+}
+
+bool
+switch_sfi_active_or_waiting(thread_t thread __unused)
+{
+	return false;
 }
 
 #endif /* !CONFIG_SCHED_SFI */

@@ -305,6 +305,7 @@ PERF_GOVERNOR_SRCS = [
     "//drivers/SwitchPower:SwitchCpuLoad.h",
     "//drivers/SwitchPower:SwitchEMC.h",
     "//drivers/SwitchPower:SwitchGovernor.h",
+    "//drivers/SwitchPower:SwitchInteractiveSfi.h",
     "//drivers/SwitchPower:SwitchPerfGovernor.cpp",
     "//drivers/SwitchPower:SwitchPerfGovernor.h",
     "//drivers/SwitchPower:SwitchPerfGovernorLimits.cpp",
@@ -423,6 +424,14 @@ host_test(
     srcs = [
         "switch_emc_hold_test.cpp",
         "//drivers/SwitchPower:SwitchEMCHold.h",
+    ],
+)
+
+host_test(
+    name = "switch_interactive_sfi_test",
+    srcs = [
+        "switch_interactive_sfi_test.cpp",
+        "//drivers/SwitchPower:SwitchInteractiveSfi.h",
     ],
 )
 

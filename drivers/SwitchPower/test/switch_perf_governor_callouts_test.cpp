@@ -35,6 +35,8 @@ std::atomic<uint64_t> gDeadline;
 std::atomic<unsigned> gSignals;
 std::atomic<uint64_t> gEmcCpuTime;  // what the last tick handed the EMC
 std::atomic<unsigned> gGpuHint;     // the last hint the GPU's idle clock took
+std::atomic<bool> gInteractiveSfi{false};
+std::atomic<unsigned> gInteractiveSfiCalls{0};
 unsigned gTouchSent;
 
 constexpr uint64_t kMs = 1'000'000;  // the stand-in timebase counts nanoseconds
@@ -285,6 +287,13 @@ void switch_emc_power_mode(bool, bool)
 int switch_battery_avg_ma(bool *)
 {
     return INT32_MIN;
+}
+
+void switch_sfi_set_interactive(bool active)
+{
+    mayNotBlock("switch_sfi_set_interactive");
+    gInteractiveSfi.store(active, std::memory_order_relaxed);
+    gInteractiveSfiCalls.fetch_add(1, std::memory_order_relaxed);
 }
 }
 
@@ -667,4 +676,38 @@ TEST_F(SwitchPerfCallouts, LowLatencyAudioOverridesLowPowerHoldShortening)
     // With low-latency audio, full 600 ms touch hold (+ 280 ms down-hold) remains active at 608 ms.
     load(5, 76);
     EXPECT_EQ(kKhz[own()], 1224000u);
+}
+
+TEST_F(SwitchPerfCallouts, InteractiveSfiEngagesOnlyUnderInteractiveContentionAndClearsOnStop)
+{
+    gInteractiveSfi.store(false, std::memory_order_relaxed);
+    gInteractiveSfiCalls.store(0, std::memory_order_relaxed);
+
+    // High background load with no interactive hint must not engage SFI.
+    load(100, 10);
+    EXPECT_FALSE(gInteractiveSfi.load(std::memory_order_relaxed));
+
+    // Light load with a touch must not engage SFI.
+    switch_perf_hint(SWITCH_PERF_HINT_TOUCH);
+    load(20, 5);
+    EXPECT_FALSE(gInteractiveSfi.load(std::memory_order_relaxed));
+
+    // Touch plus multi-core contention engages SFI within two 8 ms ticks (and only from owner take(), never callouts).
+    switch_perf_hint(SWITCH_PERF_HINT_TOUCH);
+    load(100, 2);
+    EXPECT_TRUE(gInteractiveSfi.load(std::memory_order_relaxed));
+
+    // Holds while touch window lasts, then releases after boost expires.
+    load(25, 30);
+    EXPECT_TRUE(gInteractiveSfi.load(std::memory_order_relaxed));
+    load(100, 55);
+    EXPECT_FALSE(gInteractiveSfi.load(std::memory_order_relaxed));
+
+    // Game mode under contention engages SFI without touches, and stop() clears it immediately.
+    thread_group_data tg = {77, nullptr, 0, 0x800u};
+    gCallbacks.load()->thread_group_init(&tg);
+    load(80, 2);
+    EXPECT_TRUE(gInteractiveSfi.load(std::memory_order_relaxed));
+    switchperf::stop();
+    EXPECT_FALSE(gInteractiveSfi.load(std::memory_order_relaxed));
 }

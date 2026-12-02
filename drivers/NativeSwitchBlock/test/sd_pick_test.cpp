@@ -987,3 +987,13 @@ TEST(SdPick, AnEmptyExtentRaisesNothing)
     EXPECT_EQ(switchSdPromote(q.data(), 120, 0, 0, reads, replay), 0u);
     EXPECT_EQ(q[0].klass, 3);
 }
+
+TEST(SdPick, InteractiveDemoteCapsNonFocalClassesAtTierTwo)
+{
+    EXPECT_EQ(switchSdInteractiveDemote(0, false), 0u);
+    EXPECT_EQ(switchSdInteractiveDemote(1, false), 1u);
+    EXPECT_EQ(switchSdInteractiveDemote(0, true), 2u);
+    EXPECT_EQ(switchSdInteractiveDemote(1, true), 2u);
+    EXPECT_EQ(switchSdInteractiveDemote(2, true), 2u);
+    EXPECT_EQ(switchSdInteractiveDemote(3, true), 3u);
+}

@@ -209,3 +209,11 @@ TEST(SdQueueSource, TrimSetupThroughputSnapshotAndSuspendSync)
     EXPECT_THAT(sync, HasSubstr("if (current_thread() == workerThread)"));
     EXPECT_THAT(sync, Not(HasSubstr("suspended")));
 }
+
+TEST(SdQueueSource, InteractiveIsolationDemotesNonFocalDirectBlockIo)
+{
+    const std::string io = body("IOReturn NativeSwitchBlockDevice::doAsyncReadWrite(");
+    EXPECT_THAT(io, HasSubstr("switch_sfi_should_demote_io(current_thread())"));
+    EXPECT_THAT(io, HasSubstr("switchSdInteractiveDemote("));
+    EXPECT_LT(Index(io, "switchSdInteractiveDemote("), Index(io, "owner->submit(spec)"));
+}

@@ -2761,3 +2761,26 @@ host_test(
     ],
     includes = ["."],
 )
+
+copy_file(
+    name = "switch_sfi_overlay",
+    src = "//kernel/switch:include/switch/sfi_overlay.h",
+    out = "switch/sfi_overlay.h",
+)
+
+host_test(
+    name = "switch_sfi_overlay_test",
+    srcs = [
+        "switch/sfi_overlay.h",
+        "switch_sfi_overlay_test.cpp",
+    ],
+    data = [
+        "//kernel/xnu-10063.141.1/osfmk:kern/sfi.c",
+        "//kernel/xnu-10063.141.1/osfmk:kern/sfi.h",
+        "//kernel/xnu-10063.141.1/osfmk:kern/thread_policy.c",
+        "//kernel/xnu-12377.121.6/osfmk:kern/sfi.c",
+        "//kernel/xnu-12377.121.6/osfmk:kern/sfi.h",
+        "//kernel/xnu-12377.121.6/osfmk:kern/thread_policy.c",
+    ],
+    includes = ["."],
+)

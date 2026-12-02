@@ -17,6 +17,7 @@
 #include <stdint.h>
 #include "SwitchCpuLoad.h"
 #include "SwitchGovernor.h"
+#include "SwitchInteractiveSfi.h"
 #include "SwitchPerfGovernor.h"
 
 namespace switchperf {
@@ -28,6 +29,7 @@ struct Config {
     uint32_t mv[SWITCH_GOV_MAX_OPPS];
     unsigned count, start, cpus;
     switch_gov_tunables tunables;
+    switch_interactive_sfi_tunables sfiTunables;
     uint64_t window, logWindow, touchHold, frameHold, launchHold;
 };
 
@@ -68,6 +70,8 @@ alignas(64) extern uint32_t gApplied;
 extern uint32_t gAppliedKhz;
 
 alignas(64) extern uint32_t gDecided;  // the tick's index | gGeneration << 8
+extern bool gSfiWanted;
+extern bool gSfiApplied;
 
 #if SWITCH_STATS_POWER
 extern uint32_t gBootHints;  // under gThreadLock

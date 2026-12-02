@@ -361,10 +361,18 @@ constexpr uint64_t kSwitchSdReplayAgeNs = 20000000;  // 20 ms
 // The kernel's boot replay thread (kernel/switch/vm/prefetch_vm.c), set for the length of the replay. The drivers are
 // linked into the kernel; host tests have no definition and never call it.
 extern "C" bool switch_vm_prefetch_is_replay_thread(void *thread) __attribute__((weak));
+extern "C" bool switch_sfi_should_demote_io(void *thread) __attribute__((weak));
+
+constexpr uint8_t kSwitchSdInteractiveDemoteClass = 2;
 
 inline uint8_t switchSdClassOf(uint8_t asked, bool replay)
 {
     return replay && asked < kSwitchSdReplayClass ? kSwitchSdReplayClass : asked;
+}
+
+inline uint8_t switchSdInteractiveDemote(uint8_t klass, bool demote)
+{
+    return demote && klass < kSwitchSdInteractiveDemoteClass ? kSwitchSdInteractiveDemoteClass : klass;
 }
 
 // A queued request the ager may move: a replay read in the replay class. A replay read asked at a lower priority keeps
