@@ -523,4 +523,20 @@ TEST(GM20BComp, CompPoolAliasLeasesReuseSpanAndBlockEvictionUntilReleased)
     EXPECT_TRUE(pool.detachChunkIfEmpty(bigIdx, detached, kind));
     EXPECT_EQ(detached.handle, big.handle);
 }
+
+TEST(GM20BComp, CompReleaseRearmsIdleThreadOnlyWhenChunkEmptiesOrDeadlineMovesEarlier)
+{
+    const std::string compSrc = switch_ios::test::SourceText("../comp.cpp");
+    const std::string privSrc = switch_ios::test::SourceText("../private_comp.cpp");
+
+    const std::string rearm = switch_ios::test::Body(compSrc, "void Device::compRearmIdle(");
+    ASSERT_FALSE(rearm.empty());
+    EXPECT_NE(rearm.find("if (!compWaiting_)"), std::string::npos);
+    EXPECT_NE(rearm.find("dueNs < compArmedDeadline_"), std::string::npos);
+
+    const std::string rel = switch_ios::test::Body(privSrc, "void Device::compRelease(");
+    ASSERT_FALSE(rel.empty());
+    EXPECT_NE(rel.find("if (!stopping_ && emptyChunk != UINT32_MAX)"), std::string::npos);
+    EXPECT_EQ(rel.find("compStart()"), std::string::npos);
+}
 }  // namespace

@@ -183,10 +183,15 @@ void Device::compStart()
             };
             for (;;) {
                 // what a process that commits nothing stopped using goes when it turns stale, not at its next commit
-                if (const uint64_t at = compDeadline())
+                const uint64_t at = compDeadline();
+                compWaiting_ = true;
+                compArmedDeadline_ = at;
+                if (at)
                     compWake_.wait_until(l, std::chrono::steady_clock::time_point(std::chrono::nanoseconds(at)), asked);
                 else
                     compWake_.wait(l, asked);
+                compWaiting_ = false;
+                compArmedDeadline_ = 0;
                 if (stopping_)
                     return;
                 compRearm_ = false;
@@ -207,6 +212,23 @@ void Device::compStart()
             }
         });
     compWake_.notify_one();
+}
+
+void Device::compRearmIdle(uint64_t dueNs)
+{
+    if (stopping_)
+        return;
+    if (!compThread_.joinable()) {
+        compRearm_ = true;
+        compStart();
+        return;
+    }
+    if (!compWaiting_)
+        return;
+    if (dueNs == 0 || compArmedDeadline_ == 0 || dueNs < compArmedDeadline_) {
+        compRearm_ = true;
+        compWake_.notify_one();
+    }
 }
 
 void Device::compPrearm(const Texture &m)

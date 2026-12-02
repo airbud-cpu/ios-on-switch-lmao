@@ -97,8 +97,7 @@ Device::Backing *Device::plainBacking(std::unique_lock<gm20b::Mutex> &l, const T
                 if (b->plain && b->plain != mem && b->plain->holds(tag, memory, layered))
                     b->retired = true;
             backingsChanged();
-            compRearm_ = true;  // an idle process gives it back when it turns stale
-            compStart();
+            compRearmIdle(compDeadline());
         }
     }
     t.va = mem->span.va;
@@ -285,8 +284,7 @@ Texture *Device::copyScratch(std::unique_lock<gm20b::Mutex> &l, DeferredFrees &d
                 if (b->plain && b->plain != mem && b->plain->holds(tag, kPlainPool, false))
                     b->retired = true;
             backingsChanged();
-            compRearm_ = true;
-            compStart();
+            compRearmIdle(compDeadline());
         }
     }
     for (Backing *b : backings_) {
@@ -316,8 +314,7 @@ void Device::reclaimIdleNow()
 {
     std::lock_guard<gm20b::Mutex> l(lock_);
     reclaimAhead_ = kCompIdleNs + 1;
-    compRearm_ = true;
-    compStart();
+    compRearmIdle(0);
 }
 #endif
 

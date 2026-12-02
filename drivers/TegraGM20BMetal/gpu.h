@@ -2545,7 +2545,10 @@ private:
     void compPrearm(const Texture &m);
     // compThread_ started where it is not: it trims what an idle process holds when it turns stale (compDeadline)
     void compStart();
+    void compRearmIdle(uint64_t dueNs);
     bool compRearm_ = false;  // shared plain memory was made: compThread_ takes its deadline (lock_)
+    bool compWaiting_ = false;
+    uint64_t compArmedDeadline_ = 0;
 #if SWITCH_METAL_DIAGNOSTICS
     uint64_t reclaimAhead_ = 0;  // lock_: how far ahead of the clock the next trimBackings judges (reclaimIdleNow)
 #endif

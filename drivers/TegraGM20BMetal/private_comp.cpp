@@ -320,10 +320,8 @@ void Device::compRelease(PrivateComp comp, DeferredFrees &deferred)
                     privateMoveDue_.store(true, std::memory_order_relaxed);
                     break;
                 }
-        if (!stopping_) {
-            compRearm_ = true;
-            compStart();
-        }
+        if (!stopping_ && emptyChunk != UINT32_MAX)
+            compRearmIdle(compDeadline());
         return;
     }
     // Core Animation makes its large targets again at each app open and close (boot 21: its 1792x1472 BGRA8 zoom window
@@ -332,8 +330,7 @@ void Device::compRelease(PrivateComp comp, DeferredFrees &deferred)
     if (comp.kind && !stopping_ && comp_.servesRefusals(comp.bo.bytes, comp.kind)) {
         compReadyPush(comp.bo, comp.kind);
         backingsChanged();
-        compRearm_ = true;
-        compStart();
+        compRearmIdle(compDeadline());
         return;
     }
     SWITCH_METAL_DIAGNOSTIC(stats.compHeld--);
