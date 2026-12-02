@@ -2,9 +2,11 @@
 // cache as the image ships it, translated offline with every subcache's UUID and mappings kept).
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -369,7 +371,7 @@ unsigned UbfmLsl32Shift(uint32_t insn)
 TEST(XnuUiScaleSites24B119, FolderPrefetchBudgetMatchesStockCellCountOnThreeByFiveGrid)
 {
     const switch_us_site *grid = Named("SpringBoardHome home screen grid 3x5");
-    const switch_us_site *site = Named("SpringBoardHome folder prefetch budget and Today View row retention");
+    const switch_us_site *site = Named("SpringBoardHome folder prefetch budget and Today View prefetch dispatch");
     ASSERT_NE(grid, nullptr);
     ASSERT_NE(site, nullptr);
     EXPECT_TRUE(site->every_scale);
@@ -425,20 +427,107 @@ struct RowRange {
     bool operator==(const RowRange &other) const = default;
 };
 
-// Monotonic row retention installed at -[SBHTodayViewController _updateVisibleRowRangeForListView:] + 0x248:
-// keeps [0, max_end) while open so scrolling back up never evicts and recreates widget stacks.
-bool TodayViewNextRowRange(RowRange current, RowRange requested, RowRange *out)
+struct GridRange {
+    uint64_t start_cell;
+    uint32_t size;  // low 16: cols, high 16: rows
+};
+
+struct TodayViewCellState {
+    unsigned cell_visibility = 2;  // 0 = ShowAll, 1 = Partial, 2 = HideAll
+    std::set<uint64_t> visible;
+    std::set<uint64_t> prefetched;
+    uint32_t grid_size = (0xffffu << 16) | 4u;
+
+    RowRange VisibleRowRange() const
+    {
+        if (cell_visibility != 1 || visible.empty()) {
+            return {0, 0};
+        }
+        const uint64_t cols = grid_size & 0xffffu;
+        const uint64_t first_row = *visible.begin() / cols;
+        const uint64_t last_row = *visible.rbegin() / cols;
+        return {first_row, last_row - first_row + 1};
+    }
+
+    void HideAllIcons()
+    {
+        cell_visibility = 2;
+        visible.clear();
+        prefetched.clear();
+    }
+};
+
+std::set<uint64_t> GridRangeCells(GridRange range, uint32_t grid_size)
 {
-    if (requested.length == 0) {
+    std::set<uint64_t> cells;
+    const uint64_t grid_cols = grid_size & 0xffffu;
+    const uint64_t cols = range.size & 0xffffu;
+    const uint64_t rows = (range.size >> 16) & 0xffffu;
+    for (uint64_t r = 0; r < rows; r++) {
+        const uint64_t row_off = r * grid_cols;
+        if (UINT64_MAX - row_off < range.start_cell) {
+            continue;
+        }
+        const uint64_t base = range.start_cell + row_off;
+        for (uint64_t c = 0; c < cols; c++) {
+            cells.insert(base + c);
+        }
+    }
+    return cells;
+}
+
+// Mirrors the 3-stage ARM64 helper chain (rectForIconCoordinate: -> boundedGridSizeForCurrentOrientation ->
+// setVisibleGridRange:) and SBIconListView's setCellVisibility:1 empty-to-HideAll collapse.
+bool ApplyTodayViewUpdate(TodayViewCellState *state, RowRange requested)
+{
+    if (requested == state->VisibleRowRange()) {
         return false;
     }
-    const uint64_t new_end = requested.location + requested.length;
-    const uint64_t old_end = current.location + current.length;
-    if (new_end <= old_end) {
-        return false;
+    const uint64_t grid_cols = state->grid_size & 0xffffu;
+    const uint64_t grid_rows = (state->grid_size >> 16) & 0xffffu;
+    constexpr uint64_t kOverscanRows = 4;
+
+    const uint64_t outer_loc = requested.location < kOverscanRows ? 0 : requested.location - kOverscanRows;
+    uint64_t outer_end = grid_rows;
+    if (requested.location < grid_rows) {
+        const uint64_t loc_plus_k = requested.location + kOverscanRows;
+        const bool overflow = UINT64_MAX - loc_plus_k < requested.length;
+        outer_end = overflow ? grid_rows : std::min(loc_plus_k + requested.length, grid_rows);
     }
-    *out = {0, new_end};
+    const uint64_t outer_len = (requested.location >= grid_rows || requested.length == 0) ? 0 : (outer_end - outer_loc);
+
+    const GridRange vis_range = {
+        grid_cols * requested.location,
+        static_cast<uint32_t>(((requested.length & 0xffffu) << 16) | grid_cols),
+    };
+    const GridRange outer_range = {
+        grid_cols * outer_loc,
+        static_cast<uint32_t>(((outer_len & 0xffffu) << 16) | grid_cols),
+    };
+
+    std::set<uint64_t> visible = GridRangeCells(vis_range, state->grid_size);
+    std::set<uint64_t> prefetched = GridRangeCells(outer_range, state->grid_size);
+    for (uint64_t cell : visible) {
+        prefetched.erase(cell);
+    }
+
+    if (visible.empty() && prefetched.empty()) {
+        state->HideAllIcons();
+        return true;
+    }
+    state->cell_visibility = 1;
+    state->visible = std::move(visible);
+    state->prefetched = std::move(prefetched);
     return true;
+}
+
+std::set<uint64_t> RowCells(uint64_t first_row, uint64_t end_row, uint64_t cols)
+{
+    std::set<uint64_t> cells;
+    for (uint64_t c = first_row * cols; c < end_row * cols; c++) {
+        cells.insert(c);
+    }
+    return cells;
 }
 
 // ARM64 fcmp/fccmp/b.le sequence at -[CCUIContentModuleContainerViewController viewWillLayoutSubviews] + 0x124.
@@ -454,43 +543,165 @@ bool ShouldSkipMinResizeScaling(double min_w, double min_h, double bounds_w, dou
 }
 }  // namespace
 
-TEST(XnuUiScaleSites24B119, TodayViewRetainsScrolledPastRowsWhileOpen)
+TEST(XnuUiScaleSites24B119, TodayViewSeparatesTrueViewportVisibilityFromBoundedPrefetch)
 {
-    const switch_us_site *site = Named("SpringBoardHome folder prefetch budget and Today View row retention");
-    ASSERT_NE(site, nullptr);
-    ASSERT_EQ(site->edits, 2u);
-    const switch_us_edit &edit = site->edit[1];
-    EXPECT_EQ(edit.kind, SWITCH_US_FIXED);
-    EXPECT_EQ(AddressOf(*site, edit, 0), 0x1c5e5a75cu);
-    ASSERT_EQ(edit.length, 32u);
-    ASSERT_EQ(edit.at, 4u);
-    ASSERT_EQ(edit.size, 28u);
+    const switch_us_site *dispatch = Named("SpringBoardHome folder prefetch budget and Today View prefetch dispatch");
+    const switch_us_site *bounds = Named("SpringBoardHome Today View bounded prefetch row range");
+    const switch_us_site *ranges = Named("SpringBoardHome Today View visible and prefetch grid ranges");
+    const switch_us_site *apply = Named("SpringBoardHome Today View atomic visible and prefetch update");
+    ASSERT_NE(dispatch, nullptr);
+    ASSERT_NE(bounds, nullptr);
+    ASSERT_NE(ranges, nullptr);
+    ASSERT_NE(apply, nullptr);
 
-    EXPECT_EQ(Word(edit.stock) >> 26, 0x25u);  // bl visibleRowRange
-    EXPECT_EQ(BranchTarget(AddressOf(*site, edit, 16), Word(edit.stock + 16)), 0x1c5e5a790u);
-    EXPECT_EQ(Word(edit.stock + 20), 0xf94017e0u);  // ldr x0, [sp, #0x28]
+    EXPECT_EQ(dispatch->slot, 1u);
+    EXPECT_EQ(bounds->slot, 2u);
+    EXPECT_EQ(ranges->slot, 3u);
+    EXPECT_EQ(apply->slot, 4u);
+    for (const switch_us_site *s : {dispatch, bounds, ranges, apply}) {
+        EXPECT_TRUE(s->every_scale);
+        ASSERT_EQ(s->edits, 2u);
+    }
 
-    EXPECT_EQ(Word(edit.patched) & 0xff00001fu, 0xb400001bu);  // cbz x27, skip
-    EXPECT_EQ(BranchTarget(AddressOf(*site, edit, 4), Word(edit.patched)), 0x1c5e5a790u);
-    EXPECT_EQ(Word(edit.patched + 4), 0x8b1b0343u);                 // add x3, x26, x27
-    EXPECT_EQ(Word(edit.patched + 8), 0x8b010008u);                 // add x8, x0, x1
-    EXPECT_EQ(Word(edit.patched + 12), 0xeb08007fu);                // cmp x3, x8
-    EXPECT_EQ(Word(edit.patched + 16) & 0xff00001fu, 0x54000009u);  // b.ls skip
-    EXPECT_EQ(BranchTarget(AddressOf(*site, edit, 20), Word(edit.patched + 16)), 0x1c5e5a790u);
-    EXPECT_EQ(Word(edit.patched + 20), 0xf94017e0u);  // ldr x0, [sp, #0x28]
-    EXPECT_EQ(Word(edit.patched + 24), 0xd2800002u);  // mov x2, #0
+    // -[SBIconListView setVisibleRowRange:] (page 0x1c5e54000) stays untouched for SBHLibraryPodFolderView.
+    for (size_t i = 0; i < kCache.count; i++) {
+        EXPECT_NE(kCache.sites[i].page_vmaddr, 0x1c5e54000u);
+    }
 
-    RowRange state = {0, 0};  // hideAllIcons state before open
-    RowRange next = {};
-    ASSERT_TRUE(TodayViewNextRowRange(state, {0, 4}, &next));
-    EXPECT_EQ(next, (RowRange{0, 4}));
-    state = next;
-    ASSERT_TRUE(TodayViewNextRowRange(state, {3, 4}, &next));
-    EXPECT_EQ(next, (RowRange{0, 7}));
-    state = next;
-    // Reversing back to the top or overscrolling empty leaves rows 0..6 live with zero recreations.
-    EXPECT_FALSE(TodayViewNextRowRange(state, {0, 4}, &next));
-    EXPECT_FALSE(TodayViewNextRowRange(state, {UINT64_MAX >> 1, 0}, &next));
+    // Stage 1: stock visibleRowRange check stays intact; only bl setVisibleRowRange: redirects to Stage 2.
+    const switch_us_edit &call_site = dispatch->edit[1];
+    EXPECT_EQ(call_site.kind, SWITCH_US_FIXED);
+    EXPECT_EQ(AddressOf(*dispatch, call_site, 0), 0x1c5e5a760u);
+    ASSERT_EQ(call_site.length, 32u);
+    ASSERT_EQ(call_site.at, 28u);
+    ASSERT_EQ(call_site.size, 4u);
+    EXPECT_EQ(Word(call_site.stock), 0xeb00035fu);      // cmp x26, x0
+    EXPECT_EQ(Word(call_site.stock + 8), 0xeb01037fu);  // cmp x27, x1
+    EXPECT_EQ(BranchTarget(AddressOf(*dispatch, call_site, 12), Word(call_site.stock + 12)), 0x1c5e5a790u);
+    EXPECT_EQ(Word(call_site.stock + 16), 0xf94017e0u);  // ldr x0, [sp, #0x28]
+    EXPECT_EQ(BranchTarget(AddressOf(*dispatch, call_site, 28), Word(call_site.stock + 28)), 0x1c80ed7e0u);
+    EXPECT_EQ(Word(call_site.patched) >> 26, 0x25u);
+    EXPECT_EQ(BranchTarget(AddressOf(*dispatch, call_site, 28), Word(call_site.patched)), 0x1c5fa9e7cu);
+
+    // Stage 2: -[SBIconListView rectForIconCoordinate:] computes bounded +-4-row outer range clamped to [0, gridRows).
+    EXPECT_EQ(AddressOf(*bounds, bounds->edit[0], 0), 0x1c5fa9ea4u);
+    EXPECT_EQ(AddressOf(*bounds, bounds->edit[1], 0), 0x1c5fa9ec4u);
+    ASSERT_EQ(bounds->edit[0].size, 32u);
+    ASSERT_EQ(bounds->edit[1].size, 32u);
+    EXPECT_EQ(BranchTarget(AddressOf(*bounds, bounds->edit[0], 0), Word(bounds->edit[0].patched)),
+              0x1c80d9340u);                                     // gridSizeForCurrentOrientation
+    EXPECT_EQ(Word(bounds->edit[0].patched + 4), 0x53107c0au);   // lsr w10, w0, #16
+    EXPECT_EQ(Word(bounds->edit[0].patched + 8), 0x91001289u);   // add x9, x20, #4
+    EXPECT_EQ(Word(bounds->edit[0].patched + 12), 0xab130129u);  // adds x9, x9, x19
+    EXPECT_EQ(Word(bounds->edit[0].patched + 16), 0xfa4a3122u);  // ccmp x9, x10, #2, lo
+    EXPECT_EQ(Word(bounds->edit[0].patched + 20), 0x9a898149u);  // csel x9, x10, x9, hi
+    EXPECT_EQ(Word(bounds->edit[0].patched + 24), 0xf1001282u);  // subs x2, x20, #4
+    EXPECT_EQ(Word(bounds->edit[0].patched + 28), 0x9a8233e2u);  // csel x2, xzr, x2, lo
+    EXPECT_EQ(Word(bounds->edit[1].patched), 0xcb020129u);       // sub x9, x9, x2
+    EXPECT_EQ(Word(bounds->edit[1].patched + 4), 0xeb0a029fu);   // cmp x20, x10
+    EXPECT_EQ(Word(bounds->edit[1].patched + 8), 0xfa403a64u);   // ccmp x19, #0, #4, lo
+    EXPECT_EQ(Word(bounds->edit[1].patched + 12), 0x9a8903e3u);  // csel x3, xzr, x9, eq
+    EXPECT_EQ(BranchTarget(AddressOf(*bounds, bounds->edit[1], 28), Word(bounds->edit[1].patched + 28)), 0x1c5fa68f8u);
+
+    // Stage 3: -[SBIconListView boundedGridSizeForCurrentOrientation] converts row ranges to grid ranges.
+    EXPECT_EQ(AddressOf(*ranges, ranges->edit[0], 0), 0x1c5fa6908u);
+    EXPECT_EQ(AddressOf(*ranges, ranges->edit[1], 0), 0x1c5fa6928u);
+    ASSERT_EQ(ranges->edit[0].size, 32u);
+    ASSERT_EQ(ranges->edit[1].size, 16u);
+    EXPECT_EQ(Word(ranges->edit[0].patched), 0x92403c08u);       // and x8, x0, #0xffff
+    EXPECT_EQ(Word(ranges->edit[0].patched + 4), 0x9b027d09u);   // mul x9, x8, x2
+    EXPECT_EQ(Word(ranges->edit[0].patched + 8), 0xb3703c68u);   // bfi x8, x3, #16, #16
+    EXPECT_EQ(Word(ranges->edit[0].patched + 12), 0x92403c03u);  // and x3, x0, #0xffff
+    EXPECT_EQ(Word(ranges->edit[0].patched + 16), 0x9b047c62u);  // mul x2, x3, x4
+    EXPECT_EQ(Word(ranges->edit[0].patched + 20), 0xb3703ca3u);  // bfi x3, x5, #16, #16
+    EXPECT_EQ(Word(ranges->edit[1].patched), 0x2a0003e8u);       // mov w8, w0
+    EXPECT_EQ(BranchTarget(AddressOf(*ranges, ranges->edit[1], 12), Word(ranges->edit[1].patched + 12)), 0x1c5face40u);
+
+    // Stage 4: -[SBIconListView setVisibleGridRange:] builds prefetched = outer \ vis and passes both atomically.
+    EXPECT_EQ(AddressOf(*apply, apply->edit[0], 0), 0x1c5face64u);
+    EXPECT_EQ(AddressOf(*apply, apply->edit[1], 0), 0x1c5face98u);
+    ASSERT_EQ(apply->edit[0].size, 32u);
+    ASSERT_EQ(apply->edit[1].at, 12u);
+    ASSERT_EQ(apply->edit[1].size, 4u);
+    EXPECT_EQ(Word(apply->edit[0].patched), 0xa9007fe1u);  // stp x1, xzr, [sp]
+    EXPECT_EQ(BranchTarget(AddressOf(*apply, apply->edit[0], 16), Word(apply->edit[0].patched + 16)),
+              0x1c60222dcu);  // SBHIconGridRangeCellIndexesNotInIconGridRange
+    EXPECT_EQ(BranchTarget(AddressOf(*apply, apply->edit[0], 20), Word(apply->edit[0].patched + 20)),
+              0x1c81198c0u);                                    // objc_claimAutoreleasedReturnValue
+    EXPECT_EQ(Word(apply->edit[0].patched + 24), 0xaa0003f6u);  // mov x22, x0
+    EXPECT_EQ(Word(apply->edit[0].patched + 28), 0xf94003e2u);  // ldr x2, [sp]
+    EXPECT_EQ(Word(apply->edit[1].stock + 12), 0xd2800004u);    // mov x4, #0
+    EXPECT_EQ(Word(apply->edit[1].patched), 0xaa1603e4u);       // mov x4, x22
+    EXPECT_EQ(BranchTarget(AddressOf(*apply, apply->edit[1], 16), Word(apply->edit[1].stock + 16)),
+              0x1c80e8620u);  // setCellVisibility:visibleGridCellIndexes:prefetchedGridCellIndexes:
+
+    // Behavioral model: true viewport visibility, strictly disjoint bounded prefetch in both directions, clean reset.
+    TodayViewCellState state;
+    ASSERT_TRUE(ApplyTodayViewUpdate(&state, {0, 4}));
+    EXPECT_EQ(state.cell_visibility, 1u);
+    EXPECT_EQ(state.visible, RowCells(0, 4, 4));
+    EXPECT_EQ(state.prefetched, RowCells(4, 8, 4));
+    EXPECT_EQ(state.VisibleRowRange(), (RowRange{0, 4}));
+    EXPECT_FALSE(ApplyTodayViewUpdate(&state, {0, 4}));
+
+    // Scrolling down keeps only the actual viewport in visible; scrolled-past rows move to prefetched, not visible.
+    ASSERT_TRUE(ApplyTodayViewUpdate(&state, {3, 4}));
+    EXPECT_EQ(state.visible, RowCells(3, 7, 4));
+    std::set<uint64_t> expected_prefetch = RowCells(0, 3, 4);
+    const std::set<uint64_t> below = RowCells(7, 11, 4);
+    expected_prefetch.insert(below.begin(), below.end());
+    EXPECT_EQ(state.prefetched, expected_prefetch);
+    for (uint64_t cell : state.visible) {
+        EXPECT_EQ(state.prefetched.count(cell), 0u);
+    }
+
+    // Reversing back up moves rows 0..2 from prefetched back into visible without ever leaving the live union.
+    ASSERT_TRUE(ApplyTodayViewUpdate(&state, {0, 4}));
+    EXPECT_EQ(state.visible, RowCells(0, 4, 4));
+    EXPECT_EQ(state.prefetched, RowCells(4, 8, 4));
+
+    // Scrolling far down evicts old rows instead of growing unboundedly.
+    ASSERT_TRUE(ApplyTodayViewUpdate(&state, {12, 4}));
+    EXPECT_EQ(state.visible, RowCells(12, 16, 4));
+    std::set<uint64_t> deep_prefetch = RowCells(8, 12, 4);
+    const std::set<uint64_t> deep_below = RowCells(16, 20, 4);
+    deep_prefetch.insert(deep_below.begin(), deep_below.end());
+    EXPECT_EQ(state.prefetched, deep_prefetch);
+    EXPECT_EQ(state.prefetched.size(), 8u * 4u);
+
+    // Stopping scroll drops stock +1 lookahead row from visible to prefetched (visibleRowRange detects the change).
+    ASSERT_TRUE(ApplyTodayViewUpdate(&state, {12, 5}));
+    EXPECT_EQ(state.VisibleRowRange(), (RowRange{12, 5}));
+    ASSERT_TRUE(ApplyTodayViewUpdate(&state, {12, 4}));
+    EXPECT_EQ(state.visible, RowCells(12, 16, 4));
+    EXPECT_EQ(state.prefetched.count(16 * 4), 1u);
+
+    // Empty viewport (NSNotFound, 0) collapses to HideAll with both sets cleared.
+    constexpr uint64_t kNSNotFound = UINT64_MAX >> 1;
+    ASSERT_TRUE(ApplyTodayViewUpdate(&state, {kNSNotFound, 0}));
+    EXPECT_EQ(state.cell_visibility, 2u);
+    EXPECT_TRUE(state.visible.empty());
+    EXPECT_TRUE(state.prefetched.empty());
+
+    // Reopening after cleanupViews/hideAllIcons restores both viewport visibility and ahead prefetch.
+    state.HideAllIcons();
+    ASSERT_TRUE(ApplyTodayViewUpdate(&state, {0, 4}));
+    EXPECT_EQ(state.visible, RowCells(0, 4, 4));
+    EXPECT_EQ(state.prefetched, RowCells(4, 8, 4));
+
+    // Finite gridRows upper clamping and overflow/OOB guards.
+    TodayViewCellState small_grid;
+    small_grid.grid_size = (10u << 16) | 4u;
+    ASSERT_TRUE(ApplyTodayViewUpdate(&small_grid, {8, 2}));
+    EXPECT_EQ(small_grid.visible, RowCells(8, 10, 4));
+    EXPECT_EQ(small_grid.prefetched, RowCells(4, 8, 4));
+
+    ASSERT_TRUE(ApplyTodayViewUpdate(&small_grid, {10, 4}));  // visLoc >= gridRows -> empty prefetch
+    EXPECT_TRUE(small_grid.prefetched.empty());
+
+    small_grid.HideAllIcons();
+    ASSERT_TRUE(ApplyTodayViewUpdate(&small_grid, {2, UINT64_MAX}));  // 64-bit wrap saturates outer_end to gridRows
+    EXPECT_EQ(small_grid.prefetched, RowCells(0, 2, 4));
 }
 
 TEST(XnuUiScaleSites24B119, ControlCenterModuleScaleSkipsEmptyBounds)
@@ -849,7 +1060,10 @@ TEST(XnuUiScaleSites24B119, OnlyHardwareAndCompatibilitySitesApplyAtScaleOne)
     for (size_t i = 0; i < kCache.count; i++) {
         const std::string name = switch_ui_scale_sites::NameOf(kCache.sites[i]);
         const bool every_scale = name == "SpringBoardHome home screen grid 3x5" ||
-                                 name == "SpringBoardHome folder prefetch budget and Today View row retention" ||
+                                 name == "SpringBoardHome folder prefetch budget and Today View prefetch dispatch" ||
+                                 name == "SpringBoardHome Today View bounded prefetch row range" ||
+                                 name == "SpringBoardHome Today View visible and prefetch grid ranges" ||
+                                 name == "SpringBoardHome Today View atomic visible and prefetch update" ||
                                  name == "MobileGestalt main-screen-scale and screen class" ||
                                  name == "WidgetKit placeholder batch deadline (n + 10) x 5 s" ||
                                  name == "WidgetKit archived image limit of a 2x screen" ||
