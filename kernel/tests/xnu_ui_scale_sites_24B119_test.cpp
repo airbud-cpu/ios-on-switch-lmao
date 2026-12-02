@@ -187,7 +187,8 @@ TEST(XnuUiScaleSites24B119, CoreUiRowBytesAndProgressBar)
 {
     const std::vector<uint32_t> stock = {0x9e790180u, 0x9e790161u, 0x9e630300u, 0x1e600980u, 0x9e790003u};
     const std::vector<uint32_t> row_bytes = {0x9b187c03u, 0xd503201fu, 0xd503201fu};  // mul x3, x0, x24; nop; nop
-    for (const char *name : {"CoreUI PDF vector image row bytes", "CoreUI SVG vector image row bytes"}) {
+    for (const char *name :
+         {"CoreUI PDF vector image row bytes and mutable asset scale", "CoreUI SVG vector image row bytes"}) {
         SCOPED_TRACE(name);
         const switch_us_site *site = Named(name);
         ASSERT_NE(site, nullptr);
@@ -1170,4 +1171,84 @@ TEST(XnuUiScaleSites24B119, SampleAnalysisKnowsTheX1Timebase)
     EXPECT_EQ(Double(rates.stock), 1e-7);
     EXPECT_EQ(Double(rates.stock + 8), 24e6);
     EXPECT_EQ(Double(rates.patched), 19.2e6);
+}
+
+TEST(XnuUiScaleSites24B119, CoreUiAndSecureSlotCeilingScaleConversions)
+{
+    struct Case {
+        const char *name;
+        unsigned edit_index;
+        uint64_t address;
+        uint32_t stock_insn;
+        uint32_t patched_insn;
+    };
+    const Case cases[] = {
+        {"CoreUI PDF vector image row bytes and mutable asset scale", 1, 0x1bc064dd8u, 0x1e780002u, 0x1e680002u},
+        {"CoreUI PDF vector image row bytes and mutable asset scale", 2, 0x1bc065138u, 0x1e790008u, 0x1e690008u},
+        {"CoreUI rendition key lookup ceiling scale", 0, 0x1bc03286cu, 0x9e780108u, 0x9e680108u},
+        {"CoreUI best-match image selection ceiling scale", 0, 0x1bc0f8858u, 0x9e780000u, 0x9e680000u},
+        {"CoreUI icon layer stack ceiling scale", 0, 0x1bc069568u, 0x9e78001au, 0x9e68001au},
+        {"UIKitCore secure slot display scale ceiling", 0, 0x1849fb44cu, 0x1e640008u, 0x1e680008u},
+    };
+    for (const Case &c : cases) {
+        SCOPED_TRACE(c.name);
+        const switch_us_site *site = Named(c.name);
+        ASSERT_NE(site, nullptr);
+        EXPECT_FALSE(site->every_scale);
+        ASSERT_GT(site->edits, c.edit_index);
+        const switch_us_edit &edit = site->edit[c.edit_index];
+        EXPECT_EQ(edit.kind, SWITCH_US_FIXED);
+        EXPECT_EQ(edit.size, 4u);
+        EXPECT_EQ(AddressOf(*site, edit, edit.at), c.address);
+        EXPECT_EQ(Word(edit.stock + edit.at), c.stock_insn);
+        EXPECT_EQ(Word(edit.patched), c.patched_insn);
+        // Only the FP-to-int rounding mode field (bits 20..16, rmode/opcode) changes; registers and width stay identical.
+        EXPECT_EQ(c.stock_insn & 0xffe0ffffu, c.patched_insn & 0xffe0ffffu);
+    }
+
+    auto ceil_scale = [](double scale) { return static_cast<int>(std::ceil(scale)); };
+    EXPECT_EQ(ceil_scale(0.0), 0);
+    EXPECT_EQ(ceil_scale(1.0), 1);
+    EXPECT_EQ(ceil_scale(1.25), 2);
+    EXPECT_EQ(ceil_scale(1.6), 2);
+    EXPECT_EQ(ceil_scale(2.0), 2);
+    EXPECT_EQ(ceil_scale(3.0), 3);
+}
+
+TEST(XnuUiScaleSites24B119, SpringBoardLaunchImagePrefers2xTableAtFractionalScale)
+{
+    const switch_us_site *site = Named("SpringBoard launch image 2x preference table at fractional scale");
+    ASSERT_NE(site, nullptr);
+    EXPECT_FALSE(site->every_scale);
+    EXPECT_EQ(site->slot, 5u);
+    ASSERT_EQ(site->edits, 2u);
+
+    const switch_us_edit &imm = site->edit[0], &select = site->edit[1];
+    EXPECT_EQ(AddressOf(*site, imm, imm.at), 0x2278a8578u);
+    EXPECT_EQ(Word(imm.stock + imm.at), switch_a64_fmov_d_int(0, 2));
+    EXPECT_EQ(Word(imm.patched), switch_a64_fmov_d_int(0, 1));
+
+    EXPECT_EQ(AddressOf(*site, select, select.at), 0x2278a8594u);
+    EXPECT_EQ(Word(select.stock + select.at), 0x9a8a1129u);      // csel x9, x9, x10, ne
+    EXPECT_EQ(Word(select.stock + select.at + 4), 0x1e602100u);  // fcmp d8, d0
+    EXPECT_EQ(Word(select.stock + select.at + 8), 0x9a89011bu);  // csel x27, x8, x9, eq
+    EXPECT_EQ(Word(select.patched), 0x9a8a1108u);                // csel x8, x8, x10, ne
+    EXPECT_EQ(Word(select.patched + 4), 0x1e602100u);            // fcmp d8, d0
+    EXPECT_EQ(Word(select.patched + 8), 0x9a89c11bu);            // csel x27, x8, x9, gt
+
+    auto table_for = [](double scale, bool patched) -> int {
+        if (!patched) {
+            const int x9 = (scale != 3.0) ? 1 : 3;
+            return (scale == 2.0) ? 2 : x9;
+        }
+        const int x8 = (scale != 3.0) ? 2 : 3;
+        return (scale > 1.0) ? x8 : 1;
+    };
+    EXPECT_EQ(table_for(1.25, false), 1);
+    EXPECT_EQ(table_for(1.6, false), 1);
+    EXPECT_EQ(table_for(1.25, true), 2);
+    EXPECT_EQ(table_for(1.6, true), 2);
+    for (double stock_scale : {0.0, 1.0, 2.0, 3.0}) {
+        EXPECT_EQ(table_for(stock_scale, true), table_for(stock_scale, false)) << stock_scale;
+    }
 }
