@@ -137,12 +137,21 @@ void publishDirectSlotPins()
     __atomic_store_n(&asyncPresent->directSlotPinnedMask, mask, __ATOMIC_RELEASE);
 }
 
-void releaseAsyncResultRefs(AsyncPresentResult &res)
+static void releaseAsyncResultRefs(AsyncPresentResult &res)
 {
     OSSafeReleaseNULL(res.surface);
     OSSafeReleaseNULL(res.memory);
     res = {};
 }
+
+struct ScopedAsyncResultRefs {
+    AsyncPresentResult &res;
+
+    ~ScopedAsyncResultRefs()
+    {
+        releaseAsyncResultRefs(res);
+    }
+};
 
 void startPresentWorker()
 {
@@ -727,6 +736,7 @@ bool dispatchPreparedResult()
     AsyncPresentResult res = asyncPresent->preparedResult;
     asyncPresent->preparedResult = {};
     asyncPresent->hasPreparedResult = false;
+    ScopedAsyncResultRefs resGuard{res};
     planeShownUi = res.surface;
     scanReturnKick(res.request, res.memory);
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
@@ -742,13 +752,11 @@ bool dispatchPreparedResult()
                 planeNextSet = false;
                 native_legacy_transfer_observed(kIOReturnAborted, res.request, 0);
                 retireSwapUnshown(res.request, kNoBuffer);
-                releaseAsyncResultRefs(res);
                 return true;
             }
             if (res.snapError == -16 || res.snapError == SWITCH_GPU_BACKING_STALE) {
                 asyncPresent->pipeline.releasePreparing();
                 publishDirectSlotPins();
-                releaseAsyncResultRefs(res);
                 (void)deferSource(res.request, planeShownUi);
                 return true;
             }
@@ -757,7 +765,6 @@ bool dispatchPreparedResult()
             planeNextSet = false;
             asyncPresent->pipeline.releasePreparing();
             publishDirectSlotPins();
-            releaseAsyncResultRefs(res);
             deferHead(res.request, "direct slot is still pending");
             return true;
         } else {
@@ -769,7 +776,6 @@ bool dispatchPreparedResult()
                 asyncPresent->pipeline.completePreparedDirectVisible();
                 publishDirectSlotPins();
                 tegra_gm20b_scanout_presented(ticksNs(kickAt));
-                releaseAsyncResultRefs(res);
                 rekick = true;
                 return true;
             }
@@ -819,10 +825,8 @@ bool dispatchPreparedResult()
                 untakeOffer(res.request);
                 asyncPresent->pipeline.releasePreparing();
                 publishDirectSlotPins();
-                releaseAsyncResultRefs(res);
                 return false;
             }
-            releaseAsyncResultRefs(res);
             tryPipelineNextSwap();
             return true;
         }
@@ -830,7 +834,6 @@ bool dispatchPreparedResult()
     if (res.directAllowed && ring.target() == kNoBuffer) {
         asyncPresent->pipeline.releasePreparing();
         publishDirectSlotPins();
-        releaseAsyncResultRefs(res);
         deferHead(res.request, "no scan surface is free for the frame");
         return true;
     }
@@ -886,17 +889,13 @@ bool dispatchPreparedResult()
                 gpuRetired = false;
                 asyncPresent->pipeline.releasePreparing();
                 publishDirectSlotPins();
-                releaseAsyncResultRefs(res);
                 return false;
             }
-            releaseAsyncResultRefs(res);
             tryPipelineNextSwap();
             return true;
         }
     }
     asyncPresent->pipeline.releasePreparing();
     publishDirectSlotPins();
-    const bool fellBack = kickFallbackAfterPrepare(res);
-    releaseAsyncResultRefs(res);
-    return fellBack;
+    return kickFallbackAfterPrepare(res);
 }

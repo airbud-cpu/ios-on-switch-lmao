@@ -241,6 +241,8 @@ TEST(AsyncPresentDisplaySource, WarmFastPathAndFailureCancelHoldInvariants)
     const CodeText dispatch = Block(asyncSrc, "bool dispatchPreparedResult()");
     EXPECT_TRUE(dispatch.has("res.directVisible || directSlotVisible(res.directEntry)"));
     EXPECT_TRUE(dispatch.has("pipelined && asyncPresent->preparedResult.directAllowed"));
+    EXPECT_TRUE(dispatch.has("ScopedAsyncResultRefs resGuard{res};"));
+    EXPECT_FALSE(dispatch.has("releaseAsyncResultRefs(res);"));
     const CodeText pipeline = Block(asyncSrc, "void tryPipelineNextSwap()");
     EXPECT_TRUE(pipeline.has("presentNotDue(request, true)"));
     EXPECT_TRUE(pipeline.has("warmDirectSlot("));
