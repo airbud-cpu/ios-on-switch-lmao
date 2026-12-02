@@ -109,6 +109,14 @@ host_test(
 )
 
 host_test(
+    name = "switch_frame_miss_test",
+    srcs = [
+        "switch_frame_miss_test.cpp",
+        "//drivers/NativeMobileDisplay:SwitchFrameMiss.h",
+    ],
+)
+
+host_test(
     name = "switch_slow_present_test",
     srcs = [
         "switch_slow_present_test.cpp",

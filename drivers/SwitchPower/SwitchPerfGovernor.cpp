@@ -246,9 +246,6 @@ bool step(const switchperf::Config &config, uint64_t now, bool *boot, uint64_t *
     const uint64_t until = switchperf::boostUntil();
     if (until > now)
         switch_gov_boost(&gTick.gov, gTick.gov.count - 1, until, now);
-#if SWITCH_STATS_POWER
-    switchperf::lineWindow(&gTick.stats, shares, config.tunables.up_permille);
-#endif
     const uint64_t bootUntil = __atomic_load_n(&switchperf::gBootUntil, __ATOMIC_RELAXED);
     *boot = now < bootUntil;
     if (*boot)
@@ -262,6 +259,7 @@ bool step(const switchperf::Config &config, uint64_t now, bool *boot, uint64_t *
     __atomic_store_n(&switchperf::gSfiWanted, sfi, __ATOMIC_RELEASE);
     const bool sfiMoved = sfi != __atomic_load_n(&switchperf::gSfiApplied, __ATOMIC_RELAXED);
 #if SWITCH_STATS_POWER
+    switchperf::lineWindow(&gTick.stats, shares, config.tunables.up_permille, sfi);
     if (now >= gTick.logDue) {
         gTick.logDue = now + config.logWindow;
         switchperf::linePublish(&gTick.stats, &gTick.gov, now);
@@ -513,6 +511,9 @@ unsigned switchperf::take(char *line, size_t len)
     if (sfi != __atomic_load_n(&gSfiApplied, __ATOMIC_RELAXED)) {
         __atomic_store_n(&gSfiApplied, sfi, __ATOMIC_RELEASE);
         switch_sfi_set_interactive(sfi);
+#if DEVELOPMENT || DEBUG
+        os_log(OS_LOG_DEFAULT, "SwitchPerf: interactive SFI %s", sfi ? "on" : "off");
+#endif
     }
 #if SWITCH_STATS_POWER
     LineTaken taken = {};

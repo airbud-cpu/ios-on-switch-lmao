@@ -485,6 +485,7 @@ TEST_F(SwitchPerfCallouts, TheTenSecondLineCountsTheOwnersWakes)
     EXPECT_NE(text.find("boosts touch 1 frame 0 launch 0 (0 foreground)"), std::string::npos) << text;
     EXPECT_NE(text.find("; owner wakes: tick "), std::string::npos) << text;
     EXPECT_NE(text.find(", touch 1, frame 0, launch 0"), std::string::npos) << text;
+    EXPECT_NE(text.find("; sfi "), std::string::npos) << text;
 }
 
 // One utility thread spinning on one CPU while the others idle: the clock goes to the top as before (the decision is
@@ -710,4 +711,33 @@ TEST_F(SwitchPerfCallouts, InteractiveSfiEngagesOnlyUnderInteractiveContentionAn
     EXPECT_TRUE(gInteractiveSfi.load(std::memory_order_relaxed));
     switchperf::stop();
     EXPECT_FALSE(gInteractiveSfi.load(std::memory_order_relaxed));
+}
+
+TEST_F(SwitchPerfCallouts, TheTenSecondLineReportsSfiActiveWindowsAndTransitions)
+{
+    char line[960] = "";
+    unsigned lines = 0;
+    for (unsigned step = 0; lines < 2 && step < 3000; ++step) {
+        const uint64_t start = gNow.load();
+        const bool burst = (lines == 1 && step >= 1260 && step < 1280);
+        if (lines == 1 && step == 1260)
+            switch_perf_hint(SWITCH_PERF_HINT_TOUCH);
+        for (uint32_t cpu = 0; cpu < 4; ++cpu)
+            contextSwitch(cpu, !burst, start);
+        gNow = start + 8 * kMs;
+        line[0] = 0;
+        tick(gNow);
+        switchperf::applied(switchperf::take(line, sizeof(line)));
+        if (line[0])
+            ++lines;
+    }
+    const std::string text = line;
+    const size_t at = text.find("; sfi ");
+    ASSERT_NE(at, std::string::npos) << text;
+    unsigned active = 0, windows = 0, transitions = 0;
+    ASSERT_EQ(sscanf(text.c_str() + at, "; sfi %u/%u windows (%u transitions)", &active, &windows, &transitions), 3)
+        << text;
+    EXPECT_GT(active, 0u);
+    EXPECT_LT(active, windows);
+    EXPECT_EQ(transitions, 2u);
 }
