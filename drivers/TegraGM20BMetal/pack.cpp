@@ -172,6 +172,14 @@ bool Pack::loadWithMapLimit(const char *path, uint64_t stack, uint64_t mapSoftLi
         }
     }
 
+    for (const Planned &p : planned) {
+        if (roundUp(p.end - p.fileOff, page) >= kPackMapGuardLimit) {
+            ::close(fd);
+            reset();
+            err = "pack section too large for one mapping";
+            return false;
+        }
+    }
     mappings_.reserve(planned.size());
     for (const Planned &p : planned) {
         const uint64_t bytes = p.end - p.fileOff;

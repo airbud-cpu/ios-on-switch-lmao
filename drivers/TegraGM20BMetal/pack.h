@@ -98,10 +98,11 @@ struct PackHeader {
 constexpr uint64_t kPackTierAlign = 128 << 10;
 constexpr uint64_t kPackMapGrain = 64 << 10;
 constexpr uint64_t kPackProgramPrefetchBytes = 0x1000;
-// Soft per-mmap cap in Pack::load so every mapping stays strictly under XNU's 1 GiB
-// kGUARD_EXC_LARGE_ALLOCATION_TELEMETRY threshold.
-constexpr uint64_t kPackMapSoftLimit = 512ULL << 20;
+// XNU reports a task's first non-fixed mapping of kPackMapGuardLimit or more (kGUARD_EXC_LARGE_ALLOCATION_TELEMETRY),
+// so Pack::load keeps every mapping under it and refuses a pack whose one section cannot fit. A pack under the soft
+// limit is one mapping.
 constexpr uint64_t kPackMapGuardLimit = 1ULL << 30;
+constexpr uint64_t kPackMapSoftLimit = kPackMapGuardLimit - kPackMapGrain;
 
 // A program's constant buffer as the pack and the runtime's capture name it: its nvk_cbuf_type in bits 0-2, and for a uniform
 // buffer's descriptor (CbufUbo) its byte offset in set 0 / 16 in bits 3-7, or 0 where the offset is past 496 bytes and the

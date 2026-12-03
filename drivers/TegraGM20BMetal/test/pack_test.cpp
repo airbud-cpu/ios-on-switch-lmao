@@ -561,4 +561,39 @@ TEST(GM20BPack, OverOneGiBPackSplitsBelowGuardLimit)
     EXPECT_EQ(pack.section<uint8_t>(gm20b::PackHeap)[0x4000], heapTag);
 }
 
+// A sparse pack of `fileSize` bytes whose heap section is `heapBytes` long, loaded with the default limits
+bool loadSparsePack(const char *name, uint64_t fileSize, uint64_t heapBytes, gm20b::Pack &pack, std::string &err)
+{
+    const std::string path = std::string(getenv("TEST_TMPDIR") ?: "/tmp") + "/" + name;
+    const int fd = ::open(path.c_str(), O_CREAT | O_TRUNC | O_RDWR, 0600);
+    if (fd < 0 || ::ftruncate(fd, off_t(fileSize)))
+        return false;
+    gm20b::PackHeader h = {};
+    memcpy(h.magic, "GM20BPK1", 8);
+    h.version = gm20b::kPackVersion;
+    h.section[gm20b::PackHeap] = {128ULL << 10, heapBytes};
+    const bool written = ::pwrite(fd, &h, sizeof h, 0) == ssize_t(sizeof h);
+    ::close(fd);
+    const bool ok = written && pack.load(path.c_str(), 0, err);
+    ::unlink(path.c_str());
+    return ok;
+}
+
+TEST(GM20BPack, APackUnderTheGuardLimitIsOneMapping)
+{
+    // 21H461's pack is 643 MiB.
+    gm20b::Pack pack;
+    std::string err;
+    ASSERT_TRUE(loadSparsePack("under-1gib.bin", 644ULL << 20, 600ULL << 20, pack, err)) << err;
+    EXPECT_EQ(pack.mappingCount(), 1u);
+}
+
+TEST(GM20BPack, ASectionTheGuardLimitCannotHoldIsRefused)
+{
+    gm20b::Pack pack;
+    std::string err;
+    EXPECT_FALSE(loadSparsePack("heap-1gib.bin", 1100ULL << 20, 1024ULL << 20, pack, err));
+    EXPECT_EQ(err, "pack section too large for one mapping");
+}
+
 }  // namespace
