@@ -70,10 +70,10 @@
 #include "SwitchSBIM.h"
 #include "SwitchSwapZeroLayer.h"
 #include "SwitchTimedPresent.h"
-#if SWITCH_IPSW_KIND_24B119
-#include "SwitchRelbufInfo.h"
 #include "SwitchSwapStage.h"
 #include "SwitchKindCheck.h"
+#if SWITCH_IPSW_KIND_24B119
+#include "SwitchRelbufInfo.h"
 #endif
 #include "../SwitchSuspend/SwitchSleepSteps.h"
 #include "../TegraVIC/TegraVICConfig.h"
