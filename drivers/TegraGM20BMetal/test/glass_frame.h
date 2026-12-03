@@ -26,6 +26,8 @@ struct Features {
     bool xrWritten = false;  // a pass samples an extended-range texture a blit of the frame wrote
     bool signal = false;     // a shared event signalled between two elements
     bool wait = false;       // a wait between two elements for a shared event value reached before the frame
+    bool waitFirst = false;  // such a wait before the frame's first encoder
+    bool waitEach = false;   // and one before every element
 };
 
 struct Opened {
@@ -77,7 +79,7 @@ struct Scene {
     id<MTLTexture> mipped, xr, xrSource, xrCopy;
     id<MTLHeap> heap;
     id<MTLSharedEvent> signalled, waited;
-    uint64_t signals = 0;
+    uint64_t signals = 0, waits = 0;
 };
 
 inline uint32_t levelSide(uint32_t side, int level)
@@ -161,8 +163,8 @@ inline void midway(id<MTLCommandBuffer> cb, Scene &s, const Features &features, 
     if (features.signal)
         [cb encodeSignalEvent:s.signalled value:++s.signals];
     if (features.wait) {
-        s.waited.signaledValue = frame + 1;
-        [cb encodeWaitForEvent:s.waited value:frame + 1];
+        s.waited.signaledValue = ++s.waits;
+        [cb encodeWaitForEvent:s.waited value:s.waits];
     }
     if (features.xr) {
         pass(cb, dest, false, s.xr, 1, frame);
@@ -189,6 +191,12 @@ inline void record(id<MTLCommandBuffer> cb, Scene &s, const Features &features, 
         if (paced)
             paced();
     };
+    const auto reachedWait = [&] {
+        s.waited.signaledValue = ++s.waits;
+        [cb encodeWaitForEvent:s.waited value:s.waits];
+    };
+    if (features.waitFirst)
+        reachedWait();
     pass(cb, dest, true, nil, 4, frame);
     ended();
     pass(cb, dest, false, nil, 4, frame);
@@ -196,6 +204,8 @@ inline void record(id<MTLCommandBuffer> cb, Scene &s, const Features &features, 
     for (int element = 0; element < kElements; element++) {
         if (element == kElements / 2)
             midway(cb, s, features, dest, frame, paced);
+        if (features.waitEach)
+            reachedWait();
         std::vector<id<MTLTexture>> levels = s.levels;
         if (features.heap)
             for (int level = 0; level <= kLevels; level++)

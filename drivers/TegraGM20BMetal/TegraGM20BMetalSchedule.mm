@@ -804,6 +804,7 @@ static void applyChange(GM20BState &r, const SwitchMetalScheduleChange &change)
             cb->_submitOwner.clearIf(r.submitThread.load(std::memory_order_relaxed));
             gm20bChanged(cb);
         } else {
+            gm20bFoldReachedWaits(cb);
             const bool workerBusy = r.waiting.committed() > 1 || r.waiting.parked() != 0;
             tryEarlySchedule(r, cb, false, workerBusy, false);
         }
@@ -1014,6 +1015,7 @@ void submitLoop()
             };
             NSError *error = failed();
             if (!error) {
+                gm20bFoldReachedWaits(cb);
                 blocked = eventReadiness(cb, deadline) == gm20b::EventReadiness::blocked;
                 if (blocked)
                     wait = eventWait(cb);

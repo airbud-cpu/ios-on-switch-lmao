@@ -504,7 +504,7 @@ bool SwitchMetalRangeEncode::command(size_t at, const SwitchMetalPlanOperation &
         break;
     }
     case OpSignalEvent:
-        if (!isInlineSignal(cb, at))
+        if (!ahead_ && !isInlineSignal(cb, at))
             break;
         computeUnit_ = false;
         rc->endPredicationUnit();

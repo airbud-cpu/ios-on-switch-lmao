@@ -360,7 +360,7 @@ void gm20bPipelineFailed(SwitchMetalCommandBuffer *cb)
         giveBack(cb->_pipelineVeto.load(std::memory_order_acquire) ?: uint32_t(VetoFailed));
 }
 
-bool gm20bPipelineTake(SwitchMetalCommandBuffer *cb, size_t from)
+bool gm20bPipelineTake(SwitchMetalCommandBuffer *cb, size_t from, size_t to)
 {
     Ahead &a = ahead();
     erasePending(a, cb, true);
@@ -379,6 +379,10 @@ bool gm20bPipelineTake(SwitchMetalCommandBuffer *cb, size_t from)
     }
     if (!gRM->raw->channelCurrent(encode.generation())) {
         giveBack(VetoDevice);
+        return false;
+    }
+    if (encode.position() > to) {
+        giveBack(VetoOps);
         return false;
     }
 #if SWITCH_METAL_DIAGNOSTICS

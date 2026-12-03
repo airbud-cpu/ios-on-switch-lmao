@@ -5550,16 +5550,32 @@ facade_test(
 )
 
 # A Control Center shaped frame of the render server's (glass_frame.h): what stops its encode ahead, how its early
-# schedule comes out and what its commit costs, a row per thing such frames add (outputs/glass_frame.txt)
-facade_test(
-    name = "facade_glass_frame_test",
+# schedule comes out and what its commit costs, a row per thing such frames add (outputs/glass_frame.txt), and events
+# the worker and the commit judge apart; plain and thread-sanitized
+[facade_test(
+    name = "facade_glass_frame" + suffix + "_test",
     size = "medium",
     srcs = [
         "facade_glass_frame_test.cpp",
         "glass_frame.h",
         "scale_frames.h",
     ],
-)
+    copts = tsan,
+    env = {"TSAN_OPTIONS": "halt_on_error=1:report_signal_unsafe=0"},
+    linkopts = tsan,
+    plugin = plugin,
+) for suffix, plugin, tsan in [
+    (
+        "",
+        "_host",
+        [],
+    ),
+    (
+        "_tsan",
+        "_tsan",
+        ["-fsanitize=thread"],
+    ),
+]]
 
 # Core Animation's catch-all state named by its label and its draws counted in the rates line (ca_catch_all.h)
 facade_test(
