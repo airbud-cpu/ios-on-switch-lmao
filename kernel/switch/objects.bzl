@@ -193,6 +193,8 @@ _KPROF_OBJECTS = {
         "osfmk/vm/vm_fault.c",
         "osfmk/vm/bsd_vm.c",
         "osfmk/vm/vm_object.c",
+        "osfmk/vm/vm_resident.c",
+        "osfmk/arm/pmap/pmap.c",
         "osfmk/arm64/sleh.c",
     ],
     "bsd": [

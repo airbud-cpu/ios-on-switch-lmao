@@ -346,6 +346,12 @@ static inline bool switch_vm_contig_block_start(uint64_t obj_offset, uint8_t pha
     return true;
 }
 
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_KPROF) && SWITCH_KPROF
+#define SWITCH_HINT_COUNT(counter) os_atomic_inc(&(counter), relaxed)
+#else
+#define SWITCH_HINT_COUNT(counter) ((void)0)
+#endif
+
 #ifdef __cplusplus
 }
 #endif
