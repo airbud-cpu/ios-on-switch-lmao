@@ -163,7 +163,7 @@ static inline void high_fenced(struct tgm_chan *chan, u32 from, u32 done)
 
 	tgm_deadline_clock(now, now_pt);
 	end_pt = stats_on() && last->end.payload == done ? last->end.ns : now_pt;
-	if (!chan->kernel && n && st->start.payload == from + 1)
+	if (stats_on() && !chan->kernel && n && st->start.payload == from + 1)
 		sample = tgm_deadline_pt_ns(tgm_gpu_span(end_pt, st->start.ns, tgm_high_end_pt));
 	if (!sample) {
 		for (i = 0; !biased && i < n; i++)

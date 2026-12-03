@@ -165,7 +165,7 @@ static int chan_new(struct tgm_vm *vm, const void *vm_owner, volatile uint32_t *
 	chan->event_through = chan->submitted;
 	switch_gpu_jobs_init(&chan->jobs, chan->submitted);
 	switch_gpu_quiet_init(&chan->quiet, chan->submitted);
-#if TGM_STATS
+#if TGM_JOB_STAMPS
 	chan->stat_done = chan->submitted;
 #endif
 	chan->woken_done = chan->submitted;
