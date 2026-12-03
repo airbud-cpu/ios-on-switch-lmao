@@ -96,3 +96,34 @@ TEST(SwitchThermalRungGate, AStalledFanCloses)
     in.drive = 0;
     EXPECT_FALSE(open(in, &hot));
 }
+
+// PLLX is read only while SOC_THERM calls back on each degree: with no listener nothing re-reads it as the die heats.
+TEST(SwitchThermalRungGate, PllxUnwatchedIsUnread)
+{
+    EXPECT_TRUE(switch_rung_pllx_known(true, 0));
+    EXPECT_FALSE(switch_rung_pllx_known(false, 0)) << "switch_soctherm_listen failed";
+    EXPECT_FALSE(switch_rung_pllx_known(true, -1)) << "SOC_THERM not up";
+    bool hot = false;
+    const switch_rung_inputs unwatched = {true, switch_rung_pllx_known(false, 0), 40000, 102, true, false};
+    const switch_rung_thermal view = switch_rung_view(&unwatched, false, kTachMin);
+    hot = switch_rung_pllx_hot(hot, view.pllx_read, view.pllx_millic);
+    EXPECT_FALSE(switch_rung_thermal_open(&view, hot));
+}
+
+// The perf thread's view of the work loop's hand-over: nothing handed over yet (start, after sleep) is closed; what was
+// handed over is used as is.
+TEST(SwitchThermalRungGate, TheViewOfInputsNotHandedOverIsClosed)
+{
+    switch_rung_inputs in = {false, true, 40000, 102, true, false};
+    bool hot = false;
+    switch_rung_thermal view = switch_rung_view(&in, false, kTachMin);
+    hot = switch_rung_pllx_hot(hot, view.pllx_read, view.pllx_millic);
+    EXPECT_FALSE(switch_rung_thermal_open(&view, hot));
+    in.valid = true;
+    hot = false;
+    view = switch_rung_view(&in, false, kTachMin);
+    hot = switch_rung_pllx_hot(hot, view.pllx_read, view.pllx_millic);
+    EXPECT_TRUE(switch_rung_thermal_open(&view, hot));
+    view = switch_rung_view(&in, true, kTachMin);
+    EXPECT_FALSE(switch_rung_thermal_open(&view, hot)) << "the perf thread's own diode cap index";
+}
