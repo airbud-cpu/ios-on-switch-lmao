@@ -5266,9 +5266,11 @@ void NativeSwitchBlock::releaseResources()
         trim = {};
     }
     freeAdma();
-    if (!ahead.released())
-        panic("SwitchSD: read-ahead buffer released while %u reads copy from it", ahead.pins);
-    switch_dma_free(&aheadMemory);
+    if (ahead.released()) {
+        switch_dma_free(&aheadMemory);
+    } else {
+        IOLog("SwitchSD: read-ahead buffer released while reads copy from it; left allocated, read-ahead off\n");
+    }
     switch_dma_free(&sinkMemory);
     sinkPA = 0;
     gapsOn = false;
@@ -5649,9 +5651,11 @@ bool NativeSwitchBlock::setup()
             }
         }
         gapsOn = sinkPA != 0;
-        if (!switch_dma_alloc(&aheadMemory, static_cast<size_t>(kSwitchSdAheadSectors) * kSector,
-                              0x00000000ffffffffULL & ~(kAdmaPage - 1)) ||
-            (aheadMemory.pa & (kAdmaPage - 1)) || !cacheableRam(aheadMemory.pa))
+        // A buffer an earlier release left allocated under a copy stays where it is, and stays unused.
+        if (!aheadMemory.va &&
+            (!switch_dma_alloc(&aheadMemory, static_cast<size_t>(kSwitchSdAheadSectors) * kSector,
+                               0x00000000ffffffffULL & ~(kAdmaPage - 1)) ||
+             (aheadMemory.pa & (kAdmaPage - 1)) || !cacheableRam(aheadMemory.pa)))
             switch_dma_free(&aheadMemory);
         IOLog("SwitchSD: ADMA2 on: commands up to %u KiB read, %u KiB write, every page below %llu GiB straight to the "
               "card%s; multi-block commands framed by %s; gap reads %s\n",

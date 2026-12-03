@@ -43,6 +43,8 @@ struct SwitchSdReadAhead {
     // Reads copying out of the buffer with the queue's lock dropped. Their bytes were the card's when each was
     // answered, so ending the buffer leaves them be; a fill would overwrite them, so none begins until they are done.
     uint32_t pins = 0;
+    // Set for good by a release that found a read still copying (released()).
+    bool off = false;
     uint64_t nextLba = 0;
     unsigned run = 0;
 
@@ -53,7 +55,7 @@ struct SwitchSdReadAhead {
 
     bool holds(uint64_t at, uint32_t n) const
     {
-        return state == SwitchSdAheadState::kValid && awake && at >= lba && at + n <= lba + sectors;
+        return state == SwitchSdAheadState::kValid && awake && !off && at >= lba && at + n <= lba + sectors;
     }
 
     // Counts the read into the run. The sectors to read from `at` in its place (it and what follows it, up to `end`,
@@ -62,7 +64,7 @@ struct SwitchSdReadAhead {
     {
         run = at == nextLba ? run + 1 : 0;
         nextLba = at + n;
-        if (filling() || pins || !awake || n > kSwitchSdAheadMaxRead || run < kSwitchSdAheadRun)
+        if (filling() || pins || !awake || off || n > kSwitchSdAheadMaxRead || run < kSwitchSdAheadRun)
             return 0;
         const uint64_t left = end - at;
         return left < kSwitchSdAheadSectors ? static_cast<uint32_t>(left) : kSwitchSdAheadSectors;
@@ -101,15 +103,16 @@ struct SwitchSdReadAhead {
         awake = true;
     }
 
-    // The driver's buffer is going and nothing of it is in flight. False, and nothing done, while a read still copies
-    // out of it: freeing the buffer then would pull it from under the copy.
+    // The driver's buffer is going, which ends it. False when a read still copies out of it, now or at an earlier
+    // release: freeing the memory would pull it from under the copy, so the driver leaves it allocated, and the
+    // buffer neither answers nor fills again.
     bool released()
     {
-        if (pins)
-            return false;
         end();
         nextLba = 0;
-        return true;
+        if (pins)
+            off = true;
+        return !off;
     }
 };
 
