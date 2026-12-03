@@ -889,6 +889,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     struct ValidatedTimelines {
         FrameTimeline at[kValidated];
     };
+
     ValidatedTimelines *validatedTl = nullptr;
 #endif
     uint32_t validatedEvicted = 0, validatedStale = 0;  // the gate's
@@ -1750,12 +1751,17 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     SwitchRecorderPacing recorderPacing;
 #endif
 
+    // Whether a present at `stamp` belongs to a touch's motion: within a fling's deceleration of the last touch interrupt
+    static bool touchMotion(uint64_t stamp)
+    {
+        const uint64_t touch = switch_touch_last_interrupt();
+        return touch && stamp >= touch && Span::ticksToUs(stamp - touch) < SwitchFrameMiss::kCoastUs;
+    }
+
     void noteMissedFrame(uint64_t stamp)
     {
         const uint64_t period = vsyncInterval ? Span::ticksToUs(vsyncInterval) : 16667;
-        const uint64_t touch = switch_touch_last_interrupt();
-        const bool touched = touch && stamp >= touch && Span::ticksToUs(stamp - touch) < SwitchFrameMiss::kCoastUs;
-        if (frameMiss.present(Span::ticksToUs(stamp), period, kGapUs, touched))
+        if (frameMiss.present(Span::ticksToUs(stamp), period, kGapUs, touchMotion(stamp)))
             switch_perf_hint(SWITCH_PERF_HINT_FRAME_MISS);
     }
 
@@ -1764,7 +1770,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
 #if SWITCH_RECORDER
         const uint64_t period = vsyncInterval ? Span::ticksToUs(vsyncInterval) : 16667;
         const SwitchRecorderPacing::Verdict pacing =
-            recorderPacing.present(Span::ticksToUs(stamp), period, kGapUs, idleSincePresent);
+            recorderPacing.present(Span::ticksToUs(stamp), period, idleSincePresent, touchMotion(stamp));
         if (pacing.kind == SwitchRecorderPacing::kLate)
             switch_recorder_late_frame(pacing.value);
         else if (pacing.kind == SwitchRecorderPacing::kSlow)

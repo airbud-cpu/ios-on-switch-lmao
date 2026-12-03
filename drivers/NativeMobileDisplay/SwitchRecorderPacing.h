@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The flight recorder's pacing triggers (--//kernel:recorder), from each present's time alone: a present kLatePeriods or
-// more after the one before, and a steady slow scene, where a whole second's presents mostly came two periods or more
-// apart while the screen kept changing. A steady 30 Hz compositor never misses by six periods and never holds a main
-// thread for 250 ms, so only the second trigger sees it. It fires once per slow stretch and arms again after a second
-// paced well. A screen that went still (an interval of gapUs or more, or no vsync client since the last present) is
-// neither, and ends the second being judged.
+// The flight recorder's pacing triggers (--//kernel:recorder), judged at each present while a touch's motion runs
+// (`touched`): nothing a finger moves is meant to run below the panel's rate, and without a touch 30 Hz video, 24 Hz
+// film and slower content have the same cadence as a slow scene.
+//  - Late: a present kLatePeriods or more after the one before it while the compositor kept asking for vsync, however
+//    long: the screen froze under the finger.
+//  - Slow: a whole second's presents mostly came two periods or more apart while the screen kept changing. A steady
+//    30 Hz compositor never misses by six periods and never holds a main thread for 250 ms, so only this one sees it.
+//    It fires once per slow stretch and arms again after a second paced well.
+// A screen that went still (`idle`: no vsync client since the last present) is neither, and ends the second being
+// judged.
 #pragma once
 #include <stdint.h>
 
@@ -27,20 +31,22 @@ public:
         uint64_t value;
     };
 
-    Verdict present(uint64_t nowUs, uint64_t periodUs, uint64_t gapUs, bool idle)
+    Verdict present(uint64_t nowUs, uint64_t periodUs, bool idle, bool touched)
     {
         const bool had = lastUs != 0 && nowUs > lastUs && periodUs != 0;
         const uint64_t us = had ? nowUs - lastUs : 0;
         lastUs = nowUs;
-        if (!had || us >= gapUs || idle) {
+        if (!had || idle || !touched) {
             restart(nowUs);
             return {kNone, 0};
         }
         const uint64_t periods = (us + periodUs / 2) / periodUs;
+        if (periods >= kLatePeriods) {
+            restart(nowUs);
+            return {kLate, us};
+        }
         ++presents;
         slow += periods >= 2 ? 1 : 0;
-        if (periods >= kLatePeriods)
-            return {kLate, us};
         if (nowUs - windowUs < kWindowUs)
             return {kNone, 0};
         const Verdict judged = judge();
