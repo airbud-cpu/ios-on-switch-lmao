@@ -12,6 +12,19 @@ bool enter_sleeping(switch_gpu_backing *backing, bool sleeps)
 	switch_gpu_backing_claim(backing);
 	return true;
 }
+
+switch_gpu_cpu_lease *take_lease(switch_gpu_backing *backing)
+{
+	auto *spare = __atomic_exchange_n(&backing->spare_lease, nullptr, __ATOMIC_ACQUIRE);
+	return spare ? spare : IONew(switch_gpu_cpu_lease, 1);
+}
+
+// The caller is done with every field of the lease and still holds the backing.
+void give_lease(switch_gpu_backing *backing, switch_gpu_cpu_lease *lease)
+{
+	if (auto *displaced = __atomic_exchange_n(&backing->spare_lease, lease, __ATOMIC_ACQ_REL))
+		IODelete(displaced, switch_gpu_cpu_lease, 1);
+}
 }  // namespace
 
 extern "C" int switch_gpu_backing_cpu_acquire_owned(switch_gpu_backing *backing, uint64_t offset,
@@ -62,11 +75,12 @@ extern "C" int switch_gpu_backing_cpu_release_owned(switch_gpu_cpu_lease **owned
 	switch_gpu_backing_leave(backing, claimed);
 	if (result)
 		return result;
-	switch_gpu_backing_release(backing);
-	if (lease->producer.engine)
-		switch_gpu_backing_drop_token(lease->producer);
+	const switch_gpu_backing_token producer = lease->producer;
 	*owned = nullptr;
-	IODelete(lease, switch_gpu_cpu_lease, 1);
+	give_lease(backing, lease);
+	switch_gpu_backing_release(backing);
+	if (producer.engine)
+		switch_gpu_backing_drop_token(producer);
 	return 0;
 }
 
@@ -117,7 +131,7 @@ static int snapshot_read(switch_gpu_backing *backing, switch_gpu_backing_token *
 		return -22;
 	*producer = {};
 	*out = nullptr;
-	auto *lease = IONew(switch_gpu_cpu_lease, 1);
+	auto *lease = take_lease(backing);
 	if (!lease)
 		return -12;
 	switch_gpu_backing_retain(backing);
@@ -202,8 +216,8 @@ static int snapshot_read(switch_gpu_backing *backing, switch_gpu_backing_token *
 	}
 	switch_gpu_backing_leave(backing, claimed);
 	if (result) {
+		give_lease(backing, lease);
 		switch_gpu_backing_release(backing);
-		IODelete(lease, switch_gpu_cpu_lease, 1);
 	}
 	return result;
 }

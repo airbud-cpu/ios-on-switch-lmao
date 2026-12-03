@@ -1364,3 +1364,39 @@ TEST_F(Backing, ParkableChecksExclusivityAndBusyState)
 	EXPECT_EQ(switch_gpu_backing_parkable(surf), -95);
 	switch_gpu_backing_release(surf);
 }
+
+// A display scanning one surface frame after frame snapshots its backing every frame: the snapshot takes the lease the
+// last one gave back, a refused snapshot keeps it, and the lease goes with the backing.
+TEST_F(Backing, ARepeatSnapshotTakesNoNewLeaseAndTheLeaseGoesWithItsBacking)
+{
+	struct Allocations {
+		~Allocations()
+		{
+			failAllocation() = false;
+		}
+	} allocations;
+	const long leasesBefore = ioLive<switch_gpu_cpu_lease>();
+	auto *allocation = backing();
+	switch_gpu_cpu_lease *lease = nullptr;
+	switch_gpu_backing_token producer = {};
+	ASSERT_EQ(switch_gpu_backing_snapshot_read(allocation, &producer, &lease), 0);
+	ASSERT_EQ(switch_gpu_backing_cpu_release_owned(&lease, 0), 0);
+	ASSERT_EQ(switch_gpu_backing_cpu_acquire(allocation, 0, 4096, SWITCH_GPU_BACKING_WRITE), 0);
+	failAllocation() = true;
+	EXPECT_EQ(switch_gpu_backing_snapshot_read(allocation, &producer, &lease), -16);
+	failAllocation() = false;
+	ASSERT_EQ(switch_gpu_backing_cpu_release(allocation, 0, 4096, SWITCH_GPU_BACKING_WRITE), 0);
+	failAllocation() = true;
+	for (int frame = 0; frame < 3; ++frame) {
+		ASSERT_EQ(switch_gpu_backing_snapshot_read(allocation, &producer, &lease), 0)
+			<< "frame " << frame << " allocated its lease";
+		ASSERT_EQ(switch_gpu_backing_cpu_release_owned(&lease, 0), 0);
+	}
+	failAllocation() = false;
+	switch_gpu_backing_release(allocation);
+	do {
+		retirement_scheduled = false;
+		switch_gpu_backing_retire();
+	} while (retirement_scheduled);
+	EXPECT_EQ(ioLive<switch_gpu_cpu_lease>(), leasesBefore) << "a lease outlived its backing";
+}

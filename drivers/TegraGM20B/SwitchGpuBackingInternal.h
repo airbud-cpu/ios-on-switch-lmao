@@ -82,6 +82,10 @@ struct switch_gpu_backing {
 	uint64_t refused_content;
 	// Monotonic latch under switch_gpu_backing_enter: once direct PA addresses this backing, SMMU IOVA is forbidden.
 	bool gpu_direct_pa;
+	// The last lease given back, which the next snapshot takes instead of allocating (SwitchGpuCpuLease.cpp); freed
+	// with the backing. Exchanged, never locked: leases are taken and given back on different threads (the display's
+	// gate and worker, VIC and NVDEC readers), outside the backing's lock.
+	switch_gpu_cpu_lease *spare_lease;
 };
 
 // The backing's last write was refused after its current content was made: it does not hold the frame asked of it.
