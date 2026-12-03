@@ -2123,7 +2123,12 @@ page_is_paged_out(
  */
 #if DEVELOPMENT || DEBUG
 int madvise_free_debug = 0;
-int madvise_free_debug_sometimes = 1;
+/*
+ * Switch: 0 where Apple's development kernels have 1, which zeroes every other page a MADV_FREE* names: 16 KiB
+ * through the physical aperture, about 3.8 us on the A57, on a path libmalloc takes 1600 times a second.
+ * vm.madvise_free_debug_sometimes turns it back on.
+ */
+int madvise_free_debug_sometimes = 0;
 #else /* DEBUG */
 int madvise_free_debug = 0;
 int madvise_free_debug_sometimes = 0;
