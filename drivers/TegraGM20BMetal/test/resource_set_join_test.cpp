@@ -362,4 +362,36 @@ TEST_F(ResourceSetJoin, APromotionBehindAHeldRegistrationEndsWhenTheOwnerReturns
     EXPECT_TRUE(view.handleAccess(c.handle) & kWrite);
 }
 
+TEST_F(ResourceSetJoin, RacingAddsAtRegistrationEndNeverStrandAJoinedMember)
+{
+    for (int round = 0; round < 64; ++round) {
+        gm20b::Bo x, y;
+        ASSERT_TRUE(kernel.alloc(0x10000, true, x));
+        ASSERT_TRUE(kernel.alloc(0x10000, true, y));
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        auto run = [&](const gm20b::Bo &bo) {
+            ready.fetch_add(1, std::memory_order_acq_rel);
+            while (!go.load(std::memory_order_acquire)) {}
+            EXPECT_TRUE(set.add(kernel, bo, kRead));
+        };
+        Background t1([&] {
+            run(x);
+        });
+        Background t2([&] {
+            run(y);
+        });
+        while (ready.load(std::memory_order_acquire) < 2) {}
+        go.store(true, std::memory_order_release);
+        ASSERT_TRUE(t1.finishes());
+        ASSERT_TRUE(t2.finishes());
+        set.view(view);
+        EXPECT_FALSE(view.joining) << "round " << round;
+        EXPECT_TRUE(view.named(x.handle)) << "round " << round;
+        EXPECT_TRUE(view.named(y.handle)) << "round " << round;
+        kernel.free(x);
+        kernel.free(y);
+    }
+}
+
 }  // namespace

@@ -116,7 +116,9 @@ void SetView::UseCache::save(uint32_t ch, uint32_t setId, bool isAdmitted, const
 // A registration by syncLock_'s owner, lock_ held through `l`: at its end, one more round for what joined during it
 class ResourceSet::SyncGuard {
 public:
-    SyncGuard(ResourceSet &set, std::unique_lock<gm20b::Mutex> &l, Kernel &k) : set_(set), l_(l), k_(k)
+    SyncGuard(ResourceSet &set, std::unique_lock<gm20b::UnfairMutex> &own, std::unique_lock<gm20b::Mutex> &l,
+              Kernel &k)
+        : set_(set), own_(own), l_(l), k_(k)
     {
         set_.syncing_ = true;
     }
@@ -126,6 +128,9 @@ public:
         set_.foldLocked(l_, k_);
         set_.syncing_ = false;
         set_.leftDuringSync_.clear();
+        // Unlock syncLock_ before lock_ so a joiner that acquires lock_ after foldLocked() cannot miss this owner's
+        // fold and still fail syncLock_.try_lock().
+        own_.unlock();
     }
 
     SyncGuard(const SyncGuard &) = delete;
@@ -133,6 +138,7 @@ public:
 
 private:
     ResourceSet &set_;
+    std::unique_lock<gm20b::UnfairMutex> &own_;
     std::unique_lock<gm20b::Mutex> &l_;
     Kernel &k_;
 };
@@ -478,10 +484,10 @@ bool ResourceSet::add(Kernel &k, std::initializer_list<Candidate> candidates, bo
         if (!own.try_lock())
             return true;
         l.lock();
-        SyncGuard guard(*this, l, k);
+        SyncGuard guard(*this, own, l, k);
         return true;
     }
-    SyncGuard guard(*this, l, k);
+    SyncGuard guard(*this, own, l, k);
     return addSyncLocked(l, k, candidates.begin(), candidates.end(), always, "for a new member");
 }
 
@@ -511,7 +517,7 @@ void ResourceSet::addPending(Kernel &k)
     candidates.reserve(batch.size());
     for (const auto &[bo, access] : batch)
         candidates.push_back({&bo, access});
-    SyncGuard guard(*this, l, k);
+    SyncGuard guard(*this, own, l, k);
     addSyncLocked(l, k, candidates.data(), candidates.data() + candidates.size(), false, "for an unparked member");
 }
 
@@ -588,7 +594,7 @@ void ResourceSet::promote(Kernel &k, uint64_t handle)
     for (SetMember &m : outside_)
         if (m.handle == handle)
             m.access |= TegraGM20BSurfaceWrite;
-    SyncGuard guard(*this, l, k);
+    SyncGuard guard(*this, own, l, k);
     syncLocked(l, k, trial, "for a written member");
 }
 
@@ -609,7 +615,7 @@ void ResourceSet::remove(Kernel &k, const std::vector<uint64_t> &handles)
     if (!changed)
         return;
     version_.fetch_add(1, std::memory_order_release);
-    SyncGuard guard(*this, l, k);
+    SyncGuard guard(*this, own, l, k);
     if (members_.empty()) {
         if (const uint32_t oldSet = set_) {
             set_ = 0;
@@ -653,12 +659,12 @@ void ResourceSet::left(Kernel &k)
         if (!own.try_lock())
             return;
         l.lock();
-        SyncGuard guard(*this, l, k);
+        SyncGuard guard(*this, own, l, k);
         return;
     }
     if (members_.empty() && excluded_.empty() && outside_.empty() && joined_.empty()) {
         if (const uint32_t oldSet = set_) {
-            SyncGuard guard(*this, l, k);
+            SyncGuard guard(*this, own, l, k);
             set_ = 0;
             generation_ = 0;
             mirror_ = nullptr;
@@ -670,7 +676,7 @@ void ResourceSet::left(Kernel &k)
         return;
     }
     leftPending_ = false;
-    SyncGuard guard(*this, l, k);
+    SyncGuard guard(*this, own, l, k);
     std::vector<SetMember> trial = members_;
     appendExcludedLocked(trial);
     syncLocked(l, k, trial, "after a member's free");
@@ -684,7 +690,7 @@ ResourceSet::Renewal ResourceSet::renew(Kernel &k, uint32_t generation)
         return Renewal::renewed;
     if (!mirror_ || __atomic_load_n(mirror_, __ATOMIC_ACQUIRE) == generation_)
         return Renewal::current;
-    SyncGuard guard(*this, l, k);
+    SyncGuard guard(*this, own, l, k);
     std::vector<SetMember> trial = members_;
     appendExcludedLocked(trial);
     return syncLocked(l, k, trial, "for an ended generation") ? Renewal::renewed : Renewal::refused;
