@@ -77,6 +77,7 @@ IDLE_EXIT = code(6, 18, 0x3E3)
 VSYNC, SUBMIT, GPU_DONE, SWAP = code(6, 18, 0x3F0), code(6, 18, 0x3F1), code(6, 18, 0x3F2), code(6, 18, 0x3F3)
 PRESENT, PRESENT_DONE, FLIP, LATCH = code(6, 18, 0x3F4), code(6, 18, 0x3F5), code(6, 18, 0x3F6), code(6, 18, 0x3F7)
 FRAME_TICKET = code(6, 18, 0x3F8)
+RELBUF = code(6, 18, 0x3F9)  # release-buffer info sent for a latched swap: CA swap ID, its time, IOReturn
 FRAME_POINTS = {
     code(6, 18, 0x3F0 + i): name
     for i, name in enumerate(
