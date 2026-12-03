@@ -382,7 +382,7 @@ Cost frame(const Shape &shape, uint32_t number, uint64_t workerTid, uint64_t hou
         if (housekeepingTid)
             c.housekeeping = threadInstructions(housekeepingTid) - housekeeping0;
         if (worker0 != UINT64_MAX && worker1 != UINT64_MAX)
-            c.worker = worker1 - worker0 - std::min(worker1 - worker0, k.modelOthers.load());
+            c.worker = worker1 - worker0 - std::min(worker1 - worker0, k.modelWorker.load());
         for (int who = 0; who < kCallers; who++)
             for (size_t i = 0; i < kMethods; i++)
                 c.calls[who][i] = k.calls[size_t(who)][i];
