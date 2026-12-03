@@ -193,7 +193,18 @@ TEST(GM20BRealPack, TheRenderServersStatesArePlacedBeforeTheirFirstUse)
            (unsigned long long)locked);
 }
 
-// What tells one placement of a record from another: its flags, what it is linked to and its words
+// A pipeline's push words by content, its prebuilt ones read where the pack window holds them
+uint32_t wordsOf(const gm20b::Pipeline &pl)
+{
+    uint32_t hash = pl.methodCount();
+    const uint32_t *words = pl.methodWords();
+    for (uint32_t i = 0; i < pl.methodCount(); i++)
+        hash = hash * 31 + words[i];
+    return hash;
+}
+
+// What tells one placement of a record from another: its flags, what it is linked to, its words and the words of each
+// combination of its program variants
 std::string described(const gm20b::Pipeline *pl)
 {
     if (!pl)
@@ -201,14 +212,22 @@ std::string described(const gm20b::Pipeline *pl)
     uint32_t restore = 0;
     for (const uint32_t word : pl->restore)
         restore = restore * 31 + word;
-    char text[200];
+    uint32_t combinations = 0;
+    size_t chosen = 0;
+    if (const gm20b::VariantTable *table = pl->variantTable) {
+        chosen = table->chosen.size();
+        combinations = uint32_t(table->count[0]) << 8 | table->count[1];
+        for (const gm20b::Pipeline *made : table->chosen)
+            combinations = combinations * 31 + (made ? wordsOf(*made) : 0);
+    }
+    char text[240];
     snprintf(text, sizeof text,
              "transform=%d storage=%u/%u fetch=%u twins: barrier=%d blend=%d fetch-free=%d stride=%d; prebuilt=%d "
-             "variants=%d methods=%zu restore=%zu/%08x",
+             "words=%u/%08x restore=%zu/%08x combinations=%zu/%08x",
              pl->caTransform, pl->storageBits, pl->storageBlendBits, pl->fetchBits, pl->barrierTwin != nullptr,
              pl->blendTwin != nullptr, pl->fetchFree != nullptr, pl->strideTwin != nullptr,
-             pl->prebuiltWords != nullptr, pl->variantTable != nullptr, pl->methods.size(), pl->restore.size(),
-             restore);
+             pl->prebuiltWords != nullptr, pl->methodCount(), wordsOf(*pl), pl->restore.size(), restore, chosen,
+             combinations);
     return text;
 }
 
