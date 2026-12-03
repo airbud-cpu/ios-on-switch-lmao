@@ -1482,3 +1482,24 @@ TEST_F(Backing, ACpuLeasesStorageIsNeverGivenToTheNextSnapshot)
 	failAllocation() = false;
 	switch_gpu_backing_release(allocation);
 }
+
+// A backing never issues one generation twice: not to two snapshots held at once, and not to storage freed and
+// allocated again at the same address (here a spare displaced by a second release and freed), which a stale copy of
+// the first holder's handle could otherwise match.
+TEST_F(Backing, NoTwoSnapshotLeasesOfABackingShareAGeneration)
+{
+	auto *allocation = backing();
+	switch_gpu_backing_token producer = {};
+	switch_gpu_snapshot_lease first = {}, second = {}, third = {};
+	ASSERT_EQ(switch_gpu_backing_snapshot_read(allocation, &producer, &first), 0);
+	ASSERT_EQ(switch_gpu_backing_snapshot_read(allocation, &producer, &second), 0);
+	EXPECT_NE(first.generation, second.generation) << "two snapshots held at once";
+	const uint64_t firstGeneration = first.generation, secondGeneration = second.generation;
+	ASSERT_EQ(switch_gpu_backing_snapshot_release(&first), 0);
+	ASSERT_EQ(switch_gpu_backing_snapshot_release(&second), 0);
+	ASSERT_EQ(switch_gpu_backing_snapshot_read(allocation, &producer, &third), 0);
+	EXPECT_NE(third.generation, firstGeneration);
+	EXPECT_NE(third.generation, secondGeneration);
+	ASSERT_EQ(switch_gpu_backing_snapshot_release(&third), 0);
+	switch_gpu_backing_release(allocation);
+}

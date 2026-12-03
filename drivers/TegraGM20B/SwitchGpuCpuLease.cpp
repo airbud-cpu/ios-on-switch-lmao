@@ -17,10 +17,7 @@ switch_gpu_cpu_lease *take_lease(switch_gpu_backing *backing)
 {
 	if (auto *spare = __atomic_exchange_n(&backing->spare_lease, nullptr, __ATOMIC_ACQUIRE))
 		return spare;
-	auto *lease = IONew(switch_gpu_cpu_lease, 1);
-	if (lease)
-		lease->generation = 0;
-	return lease;
+	return IONew(switch_gpu_cpu_lease, 1);
 }
 
 // Snapshot storage only: the caller is done with every field of the lease and still holds the backing.
@@ -105,7 +102,6 @@ extern "C" int switch_gpu_backing_snapshot_release(switch_gpu_snapshot_lease *he
 	switch_gpu_backing_token producer = {};
 	if (!result) {
 		*at = lease->next;
-		++lease->generation;
 		producer = lease->producer;
 	}
 	switch_gpu_backing_leave(backing, claimed);
@@ -228,7 +224,6 @@ static int snapshot_read(switch_gpu_backing *backing, switch_gpu_backing_token *
 		}
 		switch_gpu_backing_cpu_owners_add(backing->cpu_readers, 1);
 		backing->promised_readers += pending > 0;
-		const uint32_t generation = lease->generation;
 		*lease = {backing->cpu_leases,
 			  backing,
 			  0,
@@ -244,11 +239,11 @@ static int snapshot_read(switch_gpu_backing *backing, switch_gpu_backing_token *
 		look.promised = pending;
 		lease->look = look;
 #endif
-		lease->generation = generation;
+		lease->generation = ++backing->lease_generation;
 		lease->snapshot = true;
 		backing->cpu_leases = lease;
 		*producer = lease->producer;
-		*out = {lease, backing, generation};
+		*out = {lease, backing, lease->generation};
 		if (promised)
 			*promised = promises && pending > 0 ? uint32_t(pending) : 0u;
 	}

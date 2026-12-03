@@ -44,14 +44,15 @@ enum {
 struct switch_gpu_backing;
 struct switch_gpu_cpu_lease;
 
-/* A snapshot lease as its holder keeps it (switch_gpu_backing_snapshot_read*, switch_gpu_backing_export_read). A backing
- * keeps the last snapshot lease given back and its next snapshot takes it, so the storage is reused: a holder releases
- * with the backing and generation it took, and a stale copy's release finds another generation and releases nothing
- * (-22). That holds while the backing lives; a copy that outlives its backing is a use after free, as any stale pointer. */
+/* A snapshot lease as its holder keeps it (switch_gpu_backing_snapshot_read*, switch_gpu_backing_export_read). Lease
+ * storage is reused (a backing keeps the last snapshot lease given back, and freed storage comes back from the allocator),
+ * so a holder releases with the backing and the generation it took, which that backing never issues twice; a stale
+ * copy's release finds another generation and releases nothing (-22). That holds while the backing lives; a copy that
+ * outlives its backing is a use after free, as any stale pointer. */
 struct switch_gpu_snapshot_lease {
 	struct switch_gpu_cpu_lease *lease;
 	struct switch_gpu_backing *backing;
-	uint32_t generation;
+	uint64_t generation;
 #ifdef __cplusplus
 	explicit operator bool() const
 	{
