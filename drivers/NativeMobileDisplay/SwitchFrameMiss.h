@@ -1,14 +1,22 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Which presents are missed frames for the CPU governor's FRAME_MISS hint (SwitchPower.h). A present two or more
+// refresh periods after the one before it, while frames keep coming (a gap of gapUs or more is a screen that went
+// still), is a miss in two cases:
+//  - the one before it came a single period after its own: a full-rate animation broke cadence;
+//  - a touch started the motion (`touched`): nothing a finger moves is meant to run below the panel's rate, so every
+//    slow present counts, one hint per kRearmUs at most.
+// Cadence alone cannot tell a scroll held at half rate from 30 Hz video, and content at 25, 24, 20 or 15 Hz and below
+// is slow on every present by design: without a touch only a break from full rate is a miss.
 #pragma once
 #include <stdint.h>
 
 class SwitchFrameMiss {
 public:
     static constexpr uint64_t kRearmUs = 400000;
-    static constexpr uint32_t kSteady30HzFrames = 6;
-    static constexpr uint32_t kSteady24HzFrames = 8;
+    // How long after the last touch interrupt a motion still counts as the touch's: a fast fling's deceleration.
+    static constexpr uint64_t kCoastUs = 3000000;
 
-    bool present(uint64_t nowUs, uint64_t periodUs, uint64_t gapUs)
+    bool present(uint64_t nowUs, uint64_t periodUs, uint64_t gapUs, bool touched)
     {
         const bool hadLast = hasLast;
         const uint64_t last = lastUs;
@@ -16,62 +24,28 @@ public:
         hasLast = true;
         lastUs = nowUs;
         prevFrames = 0;
-        if (!hadLast || nowUs <= last || !periodUs) {
-            resetHitch();
+        if (!hadLast || nowUs <= last || !periodUs)
             return false;
-        }
         const uint64_t us = nowUs - last;
-        if (us >= gapUs) {
-            resetHitch();
+        if (us >= gapUs)
             return false;
-        }
         const uint64_t frames = (us + periodUs / 2) / periodUs;
         prevFrames = frames;
-        if (frames <= 1) {
-            resetHitch();
+        if (frames < 2)
             return false;
-        }
-        if (frames == 2) {
-            if (steadyTwoRun < kSteady30HzFrames)
-                ++steadyTwoRun;
-            if (steadyTwoRun >= kSteady30HzFrames)
-                inHitch = false;
-        } else {
-            steadyTwoRun = 0;
-        }
-        if ((before == 3 && frames == 2) || (before == 2 && frames == 3)) {
-            if (steady32Run < kSteady24HzFrames)
-                ++steady32Run;
-            if (steady32Run >= kSteady24HzFrames)
-                inHitch = false;
-        } else {
-            steady32Run = 0;
-        }
-        if (before == 1 || frames >= 4) {
-            inHitch = true;
-            lastHintUs = nowUs;
-            return true;
-        }
-        if (inHitch && nowUs - lastHintUs >= kRearmUs) {
-            lastHintUs = nowUs;
-            return true;
-        }
-        return false;
+        const bool brokeFullRate = before == 1;
+        const bool rearm = touched && (!hinted || nowUs - lastHintUs >= kRearmUs);
+        if (!brokeFullRate && !rearm)
+            return false;
+        hinted = true;
+        lastHintUs = nowUs;
+        return true;
     }
 
 private:
-    void resetHitch()
-    {
-        inHitch = false;
-        steadyTwoRun = 0;
-        steady32Run = 0;
-    }
-
     uint64_t lastUs = 0;
     uint64_t lastHintUs = 0;
     uint64_t prevFrames = 0;
-    uint32_t steadyTwoRun = 0;
-    uint32_t steady32Run = 0;
     bool hasLast = false;
-    bool inHitch = false;
+    bool hinted = false;
 };

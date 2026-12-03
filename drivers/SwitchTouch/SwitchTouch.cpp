@@ -257,6 +257,8 @@ class SwitchTouch;
 
 namespace {
 SwitchTouch *gTouch;
+// The last touch interrupt with the display on: the display's missed-frame rule reads it (switch_touch_last_interrupt).
+volatile uint64_t gLastInterrupt;
 }  // namespace
 
 // NOLINTNEXTLINE(misc-use-internal-linkage): OSDefineMetaClassAndStructors needs the class's external linkage
@@ -1400,10 +1402,18 @@ void SwitchTouch::timerFired(OSObject *owner, IOTimerEventSource *sender)
 bool SwitchTouch::filterInterrupt(OSObject *owner, IOFilterInterruptEventSource *)
 {
     auto *self = static_cast<SwitchTouch *>(owner);
-    __atomic_store_n(&self->irqStamp, mach_absolute_time(), __ATOMIC_RELEASE);
-    if (switch_display_is_on())
+    const uint64_t now = mach_absolute_time();
+    __atomic_store_n(&self->irqStamp, now, __ATOMIC_RELEASE);
+    if (switch_display_is_on()) {
+        __atomic_store_n(&gLastInterrupt, now, __ATOMIC_RELEASE);
         switch_perf_hint(SWITCH_PERF_HINT_TOUCH);
+    }
     return true;
+}
+
+extern "C" uint64_t switch_touch_last_interrupt(void)
+{
+    return __atomic_load_n(&gLastInterrupt, __ATOMIC_ACQUIRE);
 }
 
 // Work loop: masks PX1 while the asynchronous I2C3 FIFO read is in flight; kickOccurred() finishes processing and

@@ -365,6 +365,13 @@ extern "C" __attribute__((weak)) uint64_t switch_touch_take_report(uint64_t)
     return 0;
 }
 
+// SwitchTouch: the mach time of its last touch interrupt with the display on (0: none yet). Weak: 0 without the touch
+// driver.
+extern "C" __attribute__((weak)) uint64_t switch_touch_last_interrupt(void)
+{
+    return 0;
+}
+
 // SwitchBrightness (SwitchBacklight.cpp; display power is on unless switch-no-sleep) takes the render server's display power requests;
 // this default (no SwitchBrightness, or switch-no-sleep) leaves them to the original user client.
 extern "C" __attribute__((weak)) bool switch_display_power_request(bool)
@@ -1740,7 +1747,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     void noteMissedFrame(uint64_t stamp)
     {
         const uint64_t period = vsyncInterval ? Span::ticksToUs(vsyncInterval) : 16667;
-        if (frameMiss.present(Span::ticksToUs(stamp), period, kGapUs))
+        const uint64_t touch = switch_touch_last_interrupt();
+        const bool touched = touch && stamp >= touch && Span::ticksToUs(stamp - touch) < SwitchFrameMiss::kCoastUs;
+        if (frameMiss.present(Span::ticksToUs(stamp), period, kGapUs, touched))
             switch_perf_hint(SWITCH_PERF_HINT_FRAME_MISS);
     }
 
