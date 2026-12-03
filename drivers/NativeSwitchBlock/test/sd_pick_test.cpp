@@ -685,6 +685,33 @@ TEST(SdPick, NoShareWhileReadsAreOwed)
     EXPECT_EQ(picked.owes, kSwitchSdOweUrgent);
 }
 
+// The writes a tier-0 synchronize waits for rank with tier-0 reads. One that took the card 6 ms owes the reads 4, and
+// the read behind it goes before the next; with nothing owed, or no tier-0 read queued, the writes go in a row.
+TEST(SdPick, AnOwedTierZeroReadGoesBetweenAwaitedWrites)
+{
+    std::vector<Request> q(4);
+    q[0] = {&q[1], 100, 8, 0, true, false, 0, 0, false, 0};
+    q[1] = {&q[2], 300, 8, 0, true, false, 0, 1, false, 0};
+    q[2] = {&q[3], 500, 8, 2, false, false, 0, 2, false, 0};
+    q[3] = {nullptr, 700, 8, 0, false, false, 0, 3, false, 0};
+    SwitchSdPickState state = {};
+    SwitchSdPicked<Request> picked = switchSdPick(q.data(), kSyncAfterAll, kMs, &state);
+    EXPECT_EQ(picked.first, &q[0]);
+    EXPECT_EQ(picked.owes, kSwitchSdOweEven);
+    EXPECT_EQ(switchSdPick(q.data(), kSyncAfterAll, kMs, &state).first, &q[0]);
+
+    switchSdNoteServed(&state, true, picked.owes, kSwitchSdShareChainNs + 4 * kMs);
+    EXPECT_EQ(state.readOwedNs, 4 * kMs);
+    picked = switchSdPick(q.data(), kSyncAfterAll, kMs, &state);
+    EXPECT_EQ(picked.first, &q[3]);
+    EXPECT_EQ(picked.owes, 0u);
+    EXPECT_EQ(state.readOwedNs, 4 * kMs - kSwitchSdReadFloorNs);
+
+    q[2].next = nullptr;
+    EXPECT_EQ(switchSdPick(q.data(), kSyncAfterAll, kMs, &state).first, &q[0]);
+    EXPECT_EQ(state.readOwedNs, 0u);
+}
+
 // An aged write's share and the starved head's turn come due together after every read, and the one that went last
 // waits. A share that always went first kept capture 5's head out for 5.3 s.
 TEST(SdPick, AnAgedWriteShareDoesNotKeepTheStarvedHeadOut)

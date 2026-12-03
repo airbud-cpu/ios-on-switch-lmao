@@ -240,6 +240,10 @@ inline void switchSdNoteAgedHead(SwitchSdPickState *state, uint64_t now, bool pr
     }
 }
 
+template <typename Request>
+inline SwitchSdPicked<Request> switchSdPickRead(Request *head, uint8_t maxClass = 0,
+                                                SwitchSdPickState *state = nullptr);
+
 // The oldest request of the best rank goes first. One that may not pass an older request lends its rank to the oldest
 // request holding it back, and that one's own oldest blocker in turn, until one may go: a tier-0 page-in behind a
 // tier-3 write it overlaps, or a write a synchronize waits for behind older writes, does not wait for the share turn.
@@ -262,6 +266,18 @@ inline SwitchSdPicked<Request> switchSdPick(Request *head, const uint64_t awaite
             first = go;
             prev = goPrev;
             firstRank = rank;
+        }
+    }
+
+    // The writes a tier-0 synchronize waits for rank with the tier-0 reads and are older, so they go in a row. Slow,
+    // that is 6 to 22 ms each with no read between them: they owe the reads their time like an aged write's share
+    // (kSwitchSdOweEven), and a tier-0 read that is owed goes first.
+    const bool awaitedFirst = first->write && firstRank == 0u;
+    if (awaitedFirst && state->readOwedNs != 0) {
+        const SwitchSdPicked<Request> read = switchSdPickRead(head);
+        if (read.first) {
+            switchSdNoteRead(state, false, read.first == head);
+            return read;
         }
     }
 
@@ -406,13 +422,13 @@ inline SwitchSdPicked<Request> switchSdPick(Request *head, const uint64_t awaite
     } else {
         switchSdNoteWriteChain(state, now, first == head);
     }
-    return {first, prev, first != head, false, 0};
+    return {first, prev, first != head, false, awaitedFirst ? kSwitchSdOweEven : uint8_t{0}};
 }
 
 // Picks the oldest unblocked read with klass <= maxClass (lowest klass first), preserving RAW ordering against older
 // queued writes. Used while an async CMD49 cache flush waits on CMD48 read-back so Tier-0 reads never stall behind it.
 template <typename Request>
-inline SwitchSdPicked<Request> switchSdPickRead(Request *head, uint8_t maxClass = 0, SwitchSdPickState *state = nullptr)
+inline SwitchSdPicked<Request> switchSdPickRead(Request *head, uint8_t maxClass, SwitchSdPickState *state)
 {
     Request *best = nullptr;
     Request *bestPrev = nullptr;

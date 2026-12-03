@@ -180,12 +180,14 @@ TEST(SdFence, WriteFenceReleasesOnceTargetCompletesAndTracksBarrierClass)
 // APFS's transaction flush with the card's cache full (captures 5 and 6 of 2 Dec): 60 metadata writes, then the
 // barrier, with page-ins at tier 0 throughout. What the reads are owed for the slow writes must not hold the barrier's
 // own writes back for long: 60 slow writes are 0.57 s of card time alone. A tier-0 barrier's writes rank with the
-// tier-0 reads and are older, so they go in a row and a UI read waits out what is left of them.
+// tier-0 reads and are older; in a row, the 35 still queued kept a UI read waiting 334 ms, so the reads take the time
+// they are owed between them and the barrier ends 165 ms later for it.
 TEST(SdFence, ASynchronizeWhileWritesAreSlowIsNotHeldByWhatReadsAreOwed)
 {
     std::vector<Arrival> background;
     for (int i = 0; i < 60; ++i)
-        background.push_back({static_cast<uint64_t>(i) * 5 * kMs, 198000000 + static_cast<uint64_t>(i) * 24, 8, 0, true});
+        background.push_back(
+            {static_cast<uint64_t>(i) * 5 * kMs, 198000000 + static_cast<uint64_t>(i) * 24, 8, 0, true});
     for (int i = 0; i < 600; ++i)
         background.push_back(
             {static_cast<uint64_t>(i) * 2500 * kUs, 30000000 + static_cast<uint64_t>(i) * 977, 32, 0, false});
@@ -203,8 +205,8 @@ TEST(SdFence, ASynchronizeWhileWritesAreSlowIsNotHeldByWhatReadsAreOwed)
                     "10 faults %.1f ms, worst UI request %.1f ms\n",
                     syncKlass, result.syncWorstNs / 1e6, result.worstWriteNs / 1e6, result.uiTotalNs / 1e6,
                     result.uiWorstNs / 1e6);
-        EXPECT_LT(result.syncWorstNs, (syncKlass ? 700 : 450) * kMs);
-        EXPECT_LT(result.uiWorstNs, (syncKlass ? 60 : 400) * kMs);
+        EXPECT_LT(result.syncWorstNs, 600 * kMs);
+        EXPECT_LT(result.uiWorstNs, 60 * kMs);
     }
 }
 
