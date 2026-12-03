@@ -359,7 +359,7 @@ constexpr uint8_t kPeakCurrentMask = 0x70, kPeakCurrent7200mA = 7u << 4, kVersio
 constexpr unsigned long kDfllRateHz = 1785000000UL;
 static_assert(kDfllRateHz <= TEGRA_DFLL_CPU_MAX_HZ, "a DFLL rate");
 // 0: no interaction rung, the governor tops out at kDfllRateHz as under sustained load.
-constexpr unsigned long kInteractionRateHz = 1963500000UL;
+constexpr unsigned long kInteractionRateHz = 0UL;
 static_assert(kInteractionRateHz == 0 ||
                   (kInteractionRateHz > kDfllRateHz && kInteractionRateHz <= TEGRA_DFLL_CPU_MAX_HZ),
               "a DFLL rate above the sustained top");
