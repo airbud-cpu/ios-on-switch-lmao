@@ -9278,9 +9278,6 @@ load_init_program(proc_t p)
 	int watchdog_error = native_switch_watchdog_policy(p, (user_addr_t)scratch_addr);
 	if (watchdog_error) printf("SwitchRawBoot: watchdogd launchd policy not written: %d (continuing)\n", watchdog_error);
 	switch_boot_steps_mark(&steps, "watchdog policy");
-	if (native_owner_data_mount != NULL && rootvnode != NULLVP && switch_prefetch_volumes_mounted != NULL) {
-		switch_prefetch_volumes_mounted(vnode_mount(rootvnode), native_owner_data_mount);
-	}
 	/* The NVRAM saved on Data (drivers/SwitchNVRAM, /private/var/Switch/nvram.bin): restored now, so that userland
 	 * sees it from its first read, and saved there from now on. */
 	extern uint32_t switch_nvram_data_mounted(void);
@@ -9298,6 +9295,12 @@ load_init_program(proc_t p)
 	}
 	switch_bootstrap_capture();
 	switch_boot_steps_mark(&steps, "bootstrap");
+	/* The replay starts after the steps above. Started ahead of them, the 17 overlay unions took 528 to 834 ms
+	 * where 13 cryptex unions before it took 41 ms: their lookups on Data most likely waited behind its bulk
+	 * card reads. */
+	if (native_owner_data_mount != NULL && rootvnode != NULLVP && switch_prefetch_volumes_mounted != NULL) {
+		switch_prefetch_volumes_mounted(vnode_mount(rootvnode), native_owner_data_mount);
+	}
 #endif
 #endif
 	switch_boot_steps_log(&steps, "before launchd");

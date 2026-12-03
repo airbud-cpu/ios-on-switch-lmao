@@ -1074,6 +1074,19 @@ TEST(SwitchPrefetchSource, RootAndDataVolumesWiredAcrossBothXnuTrees)
             EXPECT_LT(policyPos, mountHookPos) << tree;
             EXPECT_LT(mountHookPos, launchdPos) << tree;
         }
+        // The steps that read Data before launchd run ahead of the replay, not queued behind its bulk reads.
+        for (const char *step : {"native_switch_raw_overlay(p, (user_addr_t)scratch_addr);",
+                                 "switch_bootstrap_capture();", "switch_nvram_data_mounted();"}) {
+            const size_t stepPos = init.find(step);
+            ASSERT_NE(stepPos, std::string::npos) << tree << " " << step;
+            EXPECT_LT(stepPos, mountHookPos) << tree << " " << step;
+        }
+        for (const char *step : {"switch_pretranslated_capture();", "switch_protection_capture();"}) {
+            const size_t stepPos = init.find(step);
+            if (stepPos != std::string::npos) {
+                EXPECT_LT(stepPos, mountHookPos) << tree << " " << step;
+            }
+        }
     }
 
     const std::string prefetch = SourceText("../switch/vm/prefetch.c");
