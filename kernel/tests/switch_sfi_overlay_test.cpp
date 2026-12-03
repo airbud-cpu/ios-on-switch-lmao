@@ -310,6 +310,40 @@ TEST(SwitchSfiOverlay, DiskTiersDropInTheLaunchAndTouchWindowsOnlyAndNeverForDef
     EXPECT_FALSE(switch_sfi_demotes_io(SWITCH_WAIT_TOUCH, SWITCH_SFI_CLASS_LEGACY_NONFOCAL));
 }
 
+// The whole demotion rule, over every input: the SD driver's queue asks it directly, so nothing its other caller checks
+// first may be left out. A tier a waiter raised (thread_switch's lock kick) is one of those.
+TEST(SwitchSfiOverlay, DiskDemotionIsRefusedForARaisedTierAPromotionAFixedThreadAndATaskOnItsWayOut)
+{
+    unsigned demoted = 0;
+    for (const uint32_t windows : {0u, unsigned{SWITCH_WAIT_BOOT}, unsigned{SWITCH_WAIT_LAUNCH},
+                                   unsigned{SWITCH_WAIT_TOUCH}, unsigned{SWITCH_WAIT_ALL}}) {
+        for (uint32_t classId = 0; classId < kMaxClass; ++classId) {
+            for (unsigned bits = 0; bits < 16; ++bits) {
+                const switch_sfi_io io = {classId, (bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0, (bits & 8) != 0};
+                const bool expected = bits == 0 && switch_sfi_demotes_io(windows, classId);
+                ASSERT_EQ(switch_sfi_demote_io(windows, &io), expected)
+                    << "windows " << windows << " class " << classId << " bits " << bits;
+                demoted += expected;
+            }
+        }
+    }
+    EXPECT_GT(demoted, 0u);
+    switch_sfi_io utility = {SWITCH_SFI_CLASS_UTILITY, false, false, false, false};
+    EXPECT_TRUE(switch_sfi_demote_io(SWITCH_WAIT_TOUCH, &utility));
+    utility.tier_raised = true;
+    EXPECT_FALSE(switch_sfi_demote_io(SWITCH_WAIT_TOUCH, &utility));
+}
+
+TEST(SwitchSfiOverlay, AThreadIsAdoptedOnlyOnAnotherGroupThatIsMarkedOrFocal)
+{
+    for (unsigned bits = 0; bits < 8; ++bits) {
+        const bool home = (bits & 1) != 0, marked = (bits & 2) != 0, focal = (bits & 4) != 0;
+        EXPECT_EQ(switch_sfi_group_adopted(home, marked, focal), !home && (marked || focal)) << bits;
+    }
+    EXPECT_FALSE(switch_sfi_group_adopted(true, true, true)) << "its own group, however marked, is not an adoption";
+    EXPECT_FALSE(switch_sfi_group_adopted(false, false, false)) << "a daemon's request to another daemon";
+}
+
 TEST(SwitchSfiOverlay, ComposePassthroughWhenNoWindowIsOpen)
 {
     uint64_t ext[kMaxClass] = {};
@@ -409,8 +443,10 @@ TEST(SwitchSfiOverlay, BothKernelsClassifyThroughTheHeaderAndGuardPromotions)
         const std::string waited = Body(tgC, "\nswitch_thread_group_waited(");
         ASSERT_FALSE(waited.empty()) << tree;
         EXPECT_THAT(waited, HasSubstr("thread_group_get_home_group(thread)")) << tree;
-        EXPECT_THAT(waited, HasSubstr("tg != home")) << tree;
-        EXPECT_THAT(waited, HasSubstr("THREAD_GROUP_FLAGS_UI_APP")) << tree;
+        EXPECT_THAT(waited,
+                    HasSubstr("switch_sfi_group_adopted(tg == home, os_atomic_load(&tg->tg_switch_ui, relaxed),"))
+            << tree;
+        EXPECT_THAT(waited, HasSubstr("(tg->tg_flags & THREAD_GROUP_FLAGS_UI_APP) != 0")) << tree;
         // The shell's mark does not depend on THREAD_GROUP_FLAGS_CRITICAL, which an Application group cannot take.
         const std::string mark = Body(tgC, "\nthread_group_mark_ui_critical(");
         ASSERT_FALSE(mark.empty()) << tree;
@@ -427,7 +463,9 @@ TEST(SwitchSfiOverlay, BothKernelsClassifyThroughTheHeaderAndGuardPromotions)
         EXPECT_THAT(demoteIo, HasSubstr("thread->kern_promotion_schedpri != 0")) << tree;
         EXPECT_THAT(demoteIo, HasSubstr("thread->user_promotion_basepri > MAXPRI_THROTTLE")) << tree;
         EXPECT_THAT(demoteIo, HasSubstr("thep_terminated")) << tree;
-        EXPECT_THAT(demoteIo, HasSubstr("return switch_sfi_demotes_io(windows, thread->sfi_class);")) << tree;
+        EXPECT_THAT(demoteIo, HasSubstr(".class_id = thread->sfi_class,")) << tree;
+        EXPECT_THAT(demoteIo, HasSubstr(".tier_raised = thread->iotier_override != THROTTLE_LEVEL_NONE,")) << tree;
+        EXPECT_THAT(demoteIo, HasSubstr("return switch_sfi_demote_io(windows, &io);")) << tree;
 
         // Apple's code counts an SFI un-throttle as an interrupt wakeup of its task; ours does the same.
         const std::string threadUnblock = Body(spC, "\nthread_unblock(");

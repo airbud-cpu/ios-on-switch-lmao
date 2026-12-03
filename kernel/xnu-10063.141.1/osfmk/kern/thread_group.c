@@ -38,6 +38,7 @@
 #include <kern/queue.h>
 #include <kern/locks.h>
 #include <kern/thread_group.h>
+#include <switch/sfi_overlay.h>
 #include <switch/ui_critical_tg.h>
 #include <kern/sched_clutch.h>
 
@@ -380,8 +381,8 @@ switch_thread_group_waited(thread_t thread, bool *shell, bool *adopted)
 	struct thread_group *tg = thread->thread_group;
 
 	*shell = home != NULL && os_atomic_load(&home->tg_switch_ui, relaxed);
-	*adopted = tg != NULL && tg != home &&
-	    (os_atomic_load(&tg->tg_switch_ui, relaxed) || (tg->tg_flags & THREAD_GROUP_FLAGS_UI_APP) != 0);
+	*adopted = tg != NULL && switch_sfi_group_adopted(tg == home, os_atomic_load(&tg->tg_switch_ui, relaxed),
+	    (tg->tg_flags & THREAD_GROUP_FLAGS_UI_APP) != 0);
 }
 
 void

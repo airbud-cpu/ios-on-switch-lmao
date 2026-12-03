@@ -574,9 +574,9 @@ switch_sfi_set_windows(uint32_t windows)
 }
 
 /*
- * proc_get_effective_thread_policy(TASK_POLICY_IO), on any thread's I/O: whether the thread's disk tier drops to 2
- * with its CPU hold (<switch/sfi_overlay.h>). thread->sfi_class is the class of its last dispatch, so what may have
- * changed since then and must keep its tier is asked again here: a promotion, and a task on its way out.
+ * proc_get_effective_thread_policy(TASK_POLICY_IO) and the SD driver's queue, on any thread's I/O: whether the
+ * thread's disk tier drops to 2 with its CPU hold. The rule is switch_sfi_demote_io (<switch/sfi_overlay.h>); this
+ * gathers what it reads. thread->sfi_class is the class of the thread's last dispatch.
  */
 bool
 switch_sfi_should_demote_io(void *thread_ptr)
@@ -587,19 +587,18 @@ switch_sfi_should_demote_io(void *thread_ptr)
 	if ((windows & SWITCH_SFI_IO_WINDOWS) == 0 || thread == THREAD_NULL) {
 		return false;
 	}
-	if (thread->sched_mode == TH_MODE_REALTIME || thread->sched_mode == TH_MODE_FIXED) {
-		return false;
-	}
-	if (thread->kern_promotion_schedpri != 0 ||
+	const struct switch_sfi_io io = {
+		.class_id = thread->sfi_class,
+		.fixed = thread->sched_mode == TH_MODE_REALTIME || thread->sched_mode == TH_MODE_FIXED,
+		.promoted = thread->kern_promotion_schedpri != 0 ||
 	    thread->user_promotion_basepri > MAXPRI_THROTTLE ||
 	    (thread->sched_flags & TH_SFLAG_PROMOTE_REASON_MASK) != 0 ||
-	    thread->effective_policy.thep_promote_above_task) {
-		return false;
-	}
-	if (thread->effective_policy.thep_terminated || get_threadtask(thread)->effective_policy.tep_terminated) {
-		return false;
-	}
-	return switch_sfi_demotes_io(windows, thread->sfi_class);
+	    thread->effective_policy.thep_promote_above_task,
+		.terminated = thread->effective_policy.thep_terminated ||
+	    get_threadtask(thread)->effective_policy.tep_terminated,
+		.tier_raised = thread->iotier_override != THROTTLE_LEVEL_NONE,
+	};
+	return switch_sfi_demote_io(windows, &io);
 }
 
 bool

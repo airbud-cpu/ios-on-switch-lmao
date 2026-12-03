@@ -10,7 +10,8 @@
  *   - a focal task: the foreground or control role RunningBoard gave it, or a focal task in its coalition;
  *   - work one of those asked for: a thread running on their thread group, where the request's voucher put it, at
  *     any QoS; and any thread at user-initiated or user-interactive QoS, which is how a request from a user-facing
- *     thread arrives in a daemon.
+ *     thread arrives in a daemon. (An SFI-managed task is Apple's exception: its user-initiated threads are in the
+ *     managed class with its default ones, and held with them.)
  * Of the rest, what is held is a daemon's own work: utility and background threads in any task, and default-QoS
  * threads except those of a process RunningBoard is holding up and those their owner put above default priority
  * (switch_sfi_default_asked). Plain C, without kernel types, so kernel/tests runs it on the host.
@@ -201,9 +202,11 @@ static inline uint32_t switch_sfi_class(const struct switch_sfi_thread *t, uint3
 /*
  * Every class goes off together at the start of a window and comes back after its off-time, so for the first
  * SWITCH_SFI_OFFTIME_DEFAULT_USECS of each window no held class is on a core. Every off-time stays under one 60 Hz
- * refresh period: a thread that waits on a held one through a semaphore or condition variable, which promotes nobody,
- * loses one frame at most. Each class keeps the rest of the window: 62% (a daemon's default and legacy threads,
- * SFI-managed ones), 50% (utility), 38% (background, maintenance, App Nap, runaway).
+ * refresh period. That bounds one park and not a wait: a held thread still running at the next window's start is
+ * parked again, so W ms of held default work takes about W / 0.62 and up to one off-time more, and along a chain of
+ * waits that promote nobody (semaphores, condition variables) a park is added wherever a link crosses a window's
+ * start. Each class keeps the rest of the window: 62% (a daemon's default and legacy threads, SFI-managed ones), 50%
+ * (utility), 38% (background, maintenance, App Nap, runaway).
  */
 #define SWITCH_SFI_REFRESH_USECS         16666ULL
 #define SWITCH_SFI_WINDOW_USECS          26000ULL
@@ -230,6 +233,12 @@ static inline uint64_t switch_sfi_wait_offtime(uint32_t class_id)
     }
 }
 
+/* What switch_thread_group_waited reads of a thread's current group (struct switch_sfi_thread's `adopted`). */
+static inline bool switch_sfi_group_adopted(bool home_group, bool marked, bool focal_group)
+{
+    return !home_group && (marked || focal_group);
+}
+
 /*
  * Disk I/O of a thread whose CPU is held goes to tier 2 as well, in the launch and touch windows only and never for
  * the default classes. Apple's I/O throttle has no share to state: a tier 2 request waits as long as higher tiers keep
@@ -253,6 +262,27 @@ static inline bool switch_sfi_demotes_io(uint32_t windows, uint32_t class_id)
     default:
         return false;
     }
+}
+
+/* What switch_sfi_should_demote_io reads of the thread asking. */
+struct switch_sfi_io {
+    uint32_t class_id; /* of the thread's last dispatch */
+    bool fixed;        /* realtime or fixed priority */
+    bool promoted;     /* a kernel or turnstile promotion, which may have landed since that dispatch */
+    bool terminated;   /* the thread or its task is on its way out */
+    bool tier_raised;  /* a waiter raised the thread's disk tier (iotier_override) */
+};
+
+/*
+ * The whole rule, for both callers. Apple's (proc_get_effective_thread_policy) looks at the tier override itself
+ * before asking; the SD driver's queue asks directly, so the override is part of the answer.
+ */
+static inline bool switch_sfi_demote_io(uint32_t windows, const struct switch_sfi_io *io)
+{
+    if (io->fixed || io->promoted || io->terminated || io->tier_raised) {
+        return false;
+    }
+    return switch_sfi_demotes_io(windows, io->class_id);
 }
 
 /*
