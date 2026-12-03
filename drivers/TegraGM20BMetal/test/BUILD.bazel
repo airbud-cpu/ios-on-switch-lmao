@@ -5956,6 +5956,18 @@ BUDGET_BUILDS = RECORD_COST_BUILDS + [
     plugin = "_host" + suffix,
 ) for suffix, extra in BUDGET_BUILDS]
 
+# Core Animation's transform as the pack's linker marks it and as the facade reads it off the state's functions, agreeing
+# and not (facade_transform_guard_test.cpp)
+facade_test(
+    name = "facade_transform_guard_test",
+    srcs = [
+        "facade_transform_guard_test.cpp",
+        "pack_fixture_facade.h",
+        "pack_fixture_image.h",
+    ],
+    data = [":pack_v34_fixture"],
+)
+
 facade_test(
     name = "facade_open_test",
     srcs = ["facade_open_test.cpp"],

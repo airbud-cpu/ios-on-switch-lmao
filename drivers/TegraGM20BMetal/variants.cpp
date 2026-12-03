@@ -336,6 +336,39 @@ uint32_t Device::placeServerStates(const std::atomic<bool> &stop)
     return placed;
 }
 
+// nullptr: the record takes the device lock to place, and stays as it was
+Pipeline *Device::placeTier0Again(uint32_t recIndex, bool caTransform)
+{
+    std::atomic<Pipeline *> &slot = tier0Pipelines_.slots[recIndex];
+    Pipeline *placed = slot.load(std::memory_order_acquire);
+    if (!placed || placed->caTransform == caTransform)
+        return placed;
+    const PackPipeline &pp = pack_.section<PackPipeline>(PackPipelines)[recIndex];
+    if (pp.strideTwin && pp.strideTwin - 1 < tier0Pipelines_.count)
+        placeTier0Again(pp.strideTwin - 1, caTransform);
+    std::unique_ptr<Pipeline> built = tryBuildTier0LockFree(pp, recIndex, caTransform);
+    if (!built)
+        return nullptr;
+    Pipeline *again = built.get();
+    if (!slot.compare_exchange_strong(placed, again, std::memory_order_acq_rel, std::memory_order_acquire))
+        return placed;
+    built.release();
+    std::lock_guard<gm20b::UnfairMutex> l(pipelineLock_);
+    replacedTier0_.emplace_back(placed);
+    return again;
+}
+
+Pipeline *Device::pipelineOfTransform(const PackRun &run, uint64_t keyHash, bool caTransform)
+{
+    ensurePackWindow();
+    transformMismatches.fetch_add(1, std::memory_order_relaxed);
+    const PackPipeline *records = pack_.section<PackPipeline>(PackPipelines);
+    for (uint32_t i = 0; i < run.records; i++)
+        if (const uint32_t index = uint32_t(run.first + i - records); index < tier0Pipelines_.count)
+            placeTier0Again(index, caTransform);
+    return pipeline(run, keyHash, PackForm::Default, caTransform);
+}
+
 // lock_ held: pack program `index` placed in the heap; false: the heap is full
 bool Device::placePackProgram(uint32_t index, PlacedProgram &out)
 {
