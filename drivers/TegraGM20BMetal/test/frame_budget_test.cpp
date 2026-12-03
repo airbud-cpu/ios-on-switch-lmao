@@ -400,7 +400,7 @@ constexpr int kWarm = 8, kRounds = 24;
 // a pass and a draw more cost it is printed only: the difference of two frames' counts moves with how much of each
 // the worker encoded before its commit.
 constexpr double kWorkerLightFrame[kBuilds] = {820000, 720000, 690000},
-                 kWorkerGlassPass[kBuilds] = {32500, 28500, 28500};
+                 kWorkerGlassPass[kBuilds] = {31000, 28500, 27500};
 
 // Which kernel calls a frame makes is a count, not a cost: the most of each kind by each caller. How many jobs the
 // worker cuts a frame into is a cost: it splits a committed range at the commit's turn where it had encoded ahead, more
