@@ -71,10 +71,12 @@ TEST(BackboarddEnvironment, Ios17DisablesGenericShadersWithAndWithoutDetached)
 TEST(BackboarddEnvironment, EveryOtherProcessDisablesGenericShaders)
 {
     detach_ready = false;
+
     struct Kind {
         const char *const *(*fn)(const image_params *);
         std::vector<std::string> ca;
     };
+
     // 24B119's Core Animation takes its compute paths but for the backdrop capture, in every process that renders
     const Kind kinds[] = {
         {xnu17::native_switch_exec_environment, {"CA_DISABLE_GENERIC_SHADERS=1"}},

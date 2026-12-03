@@ -90,7 +90,8 @@ Ran ranCommands(const std::function<void(id<MTLCommandBuffer>)> &record)
     [cb commit];
     [cb waitUntilCompleted];
     NSString *path = [(id)cb valueForKey:@"switchMetalPath"];
-    return {cb.status, cb.error.code, path.UTF8String ?: "", computeLaunches(jobs), failedMoved(before, counters(gDevice))};
+    return {cb.status, cb.error.code, path.UTF8String ?: "", computeLaunches(jobs),
+            failedMoved(before, counters(gDevice))};
 }
 
 // One compute encoder `encode` records

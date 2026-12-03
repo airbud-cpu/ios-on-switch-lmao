@@ -198,9 +198,9 @@ std::string line(const char *name, bool settled, const std::vector<Frame> &made)
              name, settled ? "settled" : "paced", f.encoders, f.ahead, vetoNames(f.stopped).c_str(),
              vetoNames(f.veto).c_str(), vetoNames(f.givenBack).c_str(), f.early < 0 ? "none" : kEarly[f.early], f.jobs,
              f.jobsRecording, f.promises, (unsigned long long)f.committerCalls, (unsigned long long)f.workerCalls,
-             (unsigned long long)f.otherCalls,
-             median(commit), median(onCore), *std::min_element(onCore.begin(), onCore.end()),
-             (unsigned long long)f.sleeps, f.handlerInside ? "in the call" : "on another thread");
+             (unsigned long long)f.otherCalls, median(commit), median(onCore),
+             *std::min_element(onCore.begin(), onCore.end()), (unsigned long long)f.sleeps,
+             f.handlerInside ? "in the call" : "on another thread");
     return out;
 }
 

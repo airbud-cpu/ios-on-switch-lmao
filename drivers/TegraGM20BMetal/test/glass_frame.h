@@ -54,9 +54,12 @@ inline id<MTLComputePipelineState> blurState(id<MTLDevice> device)
         dispatch_data_create(kernels.data(), kernels.size(), nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
     NSError *error = nil;
     MTLComputePipelineDescriptor *blur = [MTLComputePipelineDescriptor new];
-    blur.computeFunction =
-        [[device newLibraryWithData:data error:&error] newFunctionWithName:@(harness::kernelName(0).c_str())];
-    return [device newComputePipelineStateWithDescriptor:blur options:MTLPipelineOptionNone reflection:nil error:&error];
+    blur.computeFunction = [[device newLibraryWithData:data
+                                                 error:&error] newFunctionWithName:@(harness::kernelName(0).c_str())];
+    return [device newComputePipelineStateWithDescriptor:blur
+                                                 options:MTLPipelineOptionNone
+                                              reflection:nil
+                                                   error:&error];
 }
 
 inline const Opened &opened()

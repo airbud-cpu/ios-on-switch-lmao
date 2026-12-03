@@ -273,7 +273,7 @@ typedef struct NmbDirectDispatch {
     const NmbDirectBoundSampler *samplers;
     uint32_t samplerCount;
     uint32_t regionMode;
-    uint32_t imageblock[2];  // the encoder's imageblock width and height (setImageblockWidth:height:), 0 by 0: never set
+    uint32_t imageblock[2];  // the encoder's setImageblockWidth:height:, 0 by 0: never set
 } NmbDirectDispatch;
 
 typedef struct NmbDirectKernelWrite {

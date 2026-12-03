@@ -368,8 +368,7 @@ static MTLTextureDescriptor *kernelDescriptor(SwitchMetalTexture *t, SwitchMetal
                         const auto key =
                             gm20b::computeKey(state->_air, state->_constants, state->_maxThreads,
                                               state->_multipleOfWidth, specialization.threads.data(), text.memory,
-                                              text.textures, text.samplers, specialization.regionMode,
-                                              text.imageblock);
+                                              text.textures, text.samplers, specialization.regionMode, text.imageblock);
                         run.result.state = gm20b::computeState(*gRM->raw, gm20b::computeKeyHash(key));
                         if (run.result.state) {
                             run.result.retry = false;

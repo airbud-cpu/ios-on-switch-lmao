@@ -146,7 +146,9 @@ TEST_F(FacadeImageblock, ADispatchOverTheTexturesItsKernelReadsAndWritesIsKeyedB
 // encoder that never sets one has none
 TEST_F(FacadeImageblock, TheSizeIsTheEncodersStateFromTheCallOn)
 {
-    const Ran unset = ran([](id<MTLComputeCommandEncoder> e) { dispatchOne(e); });
+    const Ran unset = ran([](id<MTLComputeCommandEncoder> e) {
+        dispatchOne(e);
+    });
     EXPECT_EQ(unset.status, MTLCommandBufferStatusError);
     EXPECT_EQ(unset.path, "error:compute.nokernel");
     EXPECT_EQ(unset.launched, 0u);

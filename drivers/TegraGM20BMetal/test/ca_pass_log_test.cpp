@@ -16,6 +16,7 @@ struct Table {
     std::vector<std::pair<unsigned, bool>> sets;
     unsigned asked = 0;
 };
+
 Table *gTable;
 
 const char *nameOf(unsigned index)
@@ -33,13 +34,22 @@ const CADebugOptions kCalls = {nameOf, setOption};
 
 // 24B119's order around the two options (31 and 138 there), shortened
 const std::vector<const char *> k24B119 = {
-    "CA_COLOR_FLUSH", "CA_PRINT_SHADERS", "CA_PRINT_OFFSCREENS", "CA_PRINT_DETACHING",
-    "CA_DISABLE_50HZ", "CA_PRINT_MEMORYLESS_OFFSCREENS", "CA_EXPORT_COMPATIBLE_CONTENTS",
+    "CA_COLOR_FLUSH",
+    "CA_PRINT_SHADERS",
+    "CA_PRINT_OFFSCREENS",
+    "CA_PRINT_DETACHING",
+    "CA_DISABLE_50HZ",
+    "CA_PRINT_MEMORYLESS_OFFSCREENS",
+    "CA_EXPORT_COMPATIBLE_CONTENTS",
 };
 
 struct CAPassLog : testing::Test {
     Table table;
-    void SetUp() override { gTable = &table; }
+
+    void SetUp() override
+    {
+        gTable = &table;
+    }
 };
 
 TEST_F(CAPassLog, AnOptionIsFoundByItsNameAtWhateverIndexTheBuildGaveIt)

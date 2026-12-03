@@ -43,6 +43,7 @@ struct Kept {
     std::vector<std::pair<uint64_t, std::string>> lines;
     size_t dropped = 0;
 };
+
 Kept gKept;
 std::atomic<bool> gOpen{false};
 CopyLogMessage gCopyLogMessage;
@@ -107,7 +108,8 @@ void watchComputePaths(dispatch_queue_t queue)
         notify_register_dispatch(name, &token, queue, ^(int) {
             const gm20b::CADebugOptions ca = debugOptions();
             if (!ca.name || !ca.set || !gm20b::caComputePaths(ca, on)) {
-                os_log_error(gm20bLog(), "SwitchMetal: ca-compute: this QuartzCore has no switch for its compute paths");
+                os_log_error(gm20bLog(),
+                             "SwitchMetal: ca-compute: this QuartzCore has no switch for its compute paths");
                 return;
             }
             os_log(gm20bLog(), "SwitchMetal: ca-compute %{public}s (debug notification)", on ? "on" : "off");
