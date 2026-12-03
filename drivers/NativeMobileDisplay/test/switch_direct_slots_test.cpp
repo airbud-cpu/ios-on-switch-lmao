@@ -606,6 +606,7 @@ TEST_F(DirectSlots, DisallowingMapHitsWarmSlotAndReportsMissWithoutMapping)
     EXPECT_EQ(display->probeDomain.maps, 1u);
     EXPECT_EQ(memory.prepareCalls, preparesAfterMap);
 }
+
 // The display's present worker and its gate on two threads around the real slot code, with the display's rule
 // (SwitchDirectSlotOwner.h; its call sites are held by AsyncPresentDisplaySource.TheDirectSlotsHaveOneOwnerAtATime):
 // the worker's prepare runs directSlotFor only between the gate's post and drain; the gate releases idle reads and runs

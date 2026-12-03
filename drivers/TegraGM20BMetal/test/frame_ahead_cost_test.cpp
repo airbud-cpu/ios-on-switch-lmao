@@ -498,8 +498,25 @@ TEST(GM20BFrameAheadCost, NoCommittedCutAfterAnAheadPrefix)
         Scene &s = scene();
         kernel_model::arriving.store(workerArrived, std::memory_order_release);
         kernel_model::returning.store(workerReturned, std::memory_order_release);
-        (void)frame({"", Intermediates::Kept, true, 0}, 0, 0);
-        const uint64_t jobs0 = gWorkerJobs.load(std::memory_order_relaxed);
+        const auto allCompressed = [&] {
+            if (!__atomic_load_n(&((SwitchMetalTexture *)s.dest)->_raw.privateComp.kind, __ATOMIC_ACQUIRE))
+                return false;
+            for (id<MTLTexture> t : s.kept)
+                if (!__atomic_load_n(&((SwitchMetalTexture *)t)->_raw.privateComp.kind, __ATOMIC_ACQUIRE))
+                    return false;
+            return true;
+        };
+        for (int warm = 0; warm < 50; ++warm) {
+            (void)frame({"", Intermediates::Kept, true, 0}, 0, 0);
+            if (allCompressed())
+                break;
+            usleep(2000);
+        }
+        const auto acceptedJobs = [] {
+            std::lock_guard<std::mutex> l(kernel_model::callLock);
+            return kernel_model::model.submitJobs;
+        };
+        const unsigned jobs0 = acceptedJobs();
         @autoreleasepool {
             id<MTLCommandBuffer> cb = [o.queue commandBuffer];
             [cb enqueue];
@@ -514,6 +531,8 @@ TEST(GM20BFrameAheadCost, NoCommittedCutAfterAnAheadPrefix)
                 pass(cb, s.dest, false, s.kept[kLevels - 1], 1, 1);
             }
             settleAhead(cb);
+            if (![(id)cb respondsToSelector:sel_registerName("switchMetalWaitAhead")])
+                usleep(7000);
             {
                 MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
                 d.colorAttachments[0].texture = s.kept[0];
@@ -550,7 +569,7 @@ TEST(GM20BFrameAheadCost, NoCommittedCutAfterAnAheadPrefix)
             [cb waitUntilCompleted];
             ASSERT_EQ(cb.status, MTLCommandBufferStatusCompleted) << cb.error.description.UTF8String;
         }
-        const uint64_t jobs = gWorkerJobs.load(std::memory_order_relaxed) - jobs0;
+        const unsigned jobs = acceptedJobs() - jobs0;
         EXPECT_EQ(jobs, 2u) << "committed remainder after ahead prefix was cut into extra jobs";
         kernel_model::clearHooks();
     });
