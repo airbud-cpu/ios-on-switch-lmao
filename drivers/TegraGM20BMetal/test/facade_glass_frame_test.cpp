@@ -283,6 +283,9 @@ TEST(GM20BFacadeGlassFrame, WhatAControlCenterShapedFrameMeets)
     const size_t n = metal_frame_rates(rates, sizeof rates);
     printf("%.*s\n", int(n), rates);
     kernel_model::arriving.store(nullptr);
+    // the rows with an event made these calls in their first frames: zero in a steady frame is a count that counts
+    EXPECT_GT(gEventCalls.load(), 0u) << "no event import or event word call was seen at all";
+    printf("event imports and event words over every row's frames: %llu\n", (unsigned long long)gEventCalls.load());
 }
 
 // A wait for a value its event does not hold yet stops the encode ahead and holds what follows it: nothing after it is
