@@ -1331,6 +1331,15 @@ host_test(
 ]]
 
 host_test(
+    name = "recent_peak_test",
+    srcs = [
+        "recent_peak_test.cpp",
+        "//drivers/TegraGM20BMetal:recent_peak.h",
+    ],
+    cxx_std = "c++17",
+)
+
+host_test(
     name = "take_pool_test",
     srcs = [
         "take_pool_test.cpp",
@@ -5469,6 +5478,12 @@ host_library(
     sanitize = False,
     visibility = ["//drivers/TegraGM20BMetal/test/eq:__pkg__"],
     deps = METAL_HOST_DEPS + ["//kits/SwitchGM20BEmit:emit_ndebug"],
+)
+
+# The setBytes pool: a command buffer takes a chunk that holds what its kind needs (facade_bytes_pool_test.cpp)
+facade_test(
+    name = "facade_bytes_pool_test",
+    srcs = ["facade_bytes_pool_test.cpp"],
 )
 
 # What opening the device, a first state, six icons and the release a daemon's going-clean warning runs cost a small
