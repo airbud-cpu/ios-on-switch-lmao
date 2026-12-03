@@ -8,6 +8,9 @@
 // and the lines cost the render thread time, so a frame's passes and reasons are true and its timings are not.
 // libsystem_trace cannot take a hook out again (os_log_set_hook with no hook is a crash), so after the first ask ours
 // stays for the life of the process: outside a window it passes each message on and does nothing else.
+// Beside it, com.brunostjohn.switch.debug.ca-compute-off.<process> and ...ca-compute-on.<process> switch Core
+// Animation's compute blur paths with Apple's own options (ca_pass_log.h caComputePaths), to measure a screen both ways
+// in one boot: the same redraw follows each switch.
 #import "TegraGM20BMetalInternal.h"
 
 #include <atomic>
@@ -86,6 +89,32 @@ void hookOnce(SetLogHook setHook)
     });
 }
 
+// QuartzCore may load after the device is made: looked up at each ask
+gm20b::CADebugOptions debugOptions()
+{
+    return {
+        (const char *(*)(unsigned))dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName"),
+        (void (*)(unsigned, bool))dlsym(RTLD_DEFAULT, "CASetDebugOption"),
+    };
+}
+
+void watchComputePaths(dispatch_queue_t queue)
+{
+    for (const bool on : {false, true}) {
+        char name[192];
+        snprintf(name, sizeof name, "com.brunostjohn.switch.debug.ca-compute-%s.%s", on ? "on" : "off", getprogname());
+        int token;
+        notify_register_dispatch(name, &token, queue, ^(int) {
+            const gm20b::CADebugOptions ca = debugOptions();
+            if (!ca.name || !ca.set || !gm20b::caComputePaths(ca, on)) {
+                os_log_error(gm20bLog(), "SwitchMetal: ca-compute: this QuartzCore has no switch for its compute paths");
+                return;
+            }
+            os_log(gm20bLog(), "SwitchMetal: ca-compute %{public}s (debug notification)", on ? "on" : "off");
+        });
+    }
+}
+
 }  // namespace
 
 void watchCompositorPassLog()
@@ -94,12 +123,9 @@ void watchCompositorPassLog()
     snprintf(name, sizeof name, "com.brunostjohn.switch.debug.ca-passes.%s", getprogname());
     int token;
     dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+    watchComputePaths(queue);
     notify_register_dispatch(name, &token, queue, ^(int) {
-        // QuartzCore may load after the device is made: looked up at each ask
-        const gm20b::CADebugOptions ca = {
-            (const char *(*)(unsigned))dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName"),
-            (void (*)(unsigned, bool))dlsym(RTLD_DEFAULT, "CASetDebugOption"),
-        };
+        const gm20b::CADebugOptions ca = debugOptions();
         const SetLogHook setHook = (SetLogHook)dlsym(RTLD_DEFAULT, "os_log_set_hook");
         gCopyLogMessage = (CopyLogMessage)dlsym(RTLD_DEFAULT, "os_log_copy_message_string");
         if (!ca.name || !ca.set || !setHook || !gCopyLogMessage) {

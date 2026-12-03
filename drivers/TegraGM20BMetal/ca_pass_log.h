@@ -49,6 +49,21 @@ inline bool caPassLog(const CADebugOptions &ca, bool on)
     return true;
 }
 
+// Core Animation's compute paths over imageblocks, which the Switch's cache patch turns on for 24B119
+// (switch_ui_scale_sites_24B119.h, QuartzCore), by Apple's own options for them: the blur chain's and the variable
+// blur pyramid's. QuartzCore reads each option where it chooses the path, so the next frame takes the other one. False,
+// with neither touched, when this QuartzCore's table lacks one of them.
+inline bool caComputePaths(const CADebugOptions &ca, bool on)
+{
+    const unsigned chain = caDebugOption(ca, "CA_DISABLE_COMPUTE_BLUR");
+    const unsigned pyramid = caDebugOption(ca, "CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR");
+    if (chain == kNoCADebugOption || pyramid == kNoCADebugOption)
+        return false;
+    ca.set(chain, !on);
+    ca.set(pyramid, !on);
+    return true;
+}
+
 // Whether a log message is a pass line: "[<render>][RENDER" or "[<render>][COMPUTE", as prepare_destination_ begins one
 inline bool caPassLine(const char *text)
 {

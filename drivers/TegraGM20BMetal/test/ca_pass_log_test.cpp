@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-// ca_pass_log.h: Core Animation's per-pass log options found by name in a QuartzCore's table, wherever that build put
-// them, and switched together or not at all.
+// ca_pass_log.h: Core Animation's per-pass log options, and the options of its compute paths, found by name in a
+// QuartzCore's table, wherever that build put them, and switched together or not at all.
 #include <cstring>
 #include <utility>
 #include <vector>
@@ -68,6 +68,21 @@ TEST_F(CAPassLog, ATableLackingEitherOptionSetsNothing)
     EXPECT_FALSE(caPassLog(kCalls, true));
     table.names = {"CA_PRINT_MEMORYLESS_OFFSCREENS"};
     EXPECT_FALSE(caPassLog(kCalls, true));
+    EXPECT_TRUE(table.sets.empty());
+}
+
+TEST_F(CAPassLog, TheComputePathsAreSwitchedByApplesOwnOptionsTogetherOrNotAtAll)
+{
+    table.names = {"CA_COLOR_FLUSH", "CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR", "CA_DISABLE_LUMA_COMPUTE",
+                   "CA_DISABLE_COMPUTE_BLUR"};
+    ASSERT_TRUE(caComputePaths(kCalls, false));
+    EXPECT_EQ(table.sets, (std::vector<std::pair<unsigned, bool>>{{3, true}, {1, true}}));
+    table.sets.clear();
+    ASSERT_TRUE(caComputePaths(kCalls, true));
+    EXPECT_EQ(table.sets, (std::vector<std::pair<unsigned, bool>>{{3, false}, {1, false}}));
+    table.sets.clear();
+    table.names = {"CA_DISABLE_COMPUTE_BLUR", "CA_DISABLE_BACKDROP_COMPUTE"};
+    EXPECT_FALSE(caComputePaths(kCalls, false));
     EXPECT_TRUE(table.sets.empty());
 }
 
