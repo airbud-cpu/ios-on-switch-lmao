@@ -994,6 +994,26 @@ TEST_F(SwitchPerfRung, EveryContextAtOnceStaysInTheTable)
     EXPECT_EQ(outOfRange, 0u);
 }
 
+// Until SwitchThermal reports the DFLL's thermal state the rung is closed, as if a cap trip were in force.
+TEST(SwitchPerfBootWindow, TheRungStaysClosedUntilTheCapIsKnown)
+{
+    switch_ios::test::ExpectPassesInFreshProcess([] {
+        char why[256] = "";
+        gNow += 4000 * kMs;
+        REQUIRE(switchperf::start(kRungKhz, kRungMv, kRungCount, true, kSustained, &signalOwner, nullptr, why,
+                                  sizeof(why)));
+        switch_perf_cltm_ceiling(0x10000);
+        switch_perf_thermal_budget_khz(kRungKhz[kSustained]);
+        switch_perf_hint(SWITCH_PERF_HINT_BOOT_DONE);
+        gTouchStamp = gNow.load();
+        switch_perf_hint(SWITCH_PERF_HINT_TOUCH);
+        EXPECT_EQ(own(), kSustained) << "no cap trip reported yet";
+        switchperf::limits(0, 0, false);
+        EXPECT_EQ(own(), kRung);
+        switchperf::stop();
+    });
+}
+
 // The boot runs the sustained top, touches and launches included; the rung opens at System Boot Complete.
 TEST(SwitchPerfBootWindow, TheRungStaysClosedUntilBootDone)
 {

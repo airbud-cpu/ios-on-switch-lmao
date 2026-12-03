@@ -121,7 +121,7 @@ void switchperf::startLimits(IOLock *lock, uint64_t now)
     __atomic_store_n(&gThreadLock, lock, __ATOMIC_SEQ_CST);
     IOLockLock(lock);
     gFloorMv = gCapMv = 0;
-    gCapped = false;
+    gCapped = true;  // until SwitchThermal's first limits(): the rung stays closed while the cap trip is unknown
     // The boot window, once per boot: up to System Boot Complete, at most to kBootFallbackUs of uptime.
     __atomic_store_n(&gBootUntil, __atomic_load_n(&gBootDone, __ATOMIC_SEQ_CST) ? 0 : absUs(kBootFallbackUs),
                      __ATOMIC_RELAXED);
