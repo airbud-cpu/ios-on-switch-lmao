@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "facade_compute.h"
 #include "facade_drawn.h"
+#include "../completion_source.h"
 #include "bazel/testing/fresh_process.h"
 
 #include <gtest/gtest.h>
@@ -465,6 +466,17 @@ namespace {
 
 using namespace drawn;
 
+// The bound of a wait for something the device or the test's own thread is about to do: a hang guard inside the
+// test's timeout, not a deadline a busy machine can make the test lose
+constexpr auto kHangGuard = std::chrono::seconds(60);
+
+// The job the model holds in flight: the newest submitted, under `lock`; `changed` at each job and at the release
+struct Held {
+    std::mutex lock;
+    std::condition_variable changed;
+    uint32_t channel = 0, seqno = 0;
+};
+
 void resourceWaitUntilCompleteTracksPerResourceFence()
 {
     const Opened o = openPacked(true);
@@ -483,52 +495,71 @@ void resourceWaitUntilCompleteTracksPerResourceFence()
     [cb1 waitUntilCompleted];
     ASSERT_EQ(cb1.status, MTLCommandBufferStatusCompleted);
 
-    // Hold the next job (writing busyTex) incomplete on the GPU fence page.
+    // Hold the next job (writing busyTex) incomplete on the GPU fence page. A kernel's WaitFence waits for a job in
+    // flight, so the model's does too (blockUntil). With none the model answers a held job's wait kIOReturnTimeout at
+    // once; the completion thread asks the kernel for a quiet range's interrupt a display period after it
+    // (completion_source.h) and takes three such answers as a killed channel, which fails the command buffer.
     kernel_model::Model &m = kernel_model::model;
+    Held held;
     const kernel_model::HooksCleared cleared;
-    uint32_t heldChannel = 0, heldSeqno = 0;
-    std::atomic<bool> submittedBusy{false};
     {
         std::lock_guard<std::mutex> l(kernel_model::callLock);
         m.inFlight = true;
-        m.jobAdded = [&m, &heldChannel, &heldSeqno, &submittedBusy] {
-            const auto &j = m.jobs.back();
-            heldChannel = j.channel;
-            heldSeqno = j.seqno;
-            submittedBusy.store(true, std::memory_order_release);
+        m.jobAdded = [&m, &held] {
+            std::lock_guard<std::mutex> g(held.lock);
+            held.channel = m.jobs.back().channel;
+            held.seqno = m.jobs.back().seqno;
+            held.changed.notify_all();
+        };
+        m.blockUntil = [&m, &held](uint32_t channel, uint32_t seqno) {
+            std::unique_lock<std::mutex> g(held.lock);
+            return held.changed.wait_for(g, kHangGuard, [&] {
+                return int32_t(__atomic_load_n(&m.fence(channel - 1).completed, __ATOMIC_ACQUIRE) - seqno) >= 0;
+            });
         };
     }
 
     id<MTLCommandBuffer> cb2 = [queue commandBuffer];
     drawPass(cb2, busyTex, o.state, MTLLoadActionClear);
     [cb2 commit];
-    for (int i = 0; i < 400 && !submittedBusy.load(std::memory_order_acquire); ++i)
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    ASSERT_TRUE(submittedBusy.load(std::memory_order_acquire));
+    uint32_t heldSeqno = 0;
+    {
+        std::unique_lock<std::mutex> g(held.lock);
+        ASSERT_TRUE(held.changed.wait_for(g, kHangGuard, [&] {
+            return held.seqno != 0;
+        }));
+        heldSeqno = held.seqno;
+    }
     ASSERT_EQ(gRM->raw->submitted(), heldSeqno);
 
-    // Waiting on untouchedTex or already-completed doneTex must return immediately without stalling on cb2's fence.
-    const auto waitFinishedFast = [](id<MTLTexture> tex) {
+    // Waiting on untouchedTex or already-completed doneTex returns while cb2's fence is held: one that stalled on that
+    // fence could not return before the release below.
+    const auto finishesWhileHeld = [](id<MTLTexture> tex) {
         std::promise<void> done;
         auto fut = done.get_future();
         std::thread([tex, p = std::move(done)]() mutable {
             [(id<SwitchResourceWaitSPI>)tex waitUntilComplete];
             p.set_value();
         }).detach();
-        return fut.wait_for(std::chrono::milliseconds(500)) == std::future_status::ready;
+        return fut.wait_for(kHangGuard) == std::future_status::ready;
     };
-    EXPECT_TRUE(waitFinishedFast(untouchedTex));
-    EXPECT_TRUE(waitFinishedFast(doneTex));
+    EXPECT_TRUE(finishesWhileHeld(untouchedTex));
+    EXPECT_TRUE(finishesWhileHeld(doneTex));
+    // held past a display period, when the completion thread is in the kernel's wait for cb2's job
+    std::this_thread::sleep_for(std::chrono::nanoseconds(2 * gm20b::kFrameEndNs));
 
-    // Complete cb2 so waitUntilComplete on busyTex and cb2 finish cleanly.
+    // Complete cb2 so waitUntilComplete on busyTex and cb2 finish cleanly: what follows it completes on its own.
     {
         std::lock_guard<std::mutex> l(kernel_model::callLock);
+        std::lock_guard<std::mutex> g(held.lock);
         m.inFlight = false;
-        __atomic_store_n(&m.fence(heldChannel - 1).completed, heldSeqno, __ATOMIC_RELEASE);
+        m.jobAdded = nullptr;
+        __atomic_store_n(&m.fence(held.channel - 1).completed, held.seqno, __ATOMIC_RELEASE);
     }
+    held.changed.notify_all();
     [(id<SwitchResourceWaitSPI>)busyTex waitUntilComplete];
     [cb2 waitUntilCompleted];
-    EXPECT_EQ(cb2.status, MTLCommandBufferStatusCompleted);
+    EXPECT_EQ(cb2.status, MTLCommandBufferStatusCompleted) << text(cb2.error);
 }
 
 void ringGrowsInsteadOfWaitingOnHeldInFlightGpu()
