@@ -603,10 +603,42 @@ public:
     }
 
     void destroyTexture(Texture &t);
+    // Precomputed layout and VA=0 TIC templates for a private heap texture shape (patched with ticAt on creation).
+    struct PreparedHeapTexture {
+        bool ok = false;
+        bool hasChain = false;
+        bool hasStoreViews = false;
+        bool renderable = false;
+        bool blockLinear = false;
+        bool zeta = false;
+        uint8_t bpp = 0;
+        uint8_t blockHeight = 0;
+        uint8_t type = fx::kTexTwoD;
+        uint8_t blockDepth = 0;
+        uint8_t samples = 1;
+        uint32_t width = 0, height = 0, format = 0, pitch = 0;
+        uint32_t depth = 1, layers = 1;
+        uint64_t layerBytes = 0;
+        uint64_t bytes = 0, align = 0;
+        uint32_t compressKind = 0;
+        uint64_t arenaBytes = 0, arenaAlign = 0;
+        uint32_t arenaKind = 0;
+        fx::MipChain chainLayout;
+        uint32_t chainFmt2d = 0;
+        uint32_t tic[8] = {};
+        uint32_t storeWord0 = 0;
+        uint32_t storeTic0[8] = {};
+        uint32_t storeTicLater[8] = {};
+    };
+    static bool prepareHeapTexture(const TextureAsk &ask, uint32_t compressKind, PreparedHeapTexture &out);
     // Private render targets on compressed memory (private_comp.h): made when compressed memory of the size is
     // ready
     bool createCompressedTexture(uint32_t width, uint32_t height, uint32_t format, uint32_t kind, Texture &t);
     bool createHeapCompressedTexture(const TextureAsk &ask, uint32_t kind, Texture &t);
+    bool createPreparedHeapCompressed(const PreparedHeapTexture &prepared, Texture &t, uint32_t arena = UINT32_MAX,
+                                      uint64_t usedAfter = 0, uint64_t heapLimit = 0, bool *roomExceeded = nullptr);
+    bool createPreparedHeapArena(uint32_t arena, const PreparedHeapTexture &prepared, Texture &t,
+                                 uint64_t heapUsed = 0, uint64_t heapLimit = 0);
     void compPrearmHeap();
     // createOwnedZeta's zeta of `bytes` on compressed memory of kind `kind` where some of its size is ready, lock_ held
     bool createCompressedZeta(uint64_t bytes, uint32_t kind, Texture &t);
@@ -2621,9 +2653,6 @@ private:
     // (compressedFromPlain), lock_ held
     void noteView(const Texture &of, Texture &view);
     void forgetView(const Texture &view);  // lock_ held
-    // private textures on compressed memory and their memory (private_comp.h), privateCompLock_ (leaf lock after lock_)
-    mutable gm20b::UnfairMutex privateCompLock_;
-    std::unordered_map<const Texture *, PrivateComp> privateComp_;
     // Compressed memory of `kind` holding `bytes`, taken from what comp_ made; false (and asked for) where none is
     // ready or a debug probe holds private textures plain, lock_ held
     bool takeCompressed(uint64_t bytes, uint32_t kind, PrivateComp &out, uint64_t align = kCompPoolDefaultAlign,
@@ -2633,7 +2662,7 @@ private:
     void noteCompressed(const TextureAsk &ask, const PrivateComp &comp, uint64_t bytes, Texture &t);
     // written under lock_, read without it by the counters
     std::atomic<uint64_t> privateMade_{0};
-    void releasePrivateCompressed(const Texture &t, DeferredFrees &deferred);  // lock_ held
+    void releasePrivateCompressed(Texture &t, DeferredFrees &deferred);  // lock_ held
     // A closed private texture's compressed memory, lock_ held: kept made for the next of its kind where that holds
     // back no ask refused for a shortage, else given back
     void compRelease(PrivateComp comp, DeferredFrees &deferred);

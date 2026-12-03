@@ -57,7 +57,7 @@ constexpr Budget kBudget[kSteps] = {
     {"dispatch, the kernel before", 0.5, {4580, 4580, 4580}},
     {"begin a compute encoder", 1, {1360, 1360, 1360}},
     {"end a compute encoder", 1, {2450, 2400, 2400}},
-    {"new heap pyramid", 2, {13500, 13350, 13300}},
+    {"new heap pyramid", 2, {5700, 5600, 5600}},
     {"hand a heap pyramid back", 1, {740, 710, 710}},
 };
 

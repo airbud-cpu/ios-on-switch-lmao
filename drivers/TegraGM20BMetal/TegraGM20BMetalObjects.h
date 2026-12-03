@@ -152,6 +152,10 @@ inline uint32_t gm20bPlanSlotOf(void *object)
 @interface SwitchMetalHeap : SwitchMetalObject {
 @public
     MTLHeapDescriptor *_descriptor;
+    uint64_t _size;
+    MTLResourceOptions _resourceOptions;
+    MTLHeapType _type;
+    MTLStorageMode _storageMode;
     std::atomic<uint64_t> _used;  // what its resources made outside its arena hold
     uint32_t _arena;              // its arena + 1; 0: none
     std::atomic<int> _purgeable;  // the MTLPurgeableState asked last (0: never asked)

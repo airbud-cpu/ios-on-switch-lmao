@@ -371,14 +371,9 @@ void Device::makeArenaAliasable(Texture &t)
     if (t.arena || t.view || !t.comptags)
         return;
     std::lock_guard<gm20b::Mutex> l(lock_);
-    PrivateComp comp;
-    {
-        std::lock_guard<gm20b::UnfairMutex> pl(privateCompLock_);
-        const auto it = privateComp_.find(&t);
-        if (it == privateComp_.end() || it->second.aliased)
-            return;
-        comp = it->second;
-    }
+    PrivateComp &comp = t.privateComp.comp;
+    if (!comp.kind || comp.aliased)
+        return;
     uint32_t releasedKind = 0;
     if (comp.span.valid()) {
         if (!compPool_.releaseAliased(comp.span))
@@ -396,11 +391,6 @@ void Device::makeArenaAliasable(Texture &t)
         comp.aliased = true;
     } else {
         return;
-    }
-    {
-        std::lock_guard<gm20b::UnfairMutex> pl(privateCompLock_);
-        if (const auto it = privateComp_.find(&t); it != privateComp_.end())
-            it->second = comp;
     }
     for (const auto &[texture, w] : privateWants_)
         if (w.kind == releasedKind && compPool_.fits(releasedKind, w.bytes)) {
