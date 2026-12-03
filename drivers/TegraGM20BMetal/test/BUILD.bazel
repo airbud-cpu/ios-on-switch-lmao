@@ -5848,6 +5848,18 @@ RECORD_COST_BUILDS = [
     plugin = "_host" + suffix,
 ) for suffix, extra in RECORD_COST_BUILDS]
 
+# The frame path's budget (frame_budget_test.cpp): instructions a call on the recording thread, the submit worker's a
+# pass and a draw, and a frame's kernel calls, each under a ceiling; as debug builds have the plugin and as release does
+[facade_test(
+    name = "frame_budget" + suffix.replace("_o2", "") + "_test",
+    srcs = [
+        "frame_budget.h",
+        "frame_budget_test.cpp",
+    ],
+    copts = extra,
+    plugin = "_host" + suffix,
+) for suffix, extra in RECORD_COST_BUILDS]
+
 facade_test(
     name = "facade_open_test",
     srcs = ["facade_open_test.cpp"],

@@ -1,0 +1,542 @@
+// SPDX-License-Identifier: MIT
+// The frame path's budget, a step at a time, through the facade over the kernel model as the render server (the device
+// opened by metal_prepare): the instructions each call Core Animation makes costs the thread that makes it, the submit
+// worker's per pass and per draw with the model's own work taken off, and the kernel calls of a frame by who made them.
+// Two shapes: a light frame (boot 21's scale animation: 15 passes, 90 draws) and a Control Center shaped one (117
+// passes that change target every pass, each element's intermediates made from a heap and handed back). Each step has a
+// ceiling a little over what it measures, so it cannot creep, and a target in the owner's terms (frame_budget.h
+// kInstructionsPerUs): the table printed and written to frame_budget.txt is the gap between them.
+#include "frame_budget.h"
+#include "../TegraGM20BMetal.h"
+
+#import <IOSurface/IOSurface.h>
+
+#include <gtest/gtest.h>
+#include <cstdio>
+#include <fstream>
+#include <string>
+#include <vector>
+
+@protocol FrameBudgetCoreAnimationSPI
+- (void)setFragmentTexture:(id<MTLTexture>)texture
+            atTextureIndex:(NSUInteger)textureIndex
+              samplerState:(id<MTLSamplerState>)sampler
+            atSamplerIndex:(NSUInteger)samplerIndex;
+@end
+
+namespace {
+
+using namespace frame_budget;
+
+enum Step {
+    NewCommandBuffer,
+    Enqueue,
+    AddHandler,
+    BeginPass,
+    SetState,
+    VertexBuffer,
+    VertexBufferOffset,
+    VertexBytes,
+    FragmentBytes,
+    TextureSampler,
+    Scissor,
+    DrawIndexed,
+    EndPass,
+    Commit,
+    WaitScheduled,
+    HeapTexture,
+    HeapTextureFree,
+    kSteps
+};
+
+// A step's name, its target in microseconds and its ceiling in instructions a call
+struct Budget {
+    const char *name;
+    double targetUs;
+    uint64_t ceiling;
+};
+
+constexpr Budget kBudget[kSteps] = {
+    {"new command buffer", 3, 6400},
+    {"enqueue", 0.5, 400},
+    {"add a completed handler", 0.5, 1900},
+    {"begin a pass", 1, 2600},
+    {"set the state", 0.5, 340},
+    {"set a vertex buffer", 0.5, 450},
+    {"set a vertex buffer's offset", 0.3, 260},
+    {"set vertex bytes", 0.3, 180},
+    {"set fragment bytes", 0.3, 170},
+    {"set a texture and sampler", 0.5, 620},
+    {"set the scissor", 0.3, 110},
+    {"draw indexed", 0.5, 1650},
+    {"end a pass", 1, 3200},
+    {"commit", 5, 23000},
+    {"wait until scheduled", 5, 20000},
+    {"new heap texture", 2, 8400},
+    {"hand a heap texture back", 1, 820},
+};
+
+struct Meter {
+    uint64_t spent[kSteps] = {};
+    uint32_t calls[kSteps] = {};
+
+    uint64_t total() const
+    {
+        uint64_t n = 0;
+        for (uint64_t s : spent)
+            n += s;
+        return n;
+    }
+};
+
+template <typename Call>
+void step(Meter &m, Step s, Call &&call)
+{
+    const uint64_t before = instructions();
+    call();
+    const uint64_t took = instructions() - before;
+    m.spent[s] += took > readCost() ? took - readCost() : 0;
+    m.calls[s]++;
+}
+
+constexpr uint32_t kWidth = 640, kHeight = 360;
+constexpr int kElements = 16, kLevels = 4;
+
+struct Opened {
+    id<MTLDevice> device;
+    id<MTLRenderPipelineState> state;
+    id<MTLSamplerState> sampler;
+    id<MTLCommandQueue> queue;
+    MTLRenderPipelineDescriptor *descriptor;
+};
+
+const Opened &opened()
+{
+    static const Opened made = [] {
+        const gm20b::PackEntry sampled = {0, gm20b::EntryTexture, 2, 0, gm20b::SamplerSlot, 0, 0};
+        gm20b::PackEntry transform = {};
+        transform.offset = 16;
+        transform.kind = gm20b::EntryUbo;
+        transform.stage = 1;
+        transform.slot = 2;
+        gm20b::PackEntry colour = {};
+        colour.offset = 32;
+        colour.kind = gm20b::EntryUbo;
+        colour.stage = 2;
+        colour.slot = 0;
+        const std::string pack = harness::writePack(harness::packKey(MTLPixelFormatBGRA8Unorm), {}, {}, true, "", {},
+                                                    {sampled, transform, colour});
+        const std::string metallib = harness::writeMetallib();
+        metal_prepare(pack.c_str(), 0);
+        id<MTLDevice> device = harness::open(pack);
+        if (!device)
+            return Opened{};
+        NSError *error = nil;
+        id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@(metallib.c_str())] error:&error];
+        MTLRenderPipelineDescriptor *d = harness::descriptor(library, MTLPixelFormatBGRA8Unorm);
+        return Opened{device, [device newRenderPipelineStateWithDescriptor:d error:&error],
+                      [device newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]], [device newCommandQueue], d};
+    }();
+    return made;
+}
+
+MTLTextureDescriptor *descriptor(uint32_t width, uint32_t height)
+{
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                 width:width
+                                                                                height:height
+                                                                             mipmapped:NO];
+    d.storageMode = MTLStorageModePrivate;
+    d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    return d;
+}
+
+uint32_t levelSide(uint32_t side, int level)
+{
+    return std::max<uint32_t>(side >> std::min(level, kLevels - 1), 16);
+}
+
+struct Scene {
+    std::vector<id<MTLTexture>> framebuffers, targets;
+    std::vector<MTLTextureDescriptor *> levels;
+    id<MTLHeap> heap;
+    id<MTLBuffer> vertices, indices;
+};
+
+Scene &scene()
+{
+    static Scene made = [] {
+        id<MTLDevice> device = opened().device;
+        Scene s;
+        for (int i = 0; i < 3; i++) {
+            IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef) @{
+                (id)kIOSurfaceWidth : @(kWidth),
+                (id)kIOSurfaceHeight : @(kHeight),
+                (id)kIOSurfaceBytesPerElement : @4,
+                (id)kIOSurfaceBytesPerRow : @(kWidth * 4),
+                (id)kIOSurfaceAllocSize : @(kWidth * 4 * kHeight),
+                (id)kIOSurfacePixelFormat : @(uint32_t('BGRA'))
+            });
+            MTLTextureDescriptor *d = descriptor(kWidth, kHeight);
+            d.storageMode = MTLStorageModeShared;
+            s.framebuffers.push_back([device newTextureWithDescriptor:d iosurface:surface plane:0]);
+            CFRelease(surface);
+        }
+        for (int i = 0; i < 4; i++)
+            s.targets.push_back([device newTextureWithDescriptor:descriptor(kWidth, kHeight)]);
+        for (int level = 0; level <= kLevels; level++)
+            s.levels.push_back(descriptor(levelSide(kWidth, level), levelSide(kHeight, level)));
+        MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+        hd.size = 64u << 20;
+        hd.storageMode = MTLStorageModePrivate;
+        hd.type = MTLHeapTypeAutomatic;
+        s.heap = [device newHeapWithDescriptor:hd];
+        const uint16_t quad[6] = {0, 1, 2, 2, 1, 3};
+        s.indices = [device newBufferWithBytes:quad length:sizeof quad options:MTLResourceStorageModeShared];
+        s.vertices = [device newBufferWithLength:64 * 256 options:MTLResourceStorageModeShared];
+        return s;
+    }();
+    return made;
+}
+
+// One pass into `target` of `draws` quads as Core Animation records them: its vertices a range of a shared buffer, a
+// transform and a colour by setBytes, `source` (nil: none) with its sampler, a scissor of its own, drawn indexed
+void pass(Meter &m, id<MTLCommandBuffer> cb, id<MTLTexture> target, bool clear, id<MTLTexture> source, int draws,
+          uint32_t frame)
+{
+    const Opened &o = opened();
+    Scene &s = scene();
+    MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
+    d.colorAttachments[0].texture = target;
+    d.colorAttachments[0].loadAction = clear ? MTLLoadActionClear : MTLLoadActionLoad;
+    d.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> e = nil;
+    step(m, BeginPass, [&] {
+        e = [cb renderCommandEncoderWithDescriptor:d];
+    });
+    step(m, SetState, [&] {
+        [e setRenderPipelineState:o.state];
+    });
+    for (int i = 0; i < draws; i++) {
+        const float transform[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, float((frame + uint32_t(i)) % 7) * 0.01f, 0, 0, 1};
+        const float colour[4] = {float(i % 5) / 5, 0.25f, 0.5f, 1};
+        const NSUInteger offset = NSUInteger(i % 64) * 64;
+        if (!i)
+            step(m, VertexBuffer, [&] {
+                [e setVertexBuffer:s.vertices offset:offset atIndex:0];
+            });
+        else
+            step(m, VertexBufferOffset, [&] {
+                [e setVertexBufferOffset:offset atIndex:0];
+            });
+        step(m, VertexBytes, [&] {
+            [e setVertexBytes:transform length:sizeof transform atIndex:2];
+        });
+        step(m, FragmentBytes, [&] {
+            [e setFragmentBytes:colour length:sizeof colour atIndex:0];
+        });
+        if (source)
+            step(m, TextureSampler, [&] {
+                [(id<FrameBudgetCoreAnimationSPI>)e setFragmentTexture:source
+                                                        atTextureIndex:0
+                                                          samplerState:o.sampler
+                                                        atSamplerIndex:0];
+            });
+        step(m, Scissor, [&] {
+            [e setScissorRect:MTLScissorRect{NSUInteger(i * 17 % 8), NSUInteger(i * 11 % 8), 8, 8}];
+        });
+        step(m, DrawIndexed, [&] {
+            [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                          indexCount:6
+                           indexType:MTLIndexTypeUInt16
+                         indexBuffer:s.indices
+                   indexBufferOffset:0];
+        });
+    }
+    step(m, EndPass, [&] {
+        [e endEncoding];
+    });
+}
+
+// `passes` passes over four targets that repeat, `draws` draws spread over them sampling the target before, the last
+// pass into the framebuffer
+void lightFrame(Meter &m, id<MTLCommandBuffer> cb, int passes, int draws, uint32_t frame)
+{
+    Scene &s = scene();
+    for (int p = 0; p < passes; p++) {
+        const int mine = draws / passes + (p < draws % passes ? 1 : 0);
+        id<MTLTexture> target =
+            p == passes - 1 ? s.framebuffers[frame % s.framebuffers.size()] : s.targets[size_t(p) % s.targets.size()];
+        pass(m, cb, target, p < int(s.targets.size()), p ? s.targets[size_t(p - 1) % s.targets.size()] : nil, mine,
+             frame);
+    }
+}
+
+// Control Center's shape: two passes of the scene, sixteen glass elements of seven passes each (a copy of the scene, a
+// downsample chain, two blurs and the composite back) whose five intermediates come from the heap and go back to it,
+// two more over the scene, then the framebuffer's: 117 passes, 129 draws, 80 heap textures
+void glassFrame(Meter &m, id<MTLCommandBuffer> cb, uint32_t frame)
+{
+    Scene &s = scene();
+    id<MTLTexture> dest = s.targets[0];
+    pass(m, cb, dest, true, nil, 4, frame);
+    pass(m, cb, dest, false, nil, 4, frame);
+    for (int element = 0; element < kElements; element++) {
+        std::vector<id<MTLTexture>> levels(size_t(kLevels) + 1);
+        for (int level = 0; level <= kLevels; level++)
+            step(m, HeapTexture, [&] {
+                levels[size_t(level)] = [s.heap newTextureWithDescriptor:s.levels[size_t(level)]];
+            });
+        pass(m, cb, levels[0], true, dest, 1, frame);
+        for (int level = 1; level < kLevels; level++)
+            pass(m, cb, levels[size_t(level)], true, levels[size_t(level - 1)], 1, frame);
+        pass(m, cb, levels[kLevels], true, levels[kLevels - 1], 1, frame);
+        pass(m, cb, levels[kLevels - 1], true, levels[kLevels], 1, frame);
+        pass(m, cb, dest, false, levels[kLevels - 1], 1, frame);
+        for (int level = 0; level <= kLevels; level++)
+            step(m, HeapTextureFree, [&] {
+                [levels[size_t(level)] makeAliasable];
+                levels[size_t(level)] = nil;
+            });
+    }
+    pass(m, cb, dest, false, nil, 4, frame);
+    pass(m, cb, dest, false, nil, 4, frame);
+    pass(m, cb, s.framebuffers[frame % s.framebuffers.size()], true, dest, 1, frame);
+}
+
+struct Shape {
+    int passes, draws;  // passes 0: the glass frame
+};
+
+// What one frame cost: the recording thread by step, the submit worker's instructions less the model's, and the kernel
+// calls each made by method
+struct Cost {
+    Meter meter;
+    uint64_t worker = UINT64_MAX;
+    uint64_t callsRecording[kMethods] = {}, callsOthers[kMethods] = {};
+};
+
+Cost frame(const Shape &shape, uint32_t number, uint64_t workerTid)
+{
+    const Opened &o = opened();
+    Cost c;
+    KernelCalls &k = kernelCalls();
+    @autoreleasepool {
+        k.reset();
+        const uint64_t worker0 = threadInstructions(workerTid);
+        id<MTLCommandBuffer> cb = nil;
+        step(c.meter, NewCommandBuffer, [&] {
+            cb = [o.queue commandBuffer];
+        });
+        step(c.meter, Enqueue, [&] {
+            [cb enqueue];
+        });
+        step(c.meter, AddHandler, [&] {
+            [cb addCompletedHandler:^(id<MTLCommandBuffer>){
+            }];
+        });
+        if (shape.passes)
+            lightFrame(c.meter, cb, shape.passes, shape.draws, number);
+        else
+            glassFrame(c.meter, cb, number);
+        step(c.meter, Commit, [&] {
+            [cb commit];
+        });
+        step(c.meter, WaitScheduled, [&] {
+            [cb waitUntilScheduled];
+        });
+        [cb waitUntilCompleted];
+        EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted) << cb.error.description.UTF8String;
+        const uint64_t worker1 = threadInstructions(workerTid);
+        if (worker0 != UINT64_MAX && worker1 != UINT64_MAX)
+            c.worker = worker1 - worker0 - std::min(worker1 - worker0, k.modelOthers.load());
+        for (size_t i = 0; i < kMethods; i++) {
+            c.callsRecording[i] = k.mine[i];
+            c.callsOthers[i] = k.others[i];
+        }
+    }
+    return c;
+}
+
+constexpr int kWarm = 8, kRounds = 24;
+// The submit worker's ceilings, in instructions: a light frame, and a pass of the glass frame with all it encodes. What
+// a pass and a draw more cost it is printed only: the difference of two frames' counts moves with how much of each
+// the worker encoded before its commit.
+constexpr double kWorkerLightFrame = 660000, kWorkerGlassPass = 18500;
+
+// The cheapest of the measured rounds, each step and thread on its own: a busy host only ever adds
+Cost fewest(const Shape &shape, uint64_t workerTid)
+{
+    Cost best;
+    for (uint64_t &s : best.meter.spent)
+        s = UINT64_MAX;
+    for (int round = 0; round < kWarm + kRounds; round++) {
+        const Cost c = frame(shape, uint32_t(round), workerTid);
+        if (round < kWarm)
+            continue;
+        for (int s = 0; s < kSteps; s++) {
+            best.meter.spent[s] = std::min(best.meter.spent[s], c.meter.spent[s]);
+            best.meter.calls[s] = c.meter.calls[s];
+        }
+        best.worker = std::min(best.worker, c.worker);
+        for (size_t i = 0; i < kMethods; i++) {
+            best.callsRecording[i] = c.callsRecording[i];
+            best.callsOthers[i] = c.callsOthers[i];
+        }
+    }
+    return best;
+}
+
+double perCall(const Meter &m, int s)
+{
+    return m.calls[s] ? double(m.spent[s]) / m.calls[s] : 0;
+}
+
+std::string callList(const uint64_t calls[kMethods])
+{
+    std::string out;
+    char item[32];
+    for (size_t i = 0; i < kMethods; i++)
+        if (calls[i]) {
+            snprintf(item, sizeof item, "%s%zu x%llu", out.empty() ? "" : ", ", i, (unsigned long long)calls[i]);
+            out += item;
+        }
+    return out.empty() ? "none" : out;
+}
+
+uint64_t sum(const uint64_t calls[kMethods])
+{
+    uint64_t n = 0;
+    for (size_t i = 0; i < kMethods; i++)
+        n += calls[i];
+    return n;
+}
+
+TEST(GM20BFrameBudget, EachStepOfAFrameUnderItsCeiling)
+{
+    const Opened &o = opened();
+    ASSERT_TRUE(o.device != nil && o.state != nil);
+    watchKernel();
+    (void)frame({15, 90}, 0, 0);
+    const uint64_t worker = threadNamed("com.brunostjohn.switch.gm20b.submit");
+    ASSERT_NE(worker, 0u);
+    ASSERT_NE(threadInstructions(worker), UINT64_MAX) << "this host counts no other thread's instructions";
+
+    const Cost light = fewest({15, 90}, worker), morePasses = fewest({30, 90}, worker),
+               moreDraws = fewest({15, 180}, worker);
+    const Cost glass = fewest({0, 0}, worker);
+    const char *at = getenv("TEST_UNDECLARED_OUTPUTS_DIR");
+    std::ofstream report(std::string(at ? at : harness::dir().c_str()) + "/frame_budget.txt");
+    char line[512];
+    const auto put = [&](const char *text) {
+        report << text;
+        fputs(text, stdout);
+    };
+    put("frame budget: step | instructions a call (light, glass) | us a call at 1785 a us | target us | calls a frame "
+        "(light, glass) | us a frame (light, glass)\n");
+    for (int s = 0; s < kSteps; s++) {
+        const double l = perCall(light.meter, s), g = perCall(glass.meter, s), worst = std::max(l, g);
+        snprintf(line, sizeof line, "frame budget: %-30s | %7.0f %7.0f | %6.2f | %4.1f | %4u %4u | %7.1f %7.1f\n",
+                 kBudget[s].name, l, g, worst / kInstructionsPerUs, kBudget[s].targetUs, light.meter.calls[s],
+                 glass.meter.calls[s], double(light.meter.spent[s]) / kInstructionsPerUs,
+                 double(glass.meter.spent[s]) / kInstructionsPerUs);
+        put(line);
+        EXPECT_LE(worst, double(kBudget[s].ceiling)) << kBudget[s].name;
+    }
+    const double workerPass = (double(morePasses.worker) - double(light.worker)) / 15,
+                 workerDraw = (double(moreDraws.worker) - double(light.worker)) / 90;
+    snprintf(line, sizeof line,
+             "frame budget: recording thread %.0f us a light frame, %.0f us a glass frame; submit worker %llu "
+             "instructions a light frame (%.0f us), %llu a glass frame (%.0f us, %.0f a pass); a pass more %.0f "
+             "instructions (%.1f us), a draw more %.0f (%.2f us)\n",
+             double(light.meter.total()) / kInstructionsPerUs, double(glass.meter.total()) / kInstructionsPerUs,
+             (unsigned long long)light.worker, double(light.worker) / kInstructionsPerUs,
+             (unsigned long long)glass.worker, double(glass.worker) / kInstructionsPerUs, double(glass.worker) / 117,
+             workerPass, workerPass / kInstructionsPerUs, workerDraw, workerDraw / kInstructionsPerUs);
+    put(line);
+    snprintf(line, sizeof line,
+             "frame budget: kernel calls a light frame: recording thread %s; other threads %s. A glass frame: "
+             "recording thread %s; other threads %s\n",
+             callList(light.callsRecording).c_str(), callList(light.callsOthers).c_str(),
+             callList(glass.callsRecording).c_str(), callList(glass.callsOthers).c_str());
+    put(line);
+    // the recording thread only enqueues: a frame makes no kernel call from it, and the worker one promise and two jobs
+    EXPECT_EQ(sum(light.callsRecording), 0u);
+    EXPECT_EQ(sum(glass.callsRecording), 0u);
+    EXPECT_LE(sum(light.callsOthers), 3u);
+    EXPECT_LE(sum(glass.callsOthers), 3u);
+    EXPECT_LE(double(light.worker), kWorkerLightFrame);
+    EXPECT_LE(double(glass.worker) / 117, kWorkerGlassPass);
+    kernel_model::clearHooks();
+}
+
+// The objects a frame makes beside its command buffer: a memoryless attachment, a view of a texture under another
+// format, the texture over a surface the device has seen, and a render state the pack holds
+TEST(GM20BFrameBudget, EachObjectAFrameMakesUnderItsCeiling)
+{
+    const Opened &o = opened();
+    ASSERT_TRUE(o.device != nil && o.state != nil);
+    Scene &s = scene();
+    MTLTextureDescriptor *memoryless = descriptor(kWidth, kHeight);
+    memoryless.storageMode = MTLStorageModeMemoryless;
+    memoryless.usage = MTLTextureUsageRenderTarget;
+    IOSurfaceRef surface = s.framebuffers[0].iosurface;
+    MTLTextureDescriptor *over = descriptor(kWidth, kHeight);
+    over.storageMode = MTLStorageModeShared;
+
+    struct Object {
+        const char *name;
+        double targetUs;
+        uint64_t ceiling;
+        id (^make)(void);
+    };
+
+    const Object objects[] = {
+        {"new memoryless texture", 2, 5900,
+         ^id {
+             return [o.device newTextureWithDescriptor:memoryless];
+         }},
+        {"new texture view", 2, 5900,
+         ^id {
+             return [s.targets[0] newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
+         }},
+        {"new texture over a known surface", 3, 10500,
+         ^id {
+             return [o.device newTextureWithDescriptor:over iosurface:surface plane:0];
+         }},
+        {"new render state the pack holds", 3, 42000,
+         ^id {
+             return [o.device newRenderPipelineStateWithDescriptor:o.descriptor error:nil];
+         }},
+    };
+    const char *at = getenv("TEST_UNDECLARED_OUTPUTS_DIR");
+    std::ofstream report(std::string(at ? at : harness::dir().c_str()) + "/frame_budget_objects.txt");
+    for (const Object &object : objects) {
+        uint64_t makes = UINT64_MAX, frees = UINT64_MAX;
+        for (int round = 0; round < kWarm + kRounds; round++)
+            @autoreleasepool {
+                const uint64_t a = instructions();
+                id made = object.make();
+                const uint64_t b = instructions();
+                ASSERT_NE(made, nil) << object.name;
+                const uint64_t c = instructions();
+                made = nil;
+                const uint64_t d = instructions();
+                if (round >= kWarm) {
+                    makes = std::min(makes, b - a - std::min(b - a, readCost()));
+                    frees = std::min(frees, d - c - std::min(d - c, readCost()));
+                }
+            }
+        char line[256];
+        snprintf(line, sizeof line,
+                 "frame budget: %-34s | %8llu instructions (%.1f us at 1785 a us), its release %llu (%.1f us) | "
+                 "target %.0f us\n",
+                 object.name, (unsigned long long)makes, double(makes) / kInstructionsPerUs,
+                 (unsigned long long)frees, double(frees) / kInstructionsPerUs, object.targetUs);
+        report << line;
+        fputs(line, stdout);
+        EXPECT_LE(makes, object.ceiling) << object.name;
+    }
+}
+
+}  // namespace

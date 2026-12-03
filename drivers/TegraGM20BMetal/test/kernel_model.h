@@ -56,6 +56,8 @@ inline void (*checkJob)(const uint32_t *words, const TegraGM20BAbiPush *pushes, 
 // Each call as it arrives, before the model takes it and outside callLock: a test holds one open there while others go on,
 // or answers it (anything but KERN_SUCCESS)
 inline std::atomic<int (*)(uint32_t method, const void *input)> arriving{nullptr};
+// Each call as the model has answered it, on the thread that made it
+inline std::atomic<void (*)(uint32_t method)> returning{nullptr};
 
 enum class ParkState : uint8_t {
     Live = 0,
@@ -874,6 +876,7 @@ inline void clearHooks()
     for (auto &[connection, other] : model.others)
         clear(*other);
     arriving.store(nullptr, std::memory_order_release);
+    returning.store(nullptr, std::memory_order_release);
 }
 
 // clearHooks at scope exit: declared after what a test's hooks capture, it goes before them
@@ -901,6 +904,15 @@ extern "C" kern_return_t IOConnectCallStructMethod(mach_port_t connection, uint3
     if (const auto hook = kernel_model::arriving.load(std::memory_order_acquire))
         if (const int kr = hook(method, input); kr != KERN_SUCCESS)
             return kr;
+    struct Returned {
+        uint32_t method;
+
+        ~Returned()
+        {
+            if (const auto hook = kernel_model::returning.load(std::memory_order_acquire))
+                hook(method);
+        }
+    } returned{method};
     kernel_model::Model &model = kernel_model::connected(connection);
     std::unique_lock<std::mutex> hold(kernel_model::callLock, std::defer_lock);
     if (method != TegraGM20BMethodWaitFence && method != kernel_model::kMethodCompileWait)
