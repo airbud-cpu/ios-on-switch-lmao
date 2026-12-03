@@ -10,8 +10,10 @@ import QuartzCore
 /// its mip pyramid made by render passes (Apple's CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR, set through QuartzCore's own
 /// CASetDebugOption) and by its compute kernels. `dispatches_render=` and `dispatches_compute=` the kernel launches the
 /// driver encoded for each draw, `differing=` the texels the two draws differ in, `max_diff=` the largest difference
-/// of a channel's code, `flat=` whether a draw is one colour. FAIL: the compute draw launched no kernel, a draw is one
-/// colour, a command buffer failed, or a code differs by more than `tolerance`.
+/// of a channel's code, `band_diff=` that difference in each of eight bands of rows (the blur's radius grows down the
+/// layer, so each band samples its own levels of the pyramid: a level stored wrong shows in its bands), `flat=` whether
+/// a draw is one colour. FAIL: the compute draw launched no kernel, a draw is one colour, a command buffer failed, or a
+/// code differs by more than `tolerance`.
 struct VariableBlurRoutesTest: HWTest {
     let id = "gpu.gm20b.ca_variable_blur_routes"
     let name = "Core Animation's variable blur draws the same through its compute pyramid as through render passes"
@@ -19,6 +21,7 @@ struct VariableBlurRoutesTest: HWTest {
     var timeout: TimeInterval { 60 }
 
     static let side = 256
+    static let bands = 8
     static let tolerance = 2
     static let option = "CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR"
 
@@ -49,22 +52,24 @@ struct VariableBlurRoutesTest: HWTest {
         options.set(index, ProcessInfo.processInfo.environment[Self.option] != nil)
 
         var differing = 0
-        var worst = 0
+        var worst = [Int](repeating: 0, count: Self.bands)
         for texel in stride(from: 0, to: draws[0].count, by: 4) {
-            let diff = (0..<4).map { abs(Int(draws[0][texel + $0]) - Int(draws[1][texel + $0])) }.max() ?? 0
+            let diff = (0 ..< 4).map { abs(Int(draws[0][texel + $0]) - Int(draws[1][texel + $0])) }.max() ?? 0
+            let band = texel / 4 / Self.side * Self.bands / Self.side
             differing += diff > 0 ? 1 : 0
-            worst = max(worst, diff)
+            worst[band] = max(worst[band], diff)
         }
         let flat = draws.map { draw in draw.elementsEqual(draw.indices.map { draw[$0 % 4] }) }
         metrics.set("differing", differing)
-        metrics.set("max_diff", worst)
+        metrics.set("max_diff", worst.max() ?? 0)
+        metrics.set("band_diff", worst.map(String.init).joined(separator: ","))
         metrics.set("flat", flat.contains(true))
         let counted = GM20BFacade.counters(of: gpu.device)
         metrics.merge(PathTally.counterMetrics(before: before, after: counted))
         var checks: [(String, Bool)] = [
             ("the compute draw launched its kernels", launched[1] > launched[0]),
             ("each draw holds the blurred picture", !flat.contains(true)),
-            ("the two routes draw the same within \(Self.tolerance) codes", worst <= Self.tolerance),
+            ("the two routes draw the same within \(Self.tolerance) codes", (worst.max() ?? 0) <= Self.tolerance),
         ]
         checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
         return .judged(checks, metrics, proof: gpu.proof)
@@ -81,14 +86,14 @@ private struct CADebugOptions {
     init?() {
         let everywhere = UnsafeMutableRawPointer(bitPattern: -2)
         guard let name = dlsym(everywhere, "CAGetDebugOptionEnvVariableName"),
-            let setter = dlsym(everywhere, "CASetDebugOption")
+              let setter = dlsym(everywhere, "CASetDebugOption")
         else { return nil }
         self.name = unsafeBitCast(name, to: Name.self)
         self.setter = unsafeBitCast(setter, to: Set.self)
     }
 
     func index(of variable: String) -> UInt32? {
-        for index in UInt32(0)..<4096 {
+        for index in UInt32(0) ..< 4096 {
             guard let found = name(index) else { return nil }
             if String(cString: found) == variable { return index }
         }
@@ -105,13 +110,13 @@ private struct VariableBlurScene {
 
     init?(side: Int) {
         guard let filters = NSClassFromString("CAFilter") as? NSObject.Type,
-            let filter = filters.perform(NSSelectorFromString("filterWithType:"), with: "variableBlur")?
+              let filter = filters.perform(NSSelectorFromString("filterWithType:"), with: "variableBlur")?
                 .takeUnretainedValue() as? NSObject,
-            let picture = Self.image(side, { x, y in
-                let stripe: UInt8 = (x / 8 + y / 8) % 2 == 0 ? 255 : 32
-                return (stripe, UInt8(x * 255 / side), UInt8(y * 255 / side), 255)
-            }),
-            let mask = Self.image(side, { _, y in (0, 0, 0, UInt8(y * 255 / side)) })
+              let picture = Self.image(side, { x, y in
+                  let stripe: UInt8 = (x / 8 + y / 8) % 2 == 0 ? 255 : 32
+                  return (stripe, UInt8(x * 255 / side), UInt8(y * 255 / side), 255)
+              }),
+              let mask = Self.image(side, { _, y in (0, 0, 0, UInt8(y * 255 / side)) })
         else { return nil }
         self.side = side
         filter.setValue(24, forKey: "inputRadius")
@@ -130,7 +135,8 @@ private struct VariableBlurScene {
     /// The scene drawn into a new BGRA8 texture of `gpu`'s device: its bytes
     func draw(_ gpu: GPU) throws -> [UInt8] {
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: side, height: side, mipmapped: false)
+            pixelFormat: .bgra8Unorm, width: side, height: side, mipmapped: false
+        )
         descriptor.usage = [.renderTarget, .shaderRead]
         descriptor.storageMode = .shared
         guard let target = gpu.device.makeTexture(descriptor: descriptor) else {
@@ -149,14 +155,15 @@ private struct VariableBlurScene {
         after.waitUntilCompleted()
         var bytes = [UInt8](repeating: 0, count: side * side * 4)
         target.getBytes(
-            &bytes, bytesPerRow: side * 4, from: MTLRegionMake2D(0, 0, side, side), mipmapLevel: 0)
+            &bytes, bytesPerRow: side * 4, from: MTLRegionMake2D(0, 0, side, side), mipmapLevel: 0
+        )
         return bytes
     }
 
     private static func image(_ side: Int, _ texel: (Int, Int) -> (UInt8, UInt8, UInt8, UInt8)) -> CGImage? {
         var bytes = [UInt8](repeating: 0, count: side * side * 4)
-        for y in 0..<side {
-            for x in 0..<side {
+        for y in 0 ..< side {
+            for x in 0 ..< side {
                 let (r, g, b, a) = texel(x, y)
                 // premultiplied, as Core Animation takes a layer's contents
                 let at = (y * side + x) * 4
@@ -171,6 +178,7 @@ private struct VariableBlurScene {
             width: side, height: side, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: side * 4,
             space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+        )
     }
 }
