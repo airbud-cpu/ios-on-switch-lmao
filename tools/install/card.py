@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from tools.common import files, hashing, seed_manifest
-from tools.install import disks, gpt, host, renamed, target as targets
+from tools.install import disks, events, gpt, host, renamed, target as targets
 
 LINUX_MBR = 0x83
 BOOT_ENTRY = 'switchroot/ios'
@@ -265,30 +265,65 @@ def volumes(card: Card) -> dict[str, dict]:
     return {v['APFSVolumeUUID'].upper(): v for v in container.get('Volumes', [])}
 
 
+# Hidden from the Finder and Spotlight, which also keeps macOS's fseventsd from adding its own log to the volume, and
+# reading a file leaves its access time alone.
+MOUNT_OPTIONS = 'nobrowse,noatime'
+
+
+def _mount_options(owners: bool) -> str:
+    return f'{MOUNT_OPTIONS},{"owners" if owners else "noowners"}'
+
+
+@contextlib.contextmanager
+def _private(identifier: str, log: host.Log, mode: list[str], owners: bool) -> Iterator[Path]:
+    with tempfile.TemporaryDirectory(prefix='switch-', ignore_cleanup_errors=True) as directory:
+        disks.mount_at(identifier, directory, [*mode, '-mountOptions', _mount_options(owners)], log)
+        try:
+            yield Path(directory)
+        finally:
+            host.run('sync')
+            disks.unmount(identifier, log)
+
+
 @contextlib.contextmanager
 def mounted(identifier: str, log: host.Log, read_only: bool = False, owners: bool = False) -> Iterator[Path]:
-    """Mount a volume at a private mount point (nobrowse), or reuse where it already is; unmount what we mounted."""
+    """Mount a volume at a private mount point (MOUNT_OPTIONS); unmount what we mounted.
+
+    The FAT is used where macOS already has it. An iPad volume macOS mounted by itself is taken back first
+    (_take_back).
+    """
     current = host.mount_point(identifier)
     if current:
         info = host.disk_info(identifier) or {}
         if not read_only and not info.get('WritableVolume'):
             raise host.HostError(f'{identifier} is mounted read-only at {current}')
-        if owners == bool(info.get('GlobalPermissionsEnabled')):
+        if info.get('FilesystemType') == 'apfs':
+            _take_back(identifier, Path(current), info, log)
+        elif owners == bool(info.get('GlobalPermissionsEnabled')):
             yield Path(current)
             return
-        disks.unmount(identifier, log)
-    with tempfile.TemporaryDirectory(prefix='switch-', ignore_cleanup_errors=True) as directory:
-        mode = ['readOnly'] if read_only else []
-        disks.mount_at(
-            identifier, directory, [*mode, '-mountOptions', 'nobrowse,owners' if owners else 'nobrowse,noowners'], log
-        )
-        try:
-            if owners and os.geteuid() == 0:
-                host.run('diskutil', 'enableOwnership', directory, log=log)
-            yield Path(directory)
-        finally:
-            host.run('sync')
+        else:
             disks.unmount(identifier, log)
+    with _private(identifier, log, ['readOnly'] if read_only else [], owners) as directory:
+        if owners and os.geteuid() == 0:
+            host.run('diskutil', 'enableOwnership', directory, log=log)
+        yield directory
+
+
+def _take_back(identifier: str, where: Path, info: dict, log: host.Log) -> None:
+    """Unmount an iPad volume macOS mounted by itself without its fseventsd writing a log there.
+
+    The marker that silences it goes on before the unmount and comes off through a mount of ours.
+    """
+    added = events.silence(where) if info.get('WritableVolume') else []
+    log(
+        f'{identifier}: macOS had mounted it at {where}; taken back, its file-event log '
+        + ('silenced' if added else 'NOT silenced (read-only, or .fseventsd would not take the marker)')
+    )
+    disks.unmount(identifier, log)
+    if added:
+        with _private(identifier, log, [], False) as directory:
+            events.restore(directory, added)
 
 
 def boot_entry_files(package: str | Path) -> dict[str, Path]:
