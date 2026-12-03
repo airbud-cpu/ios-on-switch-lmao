@@ -142,6 +142,7 @@ host_test(
 host_test(
     name = "sd_read_ahead_test",
     srcs = [
+        "sd_read_ahead_model.h",
         "sd_read_ahead_test.cpp",
         "//drivers/NativeSwitchBlock:SwitchSdReadAhead.h",
     ],
