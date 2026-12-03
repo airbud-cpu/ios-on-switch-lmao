@@ -102,12 +102,15 @@
 //     the generic timer is not on CCLK, and TegraI2C serializes I2C5 with the GPU's VDD_GPU traffic (it
 //     writes M1_VOUT and EN_CTRL, never M4).
 //   * DFLL on demand (the default): L4T's normal mode, the DFLL in closed loop (drivers/TegraDFLL,
-//     vendored clk-dfll.c), entered at 1785 MHz (Horizon's boost clock, the most this port ever runs:
-//     TEGRA_DFLL_CPU_MAX_HZ), then moved by SwitchPerfGovernor.cpp between the DFLL's own OPP rows from the CVB Vmin
-//     row (918 MHz at 620 mV on speedo 1659) up to 1785 MHz as the scheduler's load, touches, missed frames and
-//     launches ask; the boot holds the top until System Boot Complete. Each pair is L4T's: the DFLL's CVB voltage for
-//     that row, set by the DFLL itself over its I2C master. A rate the DFLL refuses fails that request alone (one
-//     line, SwitchThermalDfll.h): the DFLL keeps the rate it runs and the governor's next tick asks again.
+//     vendored clk-dfll.c), entered at 1785 MHz (Horizon's boost clock, the most this port runs under sustained
+//     load), then moved by SwitchPerfGovernor.cpp between the DFLL's own OPP rows from the CVB Vmin row (918 MHz at
+//     620 mV on speedo 1659) up to 1785 MHz as the scheduler's load, touches, missed frames and launches ask; the boot
+//     holds the top until System Boot Complete. Above them, while a finger is on the screen or just left it, the
+//     interaction rung: kInteractionRateHz, NVIDIA's speedo-0 maximum (TEGRA_DFLL_CPU_MAX_HZ), on a chip whose CVB row
+//     for it fits under kPerfMilliVolts (L4T's max_millivolts). Each pair is L4T's: the DFLL's CVB voltage for that
+//     row; the rail itself is what the closed loop finds the DVCO needs, never above the LUT's top (the 1963.5 MHz
+//     row's CVB voltage, 1045 mV on speedo 1659) or the thermal cap. A rate the DFLL refuses fails that request alone
+//     (one line, SwitchThermalDfll.h): the DFLL keeps the rate it runs and the governor's next tick asks again.
 //   * governed false on the DFLL: the same DFLL, fixed at the measured top (the 1785 MHz row, else 1683), at the per-chip
 //     CVB voltage (roughly 875-1015 mV for CPU speedos 1850-1450). In both DFLL modes the thermal trips do not drop
 //     the clock; they set the DFLL's L4T voltage cap and floor indices (cap 1060 mV from 64 C, 1010 mV from 84 C,
@@ -351,7 +354,12 @@ constexpr uint8_t kPeakCurrentMask = 0x70, kPeakCurrent7200mA = 7u << 4, kVersio
 // T210B01 thermal boundaries for the DFLL's floor and cap indices (dt-bindings/thermal/tegra210b01-trips.h
 // TEGRA210B01_DFLL_THERMAL_FLOOR_0 / _CAP_0 / _CAP_1; 1 C hysteresis as the DT trips).
 constexpr unsigned long kDfllRateHz = 1785000000UL;
-static_assert(kDfllRateHz <= TEGRA_DFLL_CPU_MAX_HZ, "never above Horizon's boost clock");
+static_assert(kDfllRateHz <= TEGRA_DFLL_CPU_MAX_HZ, "a DFLL rate");
+// 0: no interaction rung, the governor tops out at kDfllRateHz as under sustained load.
+constexpr unsigned long kInteractionRateHz = 1963500000UL;
+static_assert(kInteractionRateHz == 0 ||
+                  (kInteractionRateHz > kDfllRateHz && kInteractionRateHz <= TEGRA_DFLL_CPU_MAX_HZ),
+              "a DFLL rate above the sustained top");
 constexpr int kDfllFloorWarmMilliC = 20000, kDfllCap1MilliC = 64000, kDfllCap2MilliC = 84000;
 constexpr int kDfllBoundaries[] = {kDfllFloorWarmMilliC, kDfllCap1MilliC, kDfllCap2MilliC};
 
@@ -535,7 +543,7 @@ class SwitchThermal : public IOService {
     void resumeDfll();
     void dfllRefused(unsigned long hz, int err);
     bool startGovernor(char *why, size_t len);
-    static void governorLimits();
+    void governorLimits();
     static void governorSignal(void *ctx, unsigned cpu);
     static void governorFired(OSObject *owner, IOInterruptEventSource *sender, int count);
     static void governorRestoreFired(OSObject *owner, IOInterruptEventSource *sender, int count);
@@ -1285,7 +1293,7 @@ void SwitchThermal::governorLimits()
     unsigned floorMv = 0;
     unsigned capMv = 0;
     if (switchperf::running() && !tegra_dfll_cpu_thermal_mv(&floorMv, &capMv))
-        switchperf::limits(floorMv, capMv);
+        switchperf::limits(floorMv, capMv, dfllCap != TEGRA_DFLL_CAP_NONE);
 }
 
 #include "SwitchThermalDfll.h"
@@ -1295,25 +1303,35 @@ void SwitchThermal::governorLimits()
 #endif
 
 // Governed DFLL mode: the governor's points from the DFLL's own OPP table (switch_gov_cpu_table: the CVB Vmin row up to
-// 1785 MHz), the clock already at the top (enable's rate). Work loop only. `why` gets the reason on failure, the
-// table on success.
+// 1785 MHz, then the interaction rung where switch_gov_cpu_rung finds it), the clock already at the sustained top
+// (enable's rate). Work loop only. `why` gets the reason on failure, the table on success.
 bool SwitchThermal::startGovernor(char *why, size_t len)
 {
     uint32_t rowKhz[32];
     uint32_t rowMv[32];
     uint32_t khz[SWITCH_GOV_MAX_OPPS];
     uint32_t mv[SWITCH_GOV_MAX_OPPS];
-    const int rows = tegra_dfll_cpu_opps(kDfllRateHz, rowKhz, rowMv, 32);
+    const unsigned long rowsMaxHz = kInteractionRateHz > kDfllRateHz ? kInteractionRateHz : kDfllRateHz;
+    const int rows = tegra_dfll_cpu_opps(rowsMaxHz, rowKhz, rowMv, 32);
     if (rows <= 0) {
         snprintf(why, len, "no DFLL operating points (%d)", rows);
         return false;
     }
     // NOLINTNEXTLINE(readability-suspicious-call-argument): rowKhz is the DFLL's rows, khz the table made from them
-    const unsigned count = switch_gov_cpu_table(rowKhz, rowMv, static_cast<unsigned>(rows), kDfllRateHz / 1000,
-                                                rowMv[0], khz, mv, SWITCH_GOV_MAX_OPPS);
+    unsigned count = switch_gov_cpu_table(rowKhz, rowMv, static_cast<unsigned>(rows), kDfllRateHz / 1000, rowMv[0], khz,
+                                          mv, SWITCH_GOV_MAX_OPPS);
     if (!count || khz[count - 1] != kDfllRateHz / 1000) {
         snprintf(why, len, "the DFLL table ends at %u kHz, not %lu", count ? khz[count - 1] : 0, kDfllRateHz / 1000);
         return false;
+    }
+    const unsigned top = count - 1;
+    const unsigned rung = switch_gov_cpu_rung(rowKhz, rowMv, static_cast<unsigned>(rows),
+                                              static_cast<uint32_t>(kInteractionRateHz / 1000), kPerfMilliVolts);
+    const bool interaction = rung < static_cast<unsigned>(rows) && count < SWITCH_GOV_MAX_OPPS;
+    if (interaction) {
+        khz[count] = rowKhz[rung];
+        mv[count] = rowMv[rung];
+        ++count;
     }
     if (!govLoop) {
         snprintf(why, len, "no governor work loop");
@@ -1330,16 +1348,22 @@ bool SwitchThermal::startGovernor(char *why, size_t len)
         }
         source->enable();
     }
-    const unsigned top = count - 1;
     __atomic_store_n(&govActive, true, __ATOMIC_RELEASE);
-    if (!switchperf::start(khz, mv, count, top, &SwitchThermal::governorSignal, this, why, len)) {
+    if (!switchperf::start(khz, mv, count, interaction, top, &SwitchThermal::governorSignal, this, why, len)) {
         __atomic_store_n(&govActive, false, __ATOMIC_RELEASE);
         return false;
     }
     governorLimits();
-    size_t n = static_cast<size_t>(snprintf(why, len, "CPU governor: %u points (L4T CVB, MHz@mV):", count));
-    for (unsigned i = 0; i < count && n < len; ++i)
+    size_t n = static_cast<size_t>(snprintf(why, len, "CPU governor: %u points (L4T CVB, MHz@mV):", top + 1));
+    for (unsigned i = 0; i <= top && n < len; ++i)
         n += static_cast<size_t>(snprintf(why + n, len - n, " %u@%u", khz[i] / 1000, mv[i]));
+    if (n < len && interaction) {
+        n += static_cast<size_t>(
+            snprintf(why + n, len - n, "; under a finger %u@%u", khz[count - 1] / 1000, mv[count - 1]));
+    } else if (n < len && kInteractionRateHz) {
+        n += static_cast<size_t>(snprintf(why + n, len - n, "; no %lu MHz rung (CVB over %u mV or no row)",
+                                          kInteractionRateHz / 1000000, kPerfMilliVolts));
+    }
     if (n < len) {
         snprintf(why + n, len - n, "; %u MHz until System Boot Complete (at the latest %u s of uptime)",
                  khz[top] / 1000, switchperf::kBootFallbackSeconds);

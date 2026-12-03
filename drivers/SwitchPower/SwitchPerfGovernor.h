@@ -23,11 +23,13 @@ constexpr unsigned kBootFallbackSeconds = 120;
 
 // Starts governing over `count` points (kHz ascending, with their CVB mV), the clock now at `startIndex`, with the boot
 // window in force until SWITCH_PERF_HINT_BOOT_DONE (System Boot Complete) or kBootFallbackSeconds of uptime: the CPU at
-// its ceiling, the GPU's idle clock held off. A boot window that has ended does not open again on a restart. Registers
-// the perfcontrol callouts and arms the first window. False (with `why`) if the table is empty or the governor already
-// runs. Work loop only.
-bool start(const uint32_t *khz, const uint32_t *mv, unsigned count, unsigned startIndex, Signal signal, void *ctx,
-           char *why, size_t len);
+// its ceiling, the GPU's idle clock held off. A boot window that has ended does not open again on a restart. With
+// `interactionRung` the last point is run only while a boost holds within kRungTouchUs of a touch interrupt, and never
+// under a thermal limit, a budget below the sustained top, thermalmonitord's ceiling, Low Power Mode or the boot
+// window; every other decision and limit stops at the point under it. Registers the perfcontrol callouts and arms the
+// first window. False (with `why`) if the table is empty or the governor already runs. Work loop only.
+bool start(const uint32_t *khz, const uint32_t *mv, unsigned count, bool interactionRung, unsigned startIndex,
+           Signal signal, void *ctx, char *why, size_t len);
 
 // Stops: callouts unregistered, no signal after it returns, hints ignored. Idempotent. Work loop only.
 void stop();
@@ -42,8 +44,10 @@ unsigned take(char *line, size_t len);
 void applied(unsigned index);
 
 // Thermal limits in mV (the DFLL's floor and cap now in force): the lowest point is the highest row at or below the
-// floor, the highest the highest row at or below the cap. Applied at once; signals if the clock must move.
-void limits(unsigned floorMv, unsigned capMv);
+// floor, the highest the highest row at or below the cap. `capped`: one of L4T's cap trips is in force (from 64 C),
+// which closes the interaction rung even where the cap's voltage would not. Applied at once; signals if the clock must
+// move.
+void limits(unsigned floorMv, unsigned capMv, bool capped);
 
 uint32_t khzAt(unsigned index);
 

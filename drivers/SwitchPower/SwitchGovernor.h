@@ -14,7 +14,8 @@
 //   * boosts (touch, a missed frame, an app launch, the boot): a floor until a deadline, applied at once;
 //   * limits [lo, hi]: the thermal ceiling and the cold floor, applied at once in either direction.
 // Nothing here can pick a point outside the table or outside [lo, hi]; the table itself is built from the L4T CVB/DVFS
-// rows by the caller and never goes above Nintendo's own Mariko maximum (switch_gov_cpu_table below: 1785 MHz).
+// rows by the caller and never goes above Nintendo's own Mariko maximum (switch_gov_cpu_table below: 1785 MHz). The
+// interaction rung above it (switch_gov_cpu_rung) is never in this table: SwitchPerfGovernor.cpp runs it on top.
 #ifndef SWITCH_GOVERNOR_H
 #define SWITCH_GOVERNOR_H
 
@@ -234,6 +235,19 @@ static inline unsigned switch_gov_cpu_table(const uint32_t *khz, const uint32_t 
         mv_out[n] = mv[i];
     }
     return n;
+}
+
+// The interaction rung: the row at exactly rung_khz, if its CVB voltage is at or below max_mv (L4T's T210B01 CPU
+// max_millivolts). `rows` if there is none, as on a slow chip whose CVB asks more for that rate.
+static inline unsigned switch_gov_cpu_rung(const uint32_t *khz, const uint32_t *mv, unsigned rows, uint32_t rung_khz,
+                                           uint32_t max_mv)
+{
+    unsigned i = 0;
+    for (i = 0; i < rows; ++i) {
+        if (khz[i] == rung_khz)
+            return mv[i] <= max_mv ? i : rows;
+    }
+    return rows;
 }
 
 #ifdef __cplusplus
