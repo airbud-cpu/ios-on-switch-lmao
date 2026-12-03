@@ -163,9 +163,10 @@ static void keepBytesChunk(const gm20b::Buffer &chunk)
     gBytesChunks.keep(node);
 }
 
-static void drainBytesChunksTo(uint32_t keep)
+// Down to `keep` chunks, `most` of them at most
+static void drainBytesChunksTo(uint32_t keep, uint32_t most = UINT32_MAX)
 {
-    while (gBytesChunks.kept() > keep) {
+    for (uint32_t taken = 0; taken < most && gBytesChunks.kept() > keep; taken++) {
         uint32_t node;
         gm20b::Buffer *kept = gBytesChunks.take(node);
         if (!kept)
@@ -208,7 +209,8 @@ static void growBytesChunks(void *context)
                 keepBytesChunk(chunk);
             },
             [] {
-                drainBytesChunksTo(gBytesKeptByRelease.load(std::memory_order_relaxed));
+                // one chunk, as many as it made, and never below what the release kept (a pool takes any chunk)
+                drainBytesChunksTo(gBytesKeptByRelease.load(std::memory_order_relaxed), 1);
             });
     }
     gBytesGrowing.store(false, std::memory_order_release);

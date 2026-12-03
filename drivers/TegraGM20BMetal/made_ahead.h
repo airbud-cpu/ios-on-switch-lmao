@@ -4,7 +4,7 @@
 // against the release, and what it made would stay until the next release: for a daemon, past the jetsam limit the
 // release was meant to keep it under. Each producer stamps the epoch when it is asked for, publishes what it made, and
 // then asks whether a release began since; if one did, that release's drain may have run before the product was there,
-// so the producer drains its pool as the release did.
+// so the producer gives back what it made, and no more: what came into the pool after the release is not its own.
 #pragma once
 #include <atomic>
 #include <cstdint>
@@ -35,12 +35,12 @@ public:
         return releases_.load(std::memory_order_relaxed) != asked;
     }
 
-    // What the work made published, then drained as the release that began since it was asked for drained, if one did
-    template <class Publish, class Drain> void handOver(Stamp asked, Publish publish, Drain drainAsTheReleaseDid)
+    // What the work made published, then given back if a release began since it was asked for
+    template <class Publish, class GiveBack> void handOver(Stamp asked, Publish publish, GiveBack giveBack)
     {
         publish();
         if (outlived(asked))
-            drainAsTheReleaseDid();
+            giveBack();
     }
 
 private:
