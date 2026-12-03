@@ -30,7 +30,8 @@ namespace {
 
 // What refuses a kernel, by a part of the engine's reason; a kernel not named is made. The backdrop capture's kernel is
 // one function specialized by a layer state's function constants, as a fragment state is (QuartzCore names each
-// "Kbd..._<fragment spec>", get_compute_pipeline_descriptor 0x18449e208): the list names none of those states.
+// "Kbd..._<fragment spec>", get_compute_pipeline_descriptor 0x18449e208): the list names none of those states, which
+// are SWITCH_CA_CAPTURE's.
 const std::map<std::string, std::string> kRefused = {
     {"backdrop_capture_compute_tile_lph", "NeedsInput(FunctionConstant"},
 };
@@ -348,6 +349,38 @@ TEST_F(CACompute, ThePacksLinesOfTheseKernelsAreEachMade)
         packed.insert(functionOf(line));
     }
     EXPECT_EQ(packed, listed);
+}
+
+// The backdrop capture's kernel in every state a capture asks for under the layer states this device is known to draw
+// (pack/ca/cacapture.py: each from a layer state's name as QuartzCore clears the context's spec for a capture, with
+// every set of the capture's flags). A capture that downsamples (d) is made in every state. One that does not takes
+// screen-space derivatives in some: under the distance-field, keyframe and mask texture functions, and under the image
+// functions that antialias an edge. Compute has no derivatives on this device, so those are refused, and a refused
+// kernel is a failed frame: CA_DISABLE_BACKDROP_COMPUTE stays while any is.
+TEST_F(CACompute, TheCapturesKernelIsMadeInEachStateOrRefusedForItsDerivatives)
+{
+    static const std::string kLabel = "label=com.apple.coreanimation.Kbd";
+    const std::vector<std::string> lines = compiler_test::corpusLines(getenv("SWITCH_CA_CAPTURE"));
+    ASSERT_GT(lines.size(), 2000u);
+    size_t made = 0, refused = 0;
+    for (const std::string &line : lines) {
+        const size_t at = line.find(kLabel);
+        ASSERT_NE(at, std::string::npos) << line;
+        const std::string state = line.substr(at + kLabel.size(), line.find(' ', at) - at - kLabel.size());
+        const bool downsamples = state.substr(0, state.find('_')).find('d') != std::string::npos;
+        std::string why;
+        const int32_t result = compile(line, why);
+        if (result == TegraGM20BCompileMade) {
+            made++;
+            continue;
+        }
+        refused++;
+        EXPECT_EQ(result, TegraGM20BCompileRefused) << state << ": " << why;
+        EXPECT_NE(why.find("feature: ComputeDerivatives"), std::string::npos) << state << ": " << why;
+        EXPECT_FALSE(downsamples) << state << ": " << why;
+    }
+    fprintf(stderr, "ca-capture: %zu kernels made, %zu refused for derivatives\n", made, refused);
+    EXPECT_GT(made, refused);
 }
 
 #else
