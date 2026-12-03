@@ -61,8 +61,9 @@ constexpr ControlMapping controlMapping(ControlUse use)
 }
 
 // Whether the CPU maps it. An IOKit mapping counts whole in the task's phys_footprint (iokit_mapped), touched or not, and
-// every process that opens the device holds the tickets: memory the GPU alone touches after the kernel's zero fill
-// (BoAlloc's pages come zeroed; a new channel's copy engine clears the tickets again) gets no CPU mapping.
+// every process that opens the device holds the tickets: memory the GPU alone touches after the kernel's zero fill gets
+// no CPU mapping. The first channel's tickets rely on BoAlloc's zeroed pages alone; only a reopened channel's context
+// clears them again, with the copy engine (Device::newContext).
 constexpr bool controlCpuMapped(ControlUse use)
 {
     return use != ControlUse::InterlockTickets && use != ControlUse::ZcullStorage;
