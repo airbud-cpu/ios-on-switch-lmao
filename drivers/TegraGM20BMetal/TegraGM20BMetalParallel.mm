@@ -48,7 +48,7 @@ static void splice(SwitchMetalCommandBuffer *cb, SwitchMetalSubRecorder *s)
     const size_t chunkBase = cb->_bytes.chunks.size(), passBase = cb->_passes.size(), shadowBase = cb->_shadow.size();
     cb->_shadow.append(s->_shadow.ownData(), s->_shadow.ownData() + s->_shadow.size());
     if (s->_borderSamplers)
-        cb->_borderSamplers = true;
+        cb->_borderSamplers.raise();
     if (!s->_bytes.chunks.empty()) {
         cb->_bytes.chunks.append(s->_bytes.chunks.ownData(), s->_bytes.chunks.ownData() + s->_bytes.chunks.size());
         cb->_bytes.at = cb->_bytes.chunks.size();  // a later setBytes takes a chunk of its own: these are full
@@ -58,9 +58,9 @@ static void splice(SwitchMetalCommandBuffer *cb, SwitchMetalSubRecorder *s)
     }
     cb->_passes.append(s->_passes.ownData(), s->_passes.ownData() + s->_passes.size());
     if (s->_sampledShadows)
-        cb->_sampledShadows = true;
+        cb->_sampledShadows.raise();
     if (s->_standIns)
-        cb->_standIns = true;
+        cb->_standIns.raise();
     if (!cb->_pred0 && s->_pred0) {
         cb->_pred0 = s->_pred0;
         cb->_predA = s->_predA;

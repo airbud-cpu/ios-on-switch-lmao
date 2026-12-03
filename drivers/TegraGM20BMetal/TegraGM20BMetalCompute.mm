@@ -199,7 +199,7 @@ static MTLTextureDescriptor *kernelDescriptor(SwitchMetalTexture *t, SwitchMetal
         return gm20bComputeFails(_cb, gm20b::ComputeFailure::Invalid, PredCompute, index,
                                  "a kernel's sampler of another device");
     if (s && s->_raw.desc.border)
-        _cb->_borderSamplers = true;
+        _cb->_borderSamplers.raise();
     if (index < 16 && _samplers[index] != s) {
         _samplers[index] = s;
         const bool fetched = !_unfetchedSamplers;

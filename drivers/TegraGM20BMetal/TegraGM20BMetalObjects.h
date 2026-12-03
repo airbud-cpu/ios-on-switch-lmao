@@ -620,9 +620,9 @@ struct SwitchMetalRenderSlots {
 // Anything else of a command buffer the worker reads ahead is the published tape, an atomic, or the worker's own.
 class SwitchMetalAheadFlag {
 public:
-    void operator=(bool raised)
+    void raise()
     {
-        if (raised && !raised_.load(std::memory_order_relaxed))
+        if (!raised_.load(std::memory_order_relaxed))
             raised_.store(true, std::memory_order_relaxed);
     }
 
