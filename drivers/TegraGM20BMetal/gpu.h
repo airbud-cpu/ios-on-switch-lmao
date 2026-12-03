@@ -239,6 +239,14 @@ public:
     uint32_t placeServerStates(const std::atomic<bool> &stop);
     // Until an open that works off the opening thread has ended that work, the render server's placing ahead included
     void waitOpenWork() const;
+    // A state's pipeline where a creation found its record placed with the other transform: the render server places by
+    // the linker's mark, read off the record's key, and a creation reads the vertex function's own name and framework,
+    // which is the state's. Its launch-set records are placed again with `caTransform`. Nothing has drawn with what
+    // they replace (every creation of the state comes through here first), which is kept until the device goes: a twin
+    // may still name it.
+    Pipeline *pipelineOfTransform(const PackRun &run, uint64_t keyHash, bool caTransform);
+    // How many creations found their record placed with the other transform
+    std::atomic<uint32_t> transformMismatches{0};
     // A state the runtime made a record of (record.h), drawn from then on as the pack's are; null: its programs find no room
     // in the heap or its samplers none in the header pool (`why`)
     Pipeline *addRecord(const RuntimeRecord &r, bool caTransform, std::string &why, bool *retry = nullptr);
@@ -1847,6 +1855,8 @@ private:
     // The render server's placeServerStates on a utility thread once its pack window is in; the destructor stops it
     void startServerStates();
     Pipeline *placeTier0LockFree(uint32_t recIndex, bool caTransform);
+    Pipeline *placeTier0Again(uint32_t recIndex, bool caTransform);
+    std::vector<std::unique_ptr<Pipeline>> replacedTier0_;  // pipelineLock_
     std::atomic<bool> serverStatesStop_{false}, serverStatesDone_{true};
 
     // serverStatesDone_ goes false before packInitDone_ goes true, so the two never read true between them

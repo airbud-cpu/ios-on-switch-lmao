@@ -235,6 +235,15 @@ SwitchMetalPipeline *gm20bPipelineShell(SwitchMetalDevice *device, MTLRenderPipe
             SWITCH_METAL_CREATION_SPAN(placeTicks);
             p->_raw = held.records ? gRM->raw->pipeline(held, keyHash, gm20b::PackForm::Default, p->_caTransform)
                                    : gRM->raw->pipeline(packKey, gm20b::PackForm::Default, p->_caTransform);
+            // the encoder draws the state by _caTransform, so a record placed by the linker's other reading is not its
+            if (p->_packable && p->_raw && p->_raw->caTransform != p->_caTransform) {
+                os_log_error(gm20bLog(),
+                             "SwitchMetal: pack state %016llx was placed with%{public}s Core Animation's transform and "
+                             "its functions say otherwise: placed again by them",
+                             (unsigned long long)keyHash, p->_raw->caTransform ? "" : "out");
+                p->_raw = gRM->raw->pipelineOfTransform(held.records ? held : gRM->raw->pack().run(packKey), keyHash,
+                                                        p->_caTransform);
+            }
         }
 #if SWITCH_METAL_DIAGNOSTICS
         markProbes(p->_raw, d.label);
