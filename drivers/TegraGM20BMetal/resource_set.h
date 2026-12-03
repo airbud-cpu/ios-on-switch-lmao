@@ -4,13 +4,14 @@
 // instead of one use each. The kernel keeps out (and later takes out) what another process, engine or a CPU lease or
 // CpuComplete reaches; that BO stays a use of every job that touches it.
 //
-// Registration (add, promote, a member's free, renew) serializes kernel set updates through a single-owner `syncing_`
-// state while dropping `lock_` across ResourceSetCreate and ResourceSetRelease ioctls, so view(), leaving() and
-// addLater() never stall behind the kernel. Submitters never take `lock_` while the set is unchanged: each keeps a
-// SetView, refreshed when the version moved. The set hears every free of its kernel (Kernel::free, FreeObserver), whoever
-// frees the BO: a member leaves the list and every view before its handle dies and its VA is given back, so no view names
-// an address another BO may be bound at next and no registration names a BO the kernel no longer holds. The kernel keeps
-// the set's pending jobs as its users.
+// Registration (add, promote, a member's free, renew) has one owner at a time, the holder of `syncLock_`, while `lock_`
+// is dropped across ResourceSetCreate and ResourceSetRelease, so view(), leaving() and addLater() never stall behind
+// the kernel. add, addPending and left never wait for another thread's registration: what arrives during one joins it
+// (named by every job until the owner's last round takes it in) or is left to the owner. Submitters never take `lock_`
+// while the set is unchanged: each keeps a SetView, refreshed when the version moved. The set hears every free of its
+// kernel (Kernel::free, FreeObserver), whoever frees the BO: a member leaves the list and every view before its handle
+// dies and its VA is given back, so no view names an address another BO may be bound at next and no registration names
+// a BO the kernel no longer holds. The kernel keeps the set's pending jobs as its users.
 #pragma once
 #include "lock.h"
 #include <atomic>
@@ -153,7 +154,8 @@ public:
 private:
     class SyncGuard;
 
-    void waitSyncLocked(std::unique_lock<gm20b::Mutex> &l);
+    void joinLocked(const Candidate *first, const Candidate *last, bool always);
+    void foldLocked(std::unique_lock<gm20b::Mutex> &l, Kernel &k);
     bool syncLocked(std::unique_lock<gm20b::Mutex> &l, Kernel &k, std::vector<SetMember> &trial, const char *when);
     bool refusedLocked(const std::vector<TegraGM20BAbiSurfaceUse> &uses, std::vector<SetMember> &trial,
                        const char *when, bool again);
@@ -167,11 +169,18 @@ private:
                        bool always, const char *when);
     void dropPendingLocked(uint64_t handle);
 
+    // Taken before lock_. A lock, not a flag waited on: the kernel refuses a job use of a set member and can only
+    // replace a set's whole list, so a promotion or a renewal must exclude other registrations; and their owner is
+    // inside a kernel call, so a waiter on the frame path must be able to lend it its priority (os_unfair_lock's owner
+    // is the kernel's to see)
+    gm20b::UnfairMutex syncLock_;
     mutable gm20b::Mutex lock_;
-    gm20b::CondVar syncDone_;
-    bool syncing_ = false;
-    uint32_t syncWaiters_ = 0;
+    bool syncing_ = false;  // syncLock_'s owner is registering (under lock_)
+    // A member's free whose left() found an owner not registering: that owner's last round makes the set again
+    bool leftPending_ = false;
     std::vector<uint64_t> leftDuringSync_;
+    // Added during another owner's registration: every job's use until a round takes it in
+    std::vector<SetMember> joined_;
     std::vector<SetMember> members_;                // by va
     std::vector<SetMember> excluded_;               // temporarily CPU-leased members eligible for re-admission
     std::vector<uint64_t> pendingHostWrites_;       // BOs written under a CPU lease; L2-invalidated on re-admission
