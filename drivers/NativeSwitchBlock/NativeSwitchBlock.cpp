@@ -343,7 +343,14 @@ constexpr uint32_t kDdr200CmdSys = 14, kDdr200CarDivider = 3, kDdr200SdhciDivide
 // kernel/switch/include/switch/recorder.h's ranges): arg1 the chain's first LBA; arg2 its sectors | its requests << 32;
 // arg3 its IOStoragePriority class | 0x100 when it passed older requests | 0x200 for a write | the requests queued
 // before it was taken << 16; arg4 how long the queue's head had waited (us).
+// 0x400 in arg3: picked while a cache flush was pending (pickReadLocked).
 static constexpr uint32_t kSdPickKdbg = (6u << 24) | (18u << 16) | (0x3d8u << 2);
+// A chain's command ended: arg1 its first LBA; arg2 its sectors; arg3 0x200 for a write | the pick's kSwitchSdOwe*
+// << 16; arg4 the card's time for it (us).
+static constexpr uint32_t kSdServedKdbg = (6u << 24) | (18u << 16) | (0x3d9u << 2);
+// DBG_FUNC_START / END around a cache flush (CMD49 to the flush bit reading clear): at its end arg1 is 1 when the card
+// reported it pending after CMD49's busy, arg2 the reads picked meanwhile.
+static constexpr uint32_t kSdFlushKdbg = (6u << 24) | (18u << 16) | (0x3dau << 2);
 #endif
 
 struct Request {
@@ -623,6 +630,9 @@ class NativeSwitchBlock : public IOService {
     bool flushPending = false;           // under queueLock: CMD49 sent, waiting on CMD48 bit-0 clear
     bool flushRetried = false;
     uint64_t flushDeadlineNs = 0, flushPollAtNs = 0, flushBeganNs = 0;
+#if SWITCH_RECORDER || SWITCH_STATS_IO
+    uint32_t flushReads = 0;  // reads picked while the current flush was pending
+#endif
     uint32_t flushWaitMs = kSdFlushCacheSleepMs;
     uint32_t activeWrites = 0;  // under queueLock: write slots currently executing in the pipeline
     // Erase-based trim (cards without discard): the map and the quiet-period timer, under queueLock.
@@ -2549,6 +2559,9 @@ void NativeSwitchBlock::completeSlot(PipeSlot &slot, int step)
         const uint64_t ended = slot.irqAt > slot.issuedAt && !slot.irqDone ? slot.irqAt : switch_now_ns();
         const uint64_t wireNs = ended > slot.issuedAt ? ended - slot.issuedAt : 0;
         switchSdNoteServed(&pickState, b.write, b.owes, wireNs);
+#if SWITCH_RECORDER || SWITCH_STATS_IO
+        KDBG(kSdServedKdbg, slot.lba, slot.sectors, (b.write ? 0x200u : 0u) | uint64_t(b.owes) << 16, wireNs / 1000);
+#endif
     }
     if (b.direct) {
 #if SWITCH_STATS_IO
@@ -3086,6 +3099,10 @@ Request *NativeSwitchBlock::pickReadLocked(uint32_t *chainSectors, uint32_t *cha
     if (!head || !queuedReads[0])
         return nullptr;
     const uint64_t pickNs = switch_now_ns();
+#if SWITCH_RECORDER || SWITCH_STATS_IO
+    const uint64_t headWaitedUs = (pickNs - head->queuedNs) / 1000;
+    const uint64_t queuedBefore = queued;
+#endif
     switchSdAgeReplay(head, pickNs, queuedReads, queuedReplay);
     const SwitchSdPicked<Request> picked = switchSdPickRead(head, 0, &pickState);
     if (!picked.first)
@@ -3134,6 +3151,11 @@ Request *NativeSwitchBlock::pickReadLocked(uint32_t *chainSectors, uint32_t *cha
             tail = prev;
         first->next = nullptr;
     }
+#if SWITCH_RECORDER || SWITCH_STATS_IO
+    ++flushReads;
+    KDBG(kSdPickKdbg, first->lba, uint64_t(sectors) | uint64_t(count) << 32,
+         uint64_t(first->klass) | (prev ? 0x100u : 0u) | 0x400u | queuedBefore << 16, headWaitedUs);
+#endif
     takenLocked(first, count, pickNs);
     *chainSectors = sectors;
     *chainCount = count;
@@ -3187,6 +3209,10 @@ void NativeSwitchBlock::startFlushAsyncLocked()
 #if SWITCH_STATS_IO
     prevIrqNs = 0;
 #endif
+#if SWITCH_RECORDER || SWITCH_STATS_IO
+    flushReads = 0;
+    KDBG(kSdFlushKdbg | DBG_FUNC_START, queued, queuedReads[0]);
+#endif
     const uint64_t began = switch_now_ns();
     IOLockUnlock(queueLock);
     const ExtRegBus cacheBus{this, true};
@@ -3200,6 +3226,10 @@ void NativeSwitchBlock::startFlushAsyncLocked()
     }
     const uint64_t now = switch_now_ns();
     IOLockLock(queueLock);
+#if SWITCH_RECORDER || SWITCH_STATS_IO
+    if (flush.step != SwitchSdFlushStep::kStillPending)
+        KDBG(kSdFlushKdbg | DBG_FUNC_END, 0, 0, static_cast<uint64_t>(flush.step));
+#endif
     if (flush.step == SwitchSdFlushStep::kDone || flush.step == SwitchSdFlushStep::kSkipped) {
 #if SWITCH_SD_STATS
         ++stats.cacheFlushes;
@@ -3240,6 +3270,10 @@ void NativeSwitchBlock::pollFlushAsyncLocked()
     }
     const uint64_t now = switch_now_ns();
     IOLockLock(queueLock);
+#if SWITCH_RECORDER || SWITCH_STATS_IO
+    if (flush.step != SwitchSdFlushStep::kStillPending || now >= flushDeadlineNs)
+        KDBG(kSdFlushKdbg | DBG_FUNC_END, 1, flushReads, static_cast<uint64_t>(flush.step));
+#endif
     if (flush.step == SwitchSdFlushStep::kDone || flush.step == SwitchSdFlushStep::kSkipped) {
 #if SWITCH_SD_STATS
         ++stats.cacheFlushes;
@@ -3289,6 +3323,9 @@ void NativeSwitchBlock::drainFlushForSuspendLocked()
     }
     IOLockLock(queueLock);
     flushPending = false;
+#if SWITCH_RECORDER || SWITCH_STATS_IO
+    KDBG(kSdFlushKdbg | DBG_FUNC_END, 1, flushReads, static_cast<uint64_t>(flush.step));
+#endif
     if (flush.step == SwitchSdFlushStep::kDone || flush.step == SwitchSdFlushStep::kSkipped) {
 #if SWITCH_SD_STATS
         ++stats.cacheFlushes;
