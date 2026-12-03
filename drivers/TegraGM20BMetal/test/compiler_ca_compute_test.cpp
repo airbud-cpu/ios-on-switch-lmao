@@ -246,10 +246,9 @@ TEST_F(CACompute, ABlurKernelsWriteIntoAnExtendedRangeTextureIsRefused)
 }
 
 // The pack's lines (precompile/corpus.log) hold each kernel of the blur chain at the three formats the device has
-// bound Core Animation's luma kernels over (which of them a blur surface has is the device's to show): every such line
-// is made, so the pack's making of them refuses none. Not the variable blur's two: the pack's reader takes one-level
-// textures alone (pack/kernel_shapes.h parseTextures), so no line can name their pyramid and the device's compiler
-// makes them where they are first dispatched
+// bound Core Animation's luma kernels over (which of them a blur surface has is the device's to show), and the variable
+// blur's two over pyramids of two to five levels in each: every such line is made, so the pack's making of them
+// refuses none. A pyramid of more levels is the device's compiler's, where it is first dispatched
 TEST_F(CACompute, ThePacksLinesOfTheseKernelsAreEachMade)
 {
     std::set<std::string> listed, packed;
@@ -265,8 +264,6 @@ TEST_F(CACompute, ThePacksLinesOfTheseKernelsAreEachMade)
         EXPECT_EQ(compile(line, why), TegraGM20BCompileMade) << line << ": " << why;
         packed.insert(functionOf(line));
     }
-    listed.erase("variable_blur_copy_base_mip_compute");
-    listed.erase("variable_blur_downsample_compute_agx2");
     EXPECT_EQ(packed, listed);
 }
 

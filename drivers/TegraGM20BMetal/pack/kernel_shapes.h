@@ -110,6 +110,9 @@ inline id<MTLSamplerState> sampler(id<MTLDevice> dev, const gm20b::BoundSampler 
     return [dev newSamplerStateWithDescriptor:samplerDescriptor(b)];
 }
 
+// The levels a texture of a shape's tag size, (16 + slot) x (8 + slot), holds at every slot
+constexpr uint32_t kTagLevels = 5;
+
 // tex=<slot>:<pixelFormat>:<textureType>:<levels>:<arrayLength>:<swizzle>[:xr2p],... (compute_key.h computeTextures)
 inline bool parseTextures(const std::string &text, std::vector<gm20b::BoundTexture> &out, std::string &why)
 {
@@ -121,8 +124,12 @@ inline bool parseTextures(const std::string &text, std::vector<gm20b::BoundTextu
             why = "a tex= field it cannot read";
             return false;
         }
-        if (t.textureType != MTLTextureType2D || t.levels != 1 || t.arrayLength != 1) {
-            why = "a texture of another type than a one-level 2D one";
+        if (t.textureType != MTLTextureType2D || t.arrayLength != 1) {
+            why = "a texture of another type than a 2D one of one layer";
+            return false;
+        }
+        if (t.levels < 1 || t.levels > kTagLevels) {
+            why = "a texture of more levels than the shape's stand-in of it holds";
             return false;
         }
         out.push_back(t);
@@ -351,8 +358,8 @@ inline id<MTLComputePipelineState> state(id<MTLDevice> dev, const Shape &s, id<M
     return made;
 }
 
-// The shape's textures, each of its tag size, (16 + slot) x (8 + slot): read and written, but read only where swizzled
-// (Metal makes no swizzled texture shaders write)
+// The shape's textures, each of its tag size, (16 + slot) x (8 + slot), and its levels: read and written, but read only
+// where swizzled (Metal makes no swizzled texture shaders write)
 inline NSArray<MTLTextureDescriptor *> *textures(const std::vector<gm20b::BoundTexture> &bound)
 {
     NSMutableArray<MTLTextureDescriptor *> *out = [NSMutableArray array];
@@ -360,7 +367,8 @@ inline NSArray<MTLTextureDescriptor *> *textures(const std::vector<gm20b::BoundT
         MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormat(b.pixelFormat)
                                                                                      width:16 + b.slot
                                                                                     height:8 + b.slot
-                                                                                 mipmapped:NO];
+                                                                                 mipmapped:b.levels > 1];
+        d.mipmapLevelCount = b.levels;
         d.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzle(b.swizzle[0]), MTLTextureSwizzle(b.swizzle[1]),
                                                   MTLTextureSwizzle(b.swizzle[2]), MTLTextureSwizzle(b.swizzle[3]));
         const bool swizzled = b.swizzle[0] != MTLTextureSwizzleRed || b.swizzle[1] != MTLTextureSwizzleGreen ||
