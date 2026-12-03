@@ -16,6 +16,8 @@ void establishFreshBuffer(SwitchMetalBuffer *b);
 // ahead of its first use
 bool freshFills(SwitchMetalTexture *t, MTLTextureDescriptor *d);
 bool gm20bHasFreshPending();
+// How many textures and buffers wait for their first use: for a diagnostic, as it takes the queue's lock
+size_t gm20bFreshWaiting();
 
 // The fresh textures a raw submission writes ahead of its commands: made after the submission began and before its first
 // command, kept by the command buffer until it completes once submitted() says it went through, else given back.

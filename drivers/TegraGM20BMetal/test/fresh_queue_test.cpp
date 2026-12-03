@@ -184,6 +184,7 @@ TEST(GM20BFreshQueue, AnExtractionTakesWhatMatchesInOrderAndLeavesTheRest)
     });
     EXPECT_EQ(texturesOf(taken), (std::vector<std::shared_ptr<Texture>>{made[1], made[3]}));
     EXPECT_TRUE(q.any());
+    EXPECT_EQ(q.size(), 2u);
     EXPECT_TRUE(q.extract([](const Entry &) {
                      return false;
                  })

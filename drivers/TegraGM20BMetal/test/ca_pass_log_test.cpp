@@ -131,6 +131,9 @@ TEST_F(CAPassLog, TheDriversFactsAreTheLinesTheReportReads)
     EXPECT_STREQ(line, "[switch] dispatch variable_blur_copy_base_mip_compute source format 550 levels 1 into format "
                        "115 levels 4");
     EXPECT_FALSE(caPassLine(line)) << "not one of QuartzCore's pass lines";
+    caPassFreshFact(line, sizeof line, 12, 3);
+    EXPECT_STREQ(line, "[switch] fresh waiting 12 named 3");
+    EXPECT_FALSE(caPassLine(line));
 }
 
 }  // namespace

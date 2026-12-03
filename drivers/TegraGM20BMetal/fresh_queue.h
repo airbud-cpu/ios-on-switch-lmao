@@ -35,6 +35,13 @@ public:
         return any_.load(std::memory_order_acquire);
     }
 
+    // How many wait: a diagnostic's count, which takes the queue's lock
+    size_t size()
+    {
+        std::lock_guard<std::mutex> l(lock_);
+        return pending_.size();
+    }
+
     Entries take()
     {
         Entries taken;

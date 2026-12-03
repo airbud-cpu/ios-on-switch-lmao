@@ -83,6 +83,13 @@ inline int caPassDispatchFact(char *out, size_t bytes, const char *kernel, unsig
                     sourceFormat, sourceLevels, format, levels);
 }
 
+// A raw submission of a command buffer, as it goes: the textures and buffers of the process that still wait in the
+// fresh queue for their first use (made, and named by no submission yet), and those this submission named and took
+inline int caPassFreshFact(char *out, size_t bytes, size_t waiting, size_t named)
+{
+    return snprintf(out, bytes, "[switch] fresh waiting %zu named %zu", waiting, named);
+}
+
 // Whether a log message is a pass line: "[<render>][RENDER" or "[<render>][COMPUTE", as prepare_destination_ begins one
 inline bool caPassLine(const char *text)
 {

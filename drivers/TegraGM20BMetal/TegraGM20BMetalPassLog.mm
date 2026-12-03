@@ -148,6 +148,23 @@ void gm20bCAPassDispatch(NSString *kernel, MTLTextureDescriptor *source, MTLText
     keepLine(nowNs(), line);
 }
 
+std::vector<std::string> gm20bCAPassKept()
+{
+    std::vector<std::string> lines;
+    os_unfair_lock_lock(&gKept.lock);
+    for (const auto &line : gKept.lines)
+        lines.push_back(line.second);
+    os_unfair_lock_unlock(&gKept.lock);
+    return lines;
+}
+
+void gm20bCAPassFresh(size_t waiting, size_t named)
+{
+    char line[96];
+    gm20b::caPassFreshFact(line, sizeof line, waiting, named);
+    keepLine(nowNs(), line);
+}
+
 void watchCompositorPassLog()
 {
     char name[192];

@@ -247,6 +247,11 @@ bool gm20bHasFreshPending()
     return gFresh.any();
 }
 
+size_t gm20bFreshWaiting()
+{
+    return gFresh.size();
+}
+
 bool freshFills(SwitchMetalTexture *t, MTLTextureDescriptor *d)
 {
     return t->_gm20bOk && t->_kind == SwitchMetalTexturePool && !t->_heap && !t->_raw.memoryless && !t->_raw.arena &&
@@ -352,6 +357,8 @@ void FreshWrites::written(gm20b::CommandBuffer &rc)
 
 void FreshWrites::submitted(SwitchMetalCommandBuffer *cb)
 {
+    if (gm20bCAPassCapture())
+        gm20bCAPassFresh(gFresh.size(), handled_.size());
     submitted_ = true;
     cb->_owners.insert(cb->_owners.end(), handled_.begin(), handled_.end());
 }
