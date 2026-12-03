@@ -10,13 +10,36 @@ import QuartzCore
 /// its mip pyramid made by render passes (Apple's CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR, set through QuartzCore's own
 /// CASetDebugOption) and by its compute kernels. `dispatches_render=` and `dispatches_compute=` the kernel launches the
 /// driver encoded for each draw, `differing=` the texels the two draws differ in, `max_diff=` the largest difference
-/// of a channel's code, `band_diff=` that difference in each of eight bands of rows (the blur's radius grows down the
-/// layer, so each band samples its own levels of the pyramid: a level stored wrong shows in its bands), `flat=` whether
-/// a draw is one colour. FAIL: the compute draw launched no kernel, a draw is one colour, a command buffer failed, or a
-/// code differs by more than `tolerance`.
+/// of a channel in 255ths, `band_diff=` that difference in each of eight bands of rows (the blur's radius grows down
+/// the layer, so each band samples its own levels of the pyramid: a level stored wrong shows in its bands), `flat=`
+/// whether a draw is one colour. FAIL: the compute draw launched no kernel, a draw is one colour, a command buffer
+/// failed, or a channel differs by more than `tolerance`.
+///
+/// One test a renderer target, each a context of its own destination format: BGRA8; BGR10_XR, an extended-range
+/// context, whose pyramid Core Animation makes RGBA16Float and whose base copy reads an extended-range surface; and
+/// RGBA16Float.
 struct VariableBlurRoutesTest: HWTest {
-    let id = "gpu.gm20b.ca_variable_blur_routes"
-    let name = "Core Animation's variable blur draws the same through its compute pyramid as through render passes"
+    struct Target {
+        let id: String
+        let format: MTLPixelFormat
+        let label: String
+    }
+
+    static let bgra8 = Target(id: "gpu.gm20b.ca_variable_blur_routes", format: .bgra8Unorm, label: "a BGRA8")
+    static let extendedRange = Target(
+        id: "gpu.gm20b.ca_variable_blur_routes_xr", format: .bgr10_xr, label: "an extended-range"
+    )
+    static let halfFloat = Target(
+        id: "gpu.gm20b.ca_variable_blur_routes_half", format: .rgba16Float, label: "a half-float"
+    )
+
+    let target: Target
+    var id: String { target.id }
+    var name: String {
+        "Core Animation's variable blur into \(target.label) target draws the same through its compute pyramid as "
+            + "through render passes"
+    }
+
     let subsystem = Subsystem.metal
     var timeout: TimeInterval { 60 }
 
@@ -40,12 +63,12 @@ struct VariableBlurRoutesTest: HWTest {
         }
         let before = GM20BFacade.counters(of: gpu.device)
         var metrics = Metrics()
-        var draws: [[UInt8]] = []
+        var draws: [[Float]] = []
         var launched: [Int] = []
         for (route, renders) in [("render", true), ("compute", false)] {
             options.set(index, renders)
             let already = GM20BFacade.counters(of: gpu.device)["dispatches"] ?? 0
-            draws.append(try scene.draw(gpu))
+            draws.append(try scene.draw(gpu, target.format))
             launched.append((GM20BFacade.counters(of: gpu.device)["dispatches"] ?? 0) - already)
             metrics.set("dispatches_\(route)", launched.last ?? 0)
         }
@@ -54,10 +77,11 @@ struct VariableBlurRoutesTest: HWTest {
         var differing = 0
         var worst = [Int](repeating: 0, count: Self.bands)
         for texel in stride(from: 0, to: draws[0].count, by: 4) {
-            let diff = (0 ..< 4).map { abs(Int(draws[0][texel + $0]) - Int(draws[1][texel + $0])) }.max() ?? 0
+            let diff = (0 ..< 4).map { abs(draws[0][texel + $0] - draws[1][texel + $0]) }.max() ?? 0
+            let codes = Int((diff * 255).rounded())
             let band = texel / 4 / Self.side * Self.bands / Self.side
-            differing += diff > 0 ? 1 : 0
-            worst[band] = max(worst[band], diff)
+            differing += codes > 0 ? 1 : 0
+            worst[band] = max(worst[band], codes)
         }
         let flat = draws.map { draw in draw.elementsEqual(draw.indices.map { draw[$0 % 4] }) }
         metrics.set("differing", differing)
@@ -132,15 +156,15 @@ private struct VariableBlurScene {
         root.addSublayer(blurred)
     }
 
-    /// The scene drawn into a new BGRA8 texture of `gpu`'s device: its bytes
-    func draw(_ gpu: GPU) throws -> [UInt8] {
+    /// The scene drawn into a new texture of `format` of `gpu`'s device: each texel's red, green, blue and alpha
+    func draw(_ gpu: GPU, _ format: MTLPixelFormat) throws -> [Float] {
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: side, height: side, mipmapped: false
+            pixelFormat: format, width: side, height: side, mipmapped: false
         )
         descriptor.usage = [.renderTarget, .shaderRead]
         descriptor.storageMode = .shared
         guard let target = gpu.device.makeTexture(descriptor: descriptor) else {
-            throw TestFailure("no target for Core Animation's renderer")
+            throw TestFailure("no target of format \(format.rawValue) for Core Animation's renderer")
         }
         let renderer = CARenderer(mtlTexture: target, options: nil)
         renderer.layer = root
@@ -153,11 +177,32 @@ private struct VariableBlurScene {
         // the renderer's command buffers are committed by now: one of this queue's completes after them
         let after = try gpu.commit { _ in }
         after.waitUntilCompleted()
-        var bytes = [UInt8](repeating: 0, count: side * side * 4)
+        let size = format == .rgba16Float ? 8 : 4
+        var bytes = [UInt8](repeating: 0, count: side * side * size)
         target.getBytes(
-            &bytes, bytesPerRow: side * 4, from: MTLRegionMake2D(0, 0, side, side), mipmapLevel: 0
+            &bytes, bytesPerRow: side * size, from: MTLRegionMake2D(0, 0, side, side), mipmapLevel: 0
         )
-        return bytes
+        return Self.channels(bytes, format)
+    }
+
+    /// Each texel's red, green, blue and alpha of a BGRA8, BGR10_XR or RGBA16Float image's bytes
+    private static func channels(_ bytes: [UInt8], _ format: MTLPixelFormat) -> [Float] {
+        bytes.withUnsafeBytes { raw in
+            switch format {
+            case .rgba16Float:
+                return raw.bindMemory(to: Float16.self).map(Float.init)
+            case .bgr10_xr:
+                // a word of three 10-bit codes, blue lowest, each (code - 384) / 510
+                return raw.bindMemory(to: UInt32.self).flatMap { word -> [Float] in
+                    let code = { (shift: UInt32) in (Float(word >> shift & 0x3ff) - 384) / 510 }
+                    return [code(20), code(10), code(0), 1]
+                }
+            default:
+                return stride(from: 0, to: raw.count, by: 4).flatMap { at -> [Float] in
+                    [raw[at + 2], raw[at + 1], raw[at], raw[at + 3]].map { Float($0) / 255 }
+                }
+            }
+        }
     }
 
     private static func image(_ side: Int, _ texel: (Int, Int) -> (UInt8, UInt8, UInt8, UInt8)) -> CGImage? {

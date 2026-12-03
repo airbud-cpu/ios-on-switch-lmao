@@ -732,6 +732,8 @@ BY_IOS: dict[str, dict[str, bool]] = {
         'gpu.ca.glass_split': False,
         'gpu.ca.fetch_routes': False,
         'gpu.gm20b.ca_variable_blur_routes': False,
+        'gpu.gm20b.ca_variable_blur_routes_xr': False,
+        'gpu.gm20b.ca_variable_blur_routes_half': False,
         'metal4.device': False,
         'metal.archive.framework': False,
         'ui.glass_ab': False,
@@ -821,6 +823,11 @@ OPEN: dict[str, str] = {
         "built, unjudged: Core Animation's variable blur pyramid by its compute kernels beside its render passes; no "
         'device has drawn either, and the 2 codes the two may differ by is a guess'
     ),
+    'gpu.gm20b.ca_variable_blur_routes_xr': (
+        'built, unjudged: the same into a BGR10_XR target, an extended-range context, whose base copy reads an '
+        'extended-range surface into a half-float pyramid'
+    ),
+    'gpu.gm20b.ca_variable_blur_routes_half': ('built, unjudged: the same into an RGBA16Float target'),
     'gpu.gm20b.plain_rows_quarter_turns': (
         "an M4 Max stores a quarter-turned pass's frame tiles concurrently: no fixed order fits the rows it keeps "
         "(40x40 fits the upper tile row later; 72x40 to 136x100 fit the driver's order best and still miss, and the "
