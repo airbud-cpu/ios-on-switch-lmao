@@ -7,6 +7,8 @@
 #include "facade_compute.h"
 #include "frame_budget.h"
 #include "../TegraGM20BMetal.h"
+#include "../encode_mallocs.h"
+#include "../lock.h"
 
 #include <gtest/gtest.h>
 
@@ -20,6 +22,7 @@
             atTextureIndex:(NSUInteger)textureIndex
               samplerState:(id<MTLSamplerState>)sampler
             atSamplerIndex:(NSUInteger)samplerIndex;
+- (NSDictionary<NSString *, NSNumber *> *)switchMetalEncodeProfile;  // TegraGM20BMetalEncodeCounters.mm
 @end
 
 namespace {
@@ -54,13 +57,13 @@ constexpr Budget kBudget[kSteps] = {
     {"dispatch, the kernel before", 0.5, {4580, 4580, 4580}},
     {"begin a compute encoder", 1, {1360, 1360, 1360}},
     {"end a compute encoder", 1, {2450, 2400, 2400}},
-    {"new heap pyramid", 2, {10400, 10350, 10300}},
+    {"new heap pyramid", 2, {13500, 13350, 13300}},
     {"hand a heap pyramid back", 1, {740, 710, 710}},
 };
 
 // The submit worker's ceilings, in instructions a level: by the kernels of a kept pyramid, by those of a pyramid new
 // that frame, and as a render pass of one draw
-constexpr double kWorkerDispatch[kBuilds] = {7500, 6900, 6450}, kWorkerFreshDispatch[kBuilds] = {9400, 8750, 8350},
+constexpr double kWorkerDispatch[kBuilds] = {7500, 6900, 6450}, kWorkerFreshDispatch[kBuilds] = {7400, 6950, 6400},
                  kWorkerPass[kBuilds] = {18450, 16150, 15400};
 
 struct Meter {
@@ -206,7 +209,20 @@ struct Cost {
     Meter meter;
     uint64_t worker = UINT64_MAX;
     uint64_t callsRecording = 0, callsOthers = 0;
+    uint64_t workerLocks =
+        UINT64_MAX;  // the locks the submit worker's encode took (encode_profile.h EncodeCount::Locks)
 };
+
+// The locks the submit worker's encodes have taken since the device opened; 0 in a build that counts none
+uint64_t workerLocks()
+{
+#if SWITCH_METAL_ENCODE_PROFILE
+    return [(id<FrameBudgetComputeCoreAnimationSPI>)opened().device switchMetalEncodeProfile][@"locks"]
+        .unsignedLongLongValue;
+#else
+    return 0;
+#endif
+}
 
 Cost frame(Route route, uint64_t workerTid)
 {
@@ -216,7 +232,7 @@ Cost frame(Route route, uint64_t workerTid)
     KernelCalls &k = kernelCalls();
     @autoreleasepool {
         k.reset();
-        const uint64_t worker0 = threadInstructions(workerTid);
+        const uint64_t worker0 = threadInstructions(workerTid), locks0 = workerLocks();
         id<MTLCommandBuffer> cb = [o.queue commandBuffer];
         for (uint32_t i = 0; i < kPyramids; i++) {
             if (route == Route::Passes) {
@@ -253,6 +269,7 @@ Cost frame(Route route, uint64_t workerTid)
             c.worker = worker1 - worker0 - std::min(worker1 - worker0, k.modelOthers.load());
         c.callsRecording = k.total(true);
         c.callsOthers = k.total(false);
+        c.workerLocks = workerLocks() - locks0;
     }
     return c;
 }
@@ -278,6 +295,7 @@ Cost fewest(Route route, uint64_t workerTid)
         best.worker = std::min(best.worker, c.worker);
         best.callsRecording = std::max(best.callsRecording, c.callsRecording);
         best.callsOthers = std::max(best.callsOthers, c.callsOthers);
+        best.workerLocks = std::min(best.workerLocks, c.workerLocks);
     }
     return best;
 }
@@ -350,6 +368,17 @@ TEST(GM20BFrameBudgetCompute, APyramidsDispatchesUnderTheirCeilingsBesideItsRend
              (unsigned long long)kept.callsRecording, (unsigned long long)kept.callsOthers,
              (unsigned long long)fresh.callsRecording, (unsigned long long)fresh.callsOthers);
     put(line);
+    snprintf(line, sizeof line,
+             "compute budget: the locks the submit worker's encode takes a frame at least: render passes %llu, kept "
+             "pyramids %llu, heap pyramids %llu\n",
+             (unsigned long long)passes.workerLocks, (unsigned long long)kept.workerLocks,
+             (unsigned long long)fresh.workerLocks);
+    put(line);
+    // a pyramid new that frame has its levels' headers from its creation (Device::makeStoreViews): the submit worker
+    // takes no lock to bind one, as for a pyramid kept across frames (20 a frame of sixteen where each dispatch made
+    // its level's header at its bind)
+    EXPECT_EQ(kept.workerLocks, 0u);
+    EXPECT_EQ(fresh.workerLocks, 0u);
     // the recording thread only enqueues: no call of a dispatch reaches the kernel from it, and the worker makes what a
     // frame of render passes makes, one promise and two jobs
     EXPECT_EQ(kept.callsRecording, 0u);
@@ -361,6 +390,66 @@ TEST(GM20BFrameBudgetCompute, APyramidsDispatchesUnderTheirCeilingsBesideItsRend
     EXPECT_LE(double(fresh.worker) / kUnits, kWorkerFreshDispatch[kBuild]);
     EXPECT_LE(double(passes.worker) / kUnits, kWorkerPass[kBuild]);
     kernel_model::clearHooks();
+}
+
+// What a dispatch costs the committing thread beside its instructions: the locks it takes (lock.h LockCount) and the
+// allocations it makes (encode_mallocs.h), counted in the build that counts them. A dispatch with the kernel of the one
+// before takes no lock and makes no allocation. One after a state or a texture changed looks its kernel up under the
+// state's lock and makes its kernel set on the heap: printed, and held where it is until the lookup is an answer the
+// encoder keeps.
+TEST(GM20BFrameBudgetCompute, ADispatchWithTheKernelBeforeTakesNoLockAndMakesNoAllocation)
+{
+#if SWITCH_METAL_LOCK_PROFILE && SWITCH_METAL_ENCODE_PROFILE
+    const Opened &o = opened();
+    ASSERT_TRUE(o.device != nil && o.copy != nil && o.down != nil);
+    Scene &s = scene();
+    for (int warm = 0; warm < 8; warm++)
+        (void)frame(Route::Kernels, 0);
+
+    struct Counted {
+        uint64_t calls = 0, locks = 0, mallocs = 0;
+    } again, lookedUp;
+
+    bool counted = true;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [o.queue commandBuffer];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        for (uint32_t i = 0; i < kPyramids; i++)
+            encodePyramid(e, o.copy, o.down, s.source, s.pyramid, s.uniforms, [&](PyramidCall which, auto &&call) {
+                if (which != PyramidDispatch && which != PyramidDispatchAgain)
+                    return call();
+                Counted &c = which == PyramidDispatchAgain ? again : lookedUp;
+                uint64_t before = 0, after = 0, waits = 0, ticks = 0;
+                gm20b::LockCount::here(before, waits, ticks);
+                gm20b::EncodeProfile profile;
+                {
+                    gm20b::EncodeMallocs mallocs(profile);
+                    call();
+                }
+                gm20b::LockCount::here(after, waits, ticks);
+                counted &= profile.mallocsCounted;
+                c.calls++;
+                c.locks += after - before;
+                c.mallocs += profile.counts[size_t(gm20b::EncodeCount::Mallocs)];
+            });
+        [e endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted) << (cb.error.description.UTF8String ?: "");
+    }
+    ASSERT_TRUE(counted) << "another malloc logger is set: no allocation was counted";
+    printf("compute budget: on the committing thread, %llu dispatches with the kernel before: %llu locks, %llu "
+           "allocations; %llu that look their kernel up: %llu locks, %llu allocations\n",
+           (unsigned long long)again.calls, (unsigned long long)again.locks, (unsigned long long)again.mallocs,
+           (unsigned long long)lookedUp.calls, (unsigned long long)lookedUp.locks,
+           (unsigned long long)lookedUp.mallocs);
+    EXPECT_EQ(again.calls, uint64_t(kPyramids) * (kLevels - 3));
+    EXPECT_EQ(again.locks, 0u);
+    EXPECT_EQ(again.mallocs, 0u);
+    EXPECT_LE(lookedUp.locks, lookedUp.calls) << "a lookup takes the state's lock once";
+#else
+    GTEST_SKIP() << "this build counts no locks or allocations (SWITCH_PROF_GPU)";
+#endif
 }
 
 }  // namespace
