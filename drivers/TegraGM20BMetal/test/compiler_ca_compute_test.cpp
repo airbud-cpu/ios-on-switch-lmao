@@ -40,6 +40,29 @@ std::string functionOf(const std::string &line)
     return line.substr(at, line.find(' ', at) - at);
 }
 
+struct View {
+    uint16_t offset;
+    int level;
+    bool writes;
+    uint32_t window;
+};
+
+// The record's views of texture slot `slot`, in the set's order
+std::vector<View> views(const gm20b::ComputeRecord &record, uint32_t slot)
+{
+    std::vector<View> out;
+    for (uint32_t i = 0; i < record.kernel.entries; i++) {
+        const gm20b::PackKernelEntry &e = record.kernel.entry[i];
+        if (gm20b::kernelEntryKind(e) == gm20b::KernelTexture && gm20b::kernelTextureSlot(e) == slot)
+            out.push_back(
+                {e.offset, gm20b::kernelTextureLevel(e), gm20b::kernelEntryWrites(record.kernel, i), e.window});
+    }
+    std::sort(out.begin(), out.end(), [](const View &a, const View &b) {
+        return a.offset < b.offset;
+    });
+    return out;
+}
+
 struct CACompute : testing::Test {
     std::string root = compiler_test::systemRoot(getenv("SWITCH_QUARTZCORE"));
     compiler_test::Requests made{root, {}};
@@ -178,24 +201,6 @@ TEST_F(CACompute, TheVariableBlursKernelsAreMadeOverAPyramidOfLevels)
 // (the copy's source, the downsample's pyramid) is the texture's own header, every level.
 TEST_F(CACompute, TheVariableBlursLevelViewsEachNameTheirLevel)
 {
-    struct View {
-        uint16_t offset;
-        int level;
-        bool writes;
-    };
-
-    const auto views = [](const gm20b::ComputeRecord &record, uint32_t slot) {
-        std::vector<View> out;
-        for (uint32_t i = 0; i < record.kernel.entries; i++) {
-            const gm20b::PackKernelEntry &e = record.kernel.entry[i];
-            if (gm20b::kernelEntryKind(e) == gm20b::KernelTexture && gm20b::kernelTextureSlot(e) == slot)
-                out.push_back({e.offset, gm20b::kernelTextureLevel(e), gm20b::kernelEntryWrites(record.kernel, i)});
-        }
-        std::sort(out.begin(), out.end(), [](const View &a, const View &b) {
-            return a.offset < b.offset;
-        });
-        return out;
-    };
     size_t made = 0;
     for (const std::string &line : compiler_test::corpusLines(getenv("SWITCH_CA_COMPUTE"))) {
         const std::string function = functionOf(line);
@@ -238,45 +243,50 @@ TEST_F(CACompute, TheVariableBlursLevelViewsEachNameTheirLevel)
     EXPECT_EQ(made, 18u);
 }
 
-// What keeps the variable blur's compute path off now (kern_exec.c, CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR). Core Animation
-// makes the pyramid in its context's destination format (24B119 CA::OGL::MetalContext::create_surface_with_properties
-// 0x1843e9ed0), an extended-range one in such a context, and both kernels store into it through imageblock slices: the
-// write the translator lacks, as for the blur chain below. A kernel made here fails this: then the switch goes.
-TEST_F(CACompute, TheVariableBlursKernelsOverAnExtendedRangePyramidAreRefused)
+// Core Animation never makes the variable blur's pyramid in an extended-range format: a surface whose flags have 0x200
+// or 0x40, as both pyramid routes' do, turns a format of 550 to 555 into RGBA16Float (24B119
+// CA::OGL::MetalContext::create_surface_with_properties 0x1843e9f74 to 0x1843e9f9c). What the base copy reads is
+// another matter: its source is the surface being blurred, whose format nothing here pins, so the copy is made from
+// every format a Core Animation surface has into each format a pyramid has, an extended-range source read by its codes.
+TEST_F(CACompute, TheBaseCopyIsMadeFromEverySurfaceFormatIntoEveryPyramidFormat)
 {
-    size_t refused = 0;
+    size_t made = 0;
     for (const std::string &line : compiler_test::corpusLines(getenv("SWITCH_CA_COMPUTE"))) {
-        const std::string function = functionOf(line);
-        const bool copy = function == "variable_blur_copy_base_mip_compute";
-        if (!copy && function != "variable_blur_downsample_compute_agx2")
+        if (functionOf(line) != "variable_blur_copy_base_mip_compute")
             continue;
-        for (unsigned format : {550u, 552u, 554u, 555u}) {
-            std::string why;
-            const std::map<uint32_t, uint32_t> pyramid =
-                copy ? std::map<uint32_t, uint32_t>{{1, 4}} : std::map<uint32_t, uint32_t>{{0, 4}, {1, 4}};
-            EXPECT_EQ(compile(over(line, copy ? 80 : format, format), why, nullptr, pyramid), TegraGM20BCompileRefused)
-                << function << " into " << format << ": " << why;
-            EXPECT_NE(why.find("feature: Format"), std::string::npos) << function << " into " << format << ": " << why;
-            ++refused;
-        }
+        for (unsigned pyramid : {80u, 81u, 115u})
+            for (unsigned source : {80u, 81u, 115u, 550u, 551u, 552u, 553u, 554u, 555u})
+                for (uint32_t levels : {1u, 4u, 7u}) {
+                    SCOPED_TRACE("from format " + std::to_string(source) + " into " + std::to_string(pyramid) + ", " +
+                                 std::to_string(levels) + " levels");
+                    std::string why;
+                    gm20b::ComputeRecord record;
+                    ASSERT_EQ(compile(over(line, source, pyramid), why, nullptr, {{1, levels}}, &record),
+                              TegraGM20BCompileMade)
+                        << why;
+                    const std::vector<View> stored = views(record, 1);
+                    ASSERT_EQ(stored.size(), levels);
+                    for (uint32_t level = 0; level < levels; level++) {
+                        EXPECT_EQ(stored[level].level, int(level));
+                        EXPECT_TRUE(stored[level].writes) << level;
+                    }
+                    ++made;
+                }
     }
-    EXPECT_EQ(refused, 8u);
+    EXPECT_EQ(made, 81u);
 }
 
-// What keeps the blur chain's compute path off (CA_DISABLE_COMPUTE_BLUR). The chain also runs into extended-range
-// surfaces on this device (precompile/ca-names/24B119.txt names its downsamples and narrow blurs into b3a8,
-// RGB10A8_2P_XR10), and the translator has no imageblock slice write into an extended-range texture (m2v
-// lower/texture/slice.rs): such a kernel is refused, and its dispatch fails the compositor's command buffer. Reading
-// one is made.
-TEST_F(CACompute, ABlurKernelsWriteIntoAnExtendedRangeTextureIsRefused)
+// The blur chain runs into extended-range surfaces on this device (precompile/ca-names/24B119.txt names its
+// downsamples and narrow blurs into b3a8, RGB10A8_2P_XR10): a kernel's imageblock slice into one stores each texel's
+// raw code, as a write stores it (m2v lower/texture/slice.rs), and reading one is made as before.
+TEST_F(CACompute, ABlurKernelsWriteIntoAnExtendedRangeTextureIsMade)
 {
     for (const std::string &line : compiler_test::corpusLines(getenv("SWITCH_CA_COMPUTE"))) {
         if (functionOf(line) != "narrow_blur_11_compute")
             continue;
-        for (unsigned destination : {550u, 552u, 554u, 555u}) {
+        for (unsigned destination : {550u, 551u, 552u, 553u, 554u, 555u}) {
             std::string why;
-            EXPECT_EQ(compile(over(line, 115, destination), why), TegraGM20BCompileRefused) << destination;
-            EXPECT_NE(why.find("feature: Format"), std::string::npos) << destination << ": " << why;
+            EXPECT_EQ(compile(over(line, 115, destination), why), TegraGM20BCompileMade) << destination << ": " << why;
         }
         for (unsigned source : {550u, 554u}) {
             std::string why;
