@@ -42,8 +42,11 @@ private:
         }
     }
 
-    uint64_t floor_;
-    std::atomic<uint64_t> peak_, window_{0};
+    // What a take reads, on a line of its own: written only when the need rises or a window turns, not at every note
+    alignas(64) uint64_t floor_;
+    std::atomic<uint64_t> peak_;
+    // What every note writes (at each completion), on another
+    alignas(64) std::atomic<uint64_t> window_{0};
     std::atomic<uint32_t> notes_{0};
 };
 

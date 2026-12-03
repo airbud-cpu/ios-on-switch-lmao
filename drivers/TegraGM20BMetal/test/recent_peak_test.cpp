@@ -5,6 +5,9 @@
 
 namespace {
 
+// What a take reads and what every completion's note writes are on separate cache lines
+static_assert(alignof(gm20b::RecentPeak<4>) >= 64 && sizeof(gm20b::RecentPeak<4>) >= 128);
+
 TEST(RecentPeak, ABurstRaisesItAtOnce)
 {
     gm20b::RecentPeak<4> peak(64);
