@@ -6971,10 +6971,10 @@ switch_bootstrap_environment(struct image_params *imgp, int pointer_size)
  * - the blur chain (CA_DISABLE_COMPUTE_BLUR): it also runs into extended-range surfaces, which no device has yet
  *   seen its kernels store or the pack hold their lines for;
  * - the backdrop capture (CA_DISABLE_BACKDROP_COMPUTE): its kernel is one function specialised by a layer state's
- *   function constants as a fragment state is (pack/ca/cacapture.py makes each from a layer's name). A capture that
- *   does not downsample takes screen-space derivatives in a fifth of those states, which compute has none of here, so
- *   its kernel is refused there; and it is dispatched over the captured region's own size, whose edge threadgroups
- *   are kernels of their own, a set no pack closes.
+ *   function constants as a fragment state is (pack/ca/cacapture.py makes each from a layer's name). The 55
+ *   non-downsampling states that reach fragment fwidth/discard helpers are rejected by Apple Metal itself (QuartzCore
+ *   falls back to its render path for them); ComputeDerivativeGroupLinear stays off. It is still dispatched over the
+ *   captured region's own size, whose edge threadgroups are kernels of their own until masked edge dispatch lands.
  * drivers/TegraGM20BMetal/test/compiler_ca_compute_test.cpp holds each fact: a switch goes when its test says so.
  * The variable blur's mips are built by compute (CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR is not set).
  */

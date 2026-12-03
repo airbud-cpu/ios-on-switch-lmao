@@ -384,10 +384,13 @@ TEST_F(CACompute, ThePacksLinesOfTheseKernelsAreEachMade)
 
 // The backdrop capture's kernel in every state a capture asks for under the layer states this device is known to draw
 // (pack/ca/cacapture.py: each from a layer state's name as QuartzCore clears the context's spec for a capture, with
-// every set of the capture's flags). A capture that downsamples (d) is made in every state. One that does not takes
-// screen-space derivatives in some: under the distance-field, keyframe and mask texture functions, and under the image
-// functions that antialias an edge. Compute has no derivatives on this device, so those are refused, and a refused
-// kernel is a failed frame: CA_DISABLE_BACKDROP_COMPUTE stays while any is.
+// every set of the capture's flags). A capture that downsamples (d) is made in every state. One that does not reaches
+// fragment helpers (fwidth, and in 14 of the 55 states discard_fragment) under the distance-field, keyframe and mask
+// texture functions and under the image functions that antialias an edge. Apple Metal itself rejects those exact same
+// 55 non-downsampling states (measured on M4 Max against 24B119 QuartzCore's metallib: 37 air.fwidth.f32, 14
+// air.fwidth.f32 + air.discard_fragment, 4 air.fwidth.v2f16) and forbids derivatives in compute kernels, so QuartzCore
+// falls back to its render path for them and ComputeDerivativeGroupLinear stays off. CA_DISABLE_BACKDROP_COMPUTE stays
+// on until a device boot verifies the capture states and surface formats QuartzCore actually asks for.
 TEST_F(CACompute, TheCapturesKernelIsMadeInEachStateOrRefusedForItsDerivatives)
 {
     static const std::string kLabel = "label=com.apple.coreanimation.Kbd";
