@@ -42,12 +42,22 @@ TEST(SwitchUiCriticalTg, MatchesExpectedThreadGroupNames)
     EXPECT_FALSE(switch_ui_critical_tg_name("com.apple.WebKit.WebContent"));
 }
 
-TEST(SwitchUiCriticalTg, MatchesExpectedExecBasenames)
+// The shell and the render server by their paths on the sealed system volume: a binary of the same name anywhere else,
+// a sideloaded app's executable among them, is neither, and its exec does not open the boot window.
+TEST(SwitchUiCriticalTg, RecognisesTheShellAndTheRenderServerByTheirSystemPaths)
 {
     EXPECT_TRUE(switch_ui_critical_exec_path("/usr/libexec/backboardd"));
     EXPECT_TRUE(switch_ui_critical_exec_path("/System/Library/CoreServices/SpringBoard.app/SpringBoard"));
-    EXPECT_TRUE(switch_ui_critical_exec_path("backboardd"));
-    EXPECT_TRUE(switch_ui_critical_exec_path("SpringBoard"));
+    EXPECT_TRUE(switch_ui_shell_exec_path("/System/Library/CoreServices/SpringBoard.app/SpringBoard"));
+    EXPECT_FALSE(switch_ui_shell_exec_path("/usr/libexec/backboardd"));
+
+    for (const char *copy :
+         {"backboardd", "SpringBoard", "/private/var/containers/Bundle/Application/X/SpringBoard.app/SpringBoard",
+          "/var/jb/usr/libexec/backboardd", "/Applications/SpringBoard.app/SpringBoard",
+          "/private/var/tmp/System/Library/CoreServices/SpringBoard.app/SpringBoard"}) {
+        EXPECT_FALSE(switch_ui_critical_exec_path(copy)) << copy;
+        EXPECT_FALSE(switch_ui_shell_exec_path(copy)) << copy;
+    }
 
     EXPECT_FALSE(switch_ui_critical_exec_path(nullptr));
     EXPECT_FALSE(switch_ui_critical_exec_path(""));
@@ -175,6 +185,9 @@ TEST(SwitchUiCriticalTg, BothXnuTreesWireThreadGroupWorkIntervalAndExecHooks)
         const std::string exec = SourceText(std::string(tree) + "/bsd/kern/kern_exec.c");
         EXPECT_TRUE(CodeText(exec).has("switch_ui_critical_exec_path("));
         EXPECT_TRUE(CodeText(exec).has("switch_task_mark_ui_critical("));
+        // The boot's wait window opens on this hint and on nothing else: without it the window never opens, silently.
+        EXPECT_TRUE(CodeText(exec).has("if (switch_ui_shell_exec_path(path)) {"));
+        EXPECT_TRUE(CodeText(exec).has("switch_perf_hint(6);"));
 
         const std::string clutch = SourceText(std::string(tree) + "/osfmk/kern/sched_clutch.c");
         EXPECT_TRUE(CodeText(clutch).has("#include <switch/ui_critical_tg.h>"));
