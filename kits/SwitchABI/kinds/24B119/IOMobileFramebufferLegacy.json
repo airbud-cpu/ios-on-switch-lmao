@@ -154,6 +154,7 @@
     "opaque212": "0xfffffff00997ca18",
     "opaque364": "0xfffffff00997cbfc",
     "native_legacy_vsync_notify": "0xfffffff00997cdc0",
+    "native_legacy_relbuf_notify": "0xfffffff00997cec8",
     "native_legacy_frame_info_notify": "0xfffffff00997cf8c",
     "opaque279": "0xfffffff00997d08c",
     "opaque217": "0xfffffff00997d174",
@@ -330,6 +331,7 @@
     "kickSwapQueue": "slot 307 by hint",
     "native_legacy_frame_info_enqueue": "IOMobileFramebufferUserClient's frame-info enqueue (user client, entry, bytes), as 21H461's: the type 3 IOSharedDataQueue at +0x3b8, enqueue through its vtable +0x90; on failure kIOReturnNoSpace, or a panic when +0x950 is set",
     "native_legacy_frame_info_notify": "the frame-info sender (display, frame), as 21H461's: the work-loop gate (+0x1b48) runs a gated function that calls slot 325 for every record on the type 3 list at +0x1a98 (21H461 +0x15b8), then slot 326",
+    "native_legacy_relbuf_notify": "the release-buffer sender (display, swap id, time1, time2): five words to each node of the type 7 list at +0x1ad8 (sendAsyncResult64WithOptions on node+0x18, kIOUserNotifyOptionCanDrop); IOLogs \"IOMFB: dropped release buffer info message from DCP\" and answers 0xe00002eb on a failed send. AppleMobileDispH12P's m3_event_callback_gated calls it (0xfffffff008d66b04, through 0xfffffff008e222b4)",
     "native_legacy_set_display_refresh_properties": "IOMobileFramebufferLegacy::setDisplayRefreshProperties (its failure line names it, 0xfffffff0099810f4): an OSDictionary, the timing getter at slot 319 given bit 0 of +0x1cc2, then the six IOMFBDisplayRefresh numbers; UnifiedPipeline::start_hardware_boot calls it (0xfffffff008e1e878)",
     "native_legacy_vsync_notify": "the vsync sender (display, timestamp, continuous time, interval), as 21H461's: a 0 continuous time or interval filled in by virtual calls, then every client on the list at +0x1ab8 (21H461 +0x15d8) gets the message (its +0x18), next at +0; the queue kick calls it with +0x100..+0x110 after completing a swap",
     "newUserClient": "slot 141 by PAC of _ZN9IOService13newUserClientEP4taskPvjPP12IOUserClient",
@@ -435,6 +437,11 @@
         "at": "0xfffffff00996b800",
         "body": "d503237f a9be4ff4 a9017bfd 910043fd aa0003f3 f941dc00 b40001e0 f9400010 aa0003f1 f2f9b431 dac11a30 f8490e08 f2f22390 d73f0910 36000060 52800000",
         "why": "IOMobileFramebufferUserClient's frame-info enqueue (user client, entry, bytes), as 21H461's: the type 3 IOSharedDataQueue at +0x3b8, enqueue through its vtable +0x90; on failure kIOReturnNoSpace, or a panic when +0x950 is set"
+      },
+      "native_legacy_relbuf_notify": {
+        "at": "0xfffffff00997cec8",
+        "body": "d503237f d10183ff a9044ff4 a9057bfd 910143fd aa0103f3 90ff3428 f9456508 f9400108 f81e83a8 2a0103e8 2a0203e9",
+        "why": "the release-buffer sender (display, swap id, time1, time2): five words to each node of the type 7 list at +0x1ad8 (sendAsyncResult64WithOptions on node+0x18, kIOUserNotifyOptionCanDrop); IOLogs \"IOMFB: dropped release buffer info message from DCP\" and answers 0xe00002eb on a failed send. AppleMobileDispH12P's m3_event_callback_gated calls it (0xfffffff008d66b04, through 0xfffffff008e222b4)"
       },
       "native_legacy_set_display_refresh_properties": {
         "at": "0xfffffff009980f94",

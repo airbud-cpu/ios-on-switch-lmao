@@ -33,6 +33,7 @@ enum {
     SWITCH_KDBG_FLIP,           // window A was asked to flip (surface)
     SWITCH_KDBG_LATCH,          // the flip latched at a frame end (surface, frames since the request)
     SWITCH_KDBG_FRAME_TICKET,   // latched display ticket, CA swap ID, take sequence, GPU present sequence
+    SWITCH_KDBG_RELBUF,         // release-buffer info sent for a latched swap (CA swap ID, time, IOReturn)
 };
 
 #define SWITCH_KDBG_CODE(code) ((6u << 24) | (18u << 16) | ((uint32_t)(code) << 2))

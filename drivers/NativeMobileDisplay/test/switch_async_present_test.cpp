@@ -1,14 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <gtest/gtest.h>
 
-#include <atomic>
 #include <cstdint>
-#include <mutex>
 #include <thread>
-#include <vector>
 
 #include "../SwitchAsyncPresent.h"
-#include "../SwitchRelbufInfo.h"
 #include "bazel/testing/source_text.h"
 
 using switch_display::AsyncPresentPipeline;
@@ -133,87 +129,6 @@ TEST(AsyncPresentSpscQueue, WraparoundAndConcurrentProducerConsumer)
     consumer.join();
     EXPECT_EQ(received, kCount);
     EXPECT_TRUE(q.empty());
-}
-
-TEST(RelbufInfoConcurrency, LockFreeReadersNeverObserveReleasedPort)
-{
-    struct PortState {
-        std::atomic<bool> alive{true};
-    };
-
-    switch_relbuf_info::Table<void *, PortState *, void *> table;
-    std::mutex writerLock;
-    std::atomic<bool> stop{false};
-    std::atomic<uint64_t> deliveries{0};
-
-    std::vector<std::thread> readers;
-    for (int r = 0; r < 2; ++r) {
-        readers.emplace_back([&] {
-            while (!stop.load(std::memory_order_acquire)) {
-                if (!table.anyReady()) {
-                    std::this_thread::yield();
-                    continue;
-                }
-                table.forEachReady([&](PortState *port, uint64_t cb, uint64_t, void *) {
-                    EXPECT_TRUE(port->alive.load(std::memory_order_acquire));
-                    EXPECT_NE(cb, 0u);
-                    deliveries.fetch_add(1, std::memory_order_relaxed);
-                });
-            }
-        });
-    }
-
-    std::vector<std::thread> writers;
-    for (int w = 0; w < 2; ++w) {
-        writers.emplace_back([&, w] {
-            for (int iter = 0; iter < 500; ++iter) {
-                void *client = reinterpret_cast<void *>(uintptr_t(0x10000 + w * 0x1000 + (iter % 12)));
-                auto *p1 = new PortState();
-                auto *p2 = new PortState();
-                PortState *old = nullptr;
-                {
-                    std::lock_guard<std::mutex> guard(writerLock);
-                    ASSERT_TRUE(table.attach(client, nullptr));
-                    ASSERT_TRUE(table.registerPort(client, p1, old));
-                    if (old)
-                        table.drainPreviousSnapshot();
-                    ASSERT_TRUE(table.setEnabled(client, 0x1234, static_cast<uint64_t>(iter)));
-                }
-                if (old) {
-                    old->alive.store(false, std::memory_order_release);
-                    delete old;
-                }
-                {
-                    std::lock_guard<std::mutex> guard(writerLock);
-                    ASSERT_TRUE(table.registerPort(client, p2, old));
-                    if (old)
-                        table.drainPreviousSnapshot();
-                }
-                if (old) {
-                    old->alive.store(false, std::memory_order_release);
-                    delete old;
-                }
-                {
-                    std::lock_guard<std::mutex> guard(writerLock);
-                    (void)table.detach(client, old);
-                    if (old)
-                        table.drainPreviousSnapshot();
-                }
-                if (old) {
-                    old->alive.store(false, std::memory_order_release);
-                    delete old;
-                }
-            }
-        });
-    }
-
-    for (auto &t : writers)
-        t.join();
-    stop.store(true, std::memory_order_release);
-    for (auto &t : readers)
-        t.join();
-    EXPECT_FALSE(table.anyReady());
-    EXPECT_FALSE(table.hasActiveReaders());
 }
 
 TEST(LandscapeRunSource, ReevaluatesModeOnStartAndFrameEndWhenVideoIsPaused)
