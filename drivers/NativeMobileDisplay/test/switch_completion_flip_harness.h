@@ -17,6 +17,7 @@
 
 #include "../../TegraDisplayFlip/TegraScanoutCopy.h"
 #include "../../TegraDisplayFlip/TegraScanoutRing.h"
+#include "../SwitchSwapStage.h"
 #include "../../TegraGM20B/SwitchGpuBacking.h"
 #include "../../TegraHost1x/SwitchHost1xFence.h"
 #include "../SwitchTimedPresent.h"

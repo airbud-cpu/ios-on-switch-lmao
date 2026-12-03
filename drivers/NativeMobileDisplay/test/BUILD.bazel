@@ -637,6 +637,8 @@ host_test(
 host_test(
     name = "switch_completion_flip_test",
     srcs = [
+        "//drivers/TegraDisplayFlip:SwitchFrameTimeline.h",
+        "//drivers/NativeMobileDisplay:SwitchSwapStage.h",
         "switch_completion_flip_harness.h",
         "switch_completion_flip_test.cpp",
         "switch_completion_flip_walk.h",
@@ -673,6 +675,8 @@ host_test(
 host_test(
     name = "switch_page_return_test",
     srcs = [
+        "//drivers/TegraDisplayFlip:SwitchFrameTimeline.h",
+        "//drivers/NativeMobileDisplay:SwitchSwapStage.h",
         "switch_completion_flip_harness.h",
         "switch_completion_flip_walk.h",
         "switch_page_return_test.cpp",
@@ -715,6 +719,8 @@ host_test(
 host_test(
     name = "switch_completion_flip_filter_test",
     srcs = [
+        "//drivers/TegraDisplayFlip:SwitchFrameTimeline.h",
+        "//drivers/NativeMobileDisplay:SwitchSwapStage.h",
         "switch_completion_flip_filter_test.cpp",
         "switch_completion_flip_harness.h",
         "//drivers/NativeMobileDisplay:SwitchCompletionFlip.h",
@@ -770,6 +776,8 @@ host_test(
 host_test(
     name = "switch_completion_flip_proof_test",
     srcs = [
+        "//drivers/TegraDisplayFlip:SwitchFrameTimeline.h",
+        "//drivers/NativeMobileDisplay:SwitchSwapStage.h",
         "switch_completion_flip_harness.h",
         "switch_completion_flip_proof_test.cpp",
         "switch_completion_flip_walk.h",
@@ -1649,6 +1657,8 @@ host_library(
 host_test(
     name = "switch_display_period_test",
     srcs = [
+        "//drivers/TegraDisplayFlip:SwitchFrameTimeline.h",
+        "//drivers/NativeMobileDisplay:SwitchSwapStage.h",
         "display_filter_context.h",
         "switch_completion_flip_harness.h",
         "switch_display_period_test.cpp",
@@ -1696,6 +1706,8 @@ host_test(
 host_test(
     name = "switch_display_promise_test",
     srcs = [
+        "//drivers/TegraDisplayFlip:SwitchFrameTimeline.h",
+        "//drivers/NativeMobileDisplay:SwitchSwapStage.h",
         "switch_display_promise_harness.h",
         "switch_display_promise_kernel.h",
         "switch_display_promise_test.cpp",

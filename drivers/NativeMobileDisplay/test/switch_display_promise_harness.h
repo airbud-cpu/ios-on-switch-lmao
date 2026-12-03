@@ -14,6 +14,8 @@
 #include <string>
 #include <vector>
 
+#include "../SwitchSwapStage.h"
+
 #include "../../TegraDisplayFlip/TegraScanoutCopy.h"
 #include "../../TegraDisplayFlip/TegraScanoutRing.h"
 #include "../../TegraGM20B/SwitchGpuBacking.h"

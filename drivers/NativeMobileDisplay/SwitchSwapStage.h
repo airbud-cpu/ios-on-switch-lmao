@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The swap submit's stages as frame-timeline tracepoints: START and END around the whole submit (our swap_submit
-// filter) and around each of our parts inside it, on the submitting thread. tools/perf nests them by thread and time to
+// filter) and around each of our parts inside it (validateSwap, the kick, a direct present's offer and the completion
+// flip it arms), on the submitting thread. tools/perf nests them by thread and time to
 // split a submit into ours and the family's. Recorder and stats_frame kernels only, as every timeline tracepoint.
 #pragma once
 #include <stdint.h>
@@ -13,7 +14,8 @@ enum Stage : uint32_t {
     kSubmit = 1,
     kValidate,
     kKick,
-    kAsyncPrepare,
+    kOfferDirect,
+    kCompletionFlip,
 };
 
 }  // namespace switch_swap_stage

@@ -1,8 +1,9 @@
 """The render server's swap submits in a recorder ring, split into the display driver's parts and the family's.
 
 A kernel with the stage tracepoints (drivers/NativeMobileDisplay/SwitchSwapStage.h) writes START and END around the
-whole submit (stage 1, our swap_submit filter), validateSwap (2), every kickSwapQueue (3) and queueAsyncPrepare (4).
-On the submitting thread they nest: a kick or prepare inside a submit is that submit's. The family's share is the
+whole submit (stage 1, our swap_submit filter), validateSwap (2), every kickSwapQueue (3), offerDirect (4: the direct
+slot and the GPU backing's snapshot) and offerWithCompletionFlip (5: the scanout copy and the flip it arms). On the
+submitting thread they nest: a kick or offer inside a submit is that submit's. The family's share is the
 submit less our parts; the rest of the Mach trap around it (the 1844-byte swap message) is IPC and the user client.
 """
 
@@ -15,7 +16,7 @@ from tools.perf.compositor import RENDER
 from tools.perf.source import TICK_HZ
 
 STAGE = ktrace.code(6, 18, 0x3FA)
-SUBMIT, VALIDATE, KICK, PREPARE = 1, 2, 3, 4
+SUBMIT, VALIDATE, KICK, OFFER, FLIP = 1, 2, 3, 4, 5
 SWAP_MESSAGE = 1844  # the swap's Mach message: kern_SwapEnd's selector 5 with its 0x6e0-byte structure
 
 
@@ -92,8 +93,10 @@ def lines(ring: ktrace.Ring, thread: dict[int, tuple[int, str, str]], lo: int, h
         f'swap submit: {len(seen)} on the render thread, p50 {_middle(total):.0f} us, '
         f'p90 {_middle(total, 0.9):.0f} us; '
         f'validateSwap p50 {_middle([s.parts.get(VALIDATE, 0) for s in seen]):.0f} us, kick p50 '
-        f'{_middle([s.parts.get(KICK, 0) for s in seen]):.0f} us (async prepare in it p50 '
-        f'{_middle([s.parts.get(PREPARE, 0) for s in seen]):.0f} us), the family p50 {_middle(family):.0f} us'
+        f'{_middle([s.parts.get(KICK, 0) for s in seen]):.0f} us, the family p50 {_middle(family):.0f} us',
+        f'swap submit: in the kick, offerDirect p50 {_middle([s.parts.get(OFFER, 0) for s in seen]):.0f} us, of which '
+        f'the completion flip p50 {_middle([s.parts.get(FLIP, 0) for s in seen]):.0f} us; the rest of the offer is the '
+        'direct slot and the GPU backing snapshot',
     ]
     if trapped:
         out.append(

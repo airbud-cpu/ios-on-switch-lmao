@@ -5513,6 +5513,7 @@ public:
                      uint64_t stride, uint64_t allocation, uint32_t width, uint32_t height, bool tiled, uint64_t kickAt,
                      bool allowMap = true, bool *mapNeeded = nullptr)
     {
+        [[maybe_unused]] const SwitchSwapStage stage(switch_swap_stage::kOfferDirect);
         if (!gpuCopy || !gpuDoneSource)
             return false;
         int snapError = 0;

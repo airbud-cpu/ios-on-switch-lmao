@@ -15,7 +15,8 @@ def stage(ms: float, which: int, func: int) -> bytes:
 
 
 def swap(at: float) -> list[bytes]:
-    """Return one submit: trap 180 us, submit 160, validate 20, kick 70 with a 30 us prepare and a nested kick."""
+    """Return one submit: trap 180 us, submit 160, validate 20, kick 70 with a 40 us offer (15 us flip) and a nested
+    kick."""
     start, end = ktrace.FUNC_START, ktrace.FUNC_END
     return [
         event(at, ktrace.MACH_MSG2 | start, (0, 0, swapstage.SWAP_MESSAGE << 32), RENDER),
@@ -25,8 +26,10 @@ def swap(at: float) -> list[bytes]:
         stage(at + 0.080, swapstage.KICK, start),
         stage(at + 0.090, swapstage.KICK, start),
         stage(at + 0.095, swapstage.KICK, end),
-        stage(at + 0.100, swapstage.PREPARE, start),
-        stage(at + 0.130, swapstage.PREPARE, end),
+        stage(at + 0.100, swapstage.OFFER, start),
+        stage(at + 0.120, swapstage.FLIP, start),
+        stage(at + 0.135, swapstage.FLIP, end),
+        stage(at + 0.140, swapstage.OFFER, end),
         stage(at + 0.150, swapstage.KICK, end),
         stage(at + 0.170, swapstage.SUBMIT, end),
         event(at + 0.180, ktrace.MACH_MSG2 | end, (0,), RENDER),
@@ -38,7 +41,8 @@ class SwapStageTest(unittest.TestCase):
         ring = parsed([raw for n in range(4) for raw in swap(n * 16.667)])
         text = '\n'.join(swapstage.lines(ring, THREADS, tick(0), tick(100)))
         self.assertIn('4 on the render thread, p50 160 us', text)
-        self.assertIn('validateSwap p50 20 us, kick p50 70 us (async prepare in it p50 30 us), the family p50 70', text)
+        self.assertIn('validateSwap p50 20 us, kick p50 70 us, the family p50 70 us', text)
+        self.assertIn('in the kick, offerDirect p50 40 us, of which the completion flip p50 15 us', text)
         self.assertIn('the Mach trap around it p50 180 us, of which IPC and the user client p50 20 us', text)
 
     def test_a_kernel_without_the_stages_says_nothing(self):
