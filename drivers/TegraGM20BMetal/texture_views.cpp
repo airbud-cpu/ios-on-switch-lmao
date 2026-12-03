@@ -483,6 +483,36 @@ uint32_t Device::levelTic(const Texture &t, uint32_t level, bool codes)
     return tic;
 }
 
+uint32_t Device::levelViewTic(const Texture &t, uint32_t level, uint32_t word0, bool srgb)
+{
+    const FormatInfo *f = t.zeta ? nullptr : formatInfo(t.format);
+    if (!t.tic || !t.chain || !f || level >= t.chain->layout.levels)
+        return 0;
+    if (word0 == f->tic0 && (srgb == f->srgb || !srgb))
+        return levelTic(t, level, f->srgb && !srgb);
+    // above viewTic's key bits (word 0, a sample grid, an array view) and arrayViewTic's bit 49
+    const uint64_t key = word0 | uint64_t(level + 1) << 50 | (srgb ? 1ull << 54 : 0);
+    if (const uint32_t seen = views_.find(t.tic, key))
+        return seen;
+    SWITCH_METAL_ENCODE_LOCK(l, lock_);
+    const auto views = viewTics_.equal_range(t.tic);
+    for (auto v = views.first; v != views.second; ++v)
+        if (v->second.first == key) {
+            views_.keep(t.tic, key, v->second.second);
+            return v->second.second;
+        }
+    const uint32_t tic = allocTic();
+    if (!tic)
+        return 0;
+    uint32_t w[8];
+    fx::mipChainTic(t.chain->layout, t.chain->va, word0, srgb, level, 1, w, fx::kTexTwoD);
+    memcpy(tic_.cpu + 32 * tic, w, 32);
+    noteTicWrite();
+    viewTics_.emplace(t.tic, std::make_pair(key, tic));
+    views_.keep(t.tic, key, tic);
+    return tic;
+}
+
 uint32_t Device::viewTic(const Texture &t, uint32_t word0, ViewAccess access, bool asArray)
 {
     uint8_t sxLog2 = 0, syLog2 = 0;

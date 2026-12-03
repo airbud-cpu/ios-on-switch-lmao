@@ -1085,6 +1085,12 @@ device_test(
     deps = [":mme_simulator"],
 )
 
+device_test(
+    name = "device_level_views_test",
+    srcs = ["device_level_views_test.cpp"],
+    deps = [":mme_simulator"],
+)
+
 host_test(
     name = "shared_events_test",
     srcs = [
@@ -6993,6 +6999,16 @@ facade_test(
     srcs = [
         "facade_compute.h",
         "facade_imageblock_test.cpp",
+    ],
+    deps = ["//kits/SwitchGM20B:classes"],
+)
+
+# Core Animation's variable blur pyramid, call for call: one mipmapped texture read and stored a level at a time
+facade_test(
+    name = "facade_pyramid_test",
+    srcs = [
+        "facade_compute.h",
+        "facade_pyramid_test.cpp",
     ],
     deps = ["//kits/SwitchGM20B:classes"],
 )

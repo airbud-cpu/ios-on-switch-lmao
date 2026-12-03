@@ -40,6 +40,7 @@ pub struct NmbDirectKernelWrite {
     pub view_format: u32,
     pub components: [u32; 4],
     pub plane: u32,
+    pub level: u32,
     pub sampler: u64,
     pub sampler_state: NmbDirectSamplerState,
     pub has_sampler: bool,

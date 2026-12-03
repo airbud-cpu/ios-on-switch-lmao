@@ -524,6 +524,10 @@ public:
     // the level fetches its color or depth through it); `codes`: an sRGB chain's level read as its codes, with no sRGB conversion
     // (pack/mip.metal decodes them); a 3D texture's level as a volume; 0: none
     uint32_t levelTic(const Texture &t, uint32_t level, bool codes = false);
+    // The same header of a colour chain's level with word 0 `word0` and sRGB conversion `srgb` (m2v's view of that level
+    // alone at a kernel's slot, in the texture's format or another of its texel size: view.h): levelTic's where the
+    // words are its own, else one made on first use, kept as viewTic's and freed with t's header; 0: none
+    uint32_t levelViewTic(const Texture &t, uint32_t level, uint32_t word0, bool srgb);
     // The header a fetch from `part` (gm20b::attachmentTarget of level `level`, slice `slice` of `t`, maybe in a format view's
     // format; or one layer of a multisampled texture, its sample grid's header) reads: levelTic's for a 2D chain's level in
     // t's format, else attachmentHeader's, made on first use and freed with t's header. Color parts use the encode view

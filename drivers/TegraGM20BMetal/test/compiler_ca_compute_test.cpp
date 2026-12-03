@@ -13,9 +13,11 @@
 #include "../gm20b_cache.h"
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <cstdio>
 #include <map>
 #include <set>
+#include <vector>
 
 namespace {
 
@@ -161,32 +163,62 @@ TEST_F(CACompute, TheVariableBlursKernelsAreMadeOverAPyramidOfLevels)
     EXPECT_EQ(made, 6u);
 }
 
-// What keeps the variable blur's compute path off (kern_exec.c, CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR). Its kernels write
-// a level of the pyramid that they choose, which the translator gives them as an array of views, one a level (m2v
-// lower/texture/slot.rs level_views). The raw record names every element as the slot's texture and none a level
-// (pack.h PackKernelEntry, direct_compute.cpp Entries::texture), so the encoder binds the texture's own header at each
-// and a write to any level lands in level 0. A record that names levels fails this: then the per-level bind is built
-// and the switch goes.
-TEST_F(CACompute, TheVariableBlursLevelViewsAreNotYetBoundByLevel)
+// The variable blur's two kernels store into the level of the pyramid each dispatch names, which the translator gives
+// them as an array of views, one a level (m2v lower/texture/slot.rs level_views). The record names each view's level,
+// in the set's order (pack.h kernelTextureLevel), so the encoder binds each level's own header (level_view.h); where
+// every view named the slot's texture alone, a store into any level landed in level 0. What a kernel reads at slot 0
+// (the copy's source, the downsample's pyramid) is the texture's own header, every level.
+TEST_F(CACompute, TheVariableBlursLevelViewsEachNameTheirLevel)
 {
-    for (const std::string &line : compiler_test::corpusLines(getenv("SWITCH_CA_COMPUTE"))) {
-        if (functionOf(line) != "variable_blur_downsample_compute_agx2")
-            continue;
-        std::string why;
-        gm20b::ComputeRecord record;
-        ASSERT_EQ(compile(line, why, nullptr, {{0, 4}, {1, 4}}, &record), TegraGM20BCompileMade) << why;
-        std::vector<uint32_t> views;
+    struct View {
+        uint16_t offset;
+        int level;
+        bool writes;
+    };
+
+    const auto views = [](const gm20b::ComputeRecord &record, uint32_t slot) {
+        std::vector<View> out;
         for (uint32_t i = 0; i < record.kernel.entries; i++) {
             const gm20b::PackKernelEntry &e = record.kernel.entry[i];
-            if (e.kind == gm20b::KernelTexture && gm20b::kernelTextureSlot(e) == 1)
-                views.push_back(e.window);
+            if (gm20b::kernelEntryKind(e) == gm20b::KernelTexture && gm20b::kernelTextureSlot(e) == slot)
+                out.push_back({e.offset, gm20b::kernelTextureLevel(e), gm20b::kernelEntryWrites(record.kernel, i)});
         }
-        ASSERT_EQ(views.size(), 4u) << "one element for each of the pyramid's four levels";
-        for (uint32_t window : views)
-            EXPECT_EQ(window, views[0]) << "every element is the same view of the slot";
-        return;
+        std::sort(out.begin(), out.end(), [](const View &a, const View &b) {
+            return a.offset < b.offset;
+        });
+        return out;
+    };
+    size_t made = 0;
+    for (const std::string &line : compiler_test::corpusLines(getenv("SWITCH_CA_COMPUTE"))) {
+        const std::string function = functionOf(line);
+        const bool copy = function == "variable_blur_copy_base_mip_compute";
+        if (!copy && function != "variable_blur_downsample_compute_agx2")
+            continue;
+        for (unsigned format : {80u, 81u, 115u})
+            for (uint32_t levels : {2u, 4u, 7u}) {
+                SCOPED_TRACE(function + " over format " + std::to_string(format) + ", " + std::to_string(levels) +
+                             " levels");
+                std::string why;
+                gm20b::ComputeRecord record;
+                const std::map<uint32_t, uint32_t> pyramid =
+                    copy ? std::map<uint32_t, uint32_t>{{1, levels}}
+                         : std::map<uint32_t, uint32_t>{{0, levels}, {1, levels}};
+                ASSERT_EQ(compile(over(line, format, format), why, nullptr, pyramid, &record), TegraGM20BCompileMade)
+                    << why;
+                const std::vector<View> stored = views(record, 1);
+                ASSERT_EQ(stored.size(), levels) << "a view for each of the pyramid's levels";
+                for (uint32_t level = 0; level < levels; level++) {
+                    EXPECT_EQ(stored[level].level, int(level));
+                    EXPECT_TRUE(stored[level].writes) << level;
+                }
+                for (const View &sampled : views(record, 0)) {
+                    EXPECT_EQ(sampled.level, -1);
+                    EXPECT_FALSE(sampled.writes);
+                }
+                ++made;
+            }
     }
-    FAIL() << "the list has no variable_blur_downsample_compute_agx2";
+    EXPECT_EQ(made, 18u);
 }
 
 // What keeps the blur chain's compute path off (CA_DISABLE_COMPUTE_BLUR). The chain also runs into extended-range

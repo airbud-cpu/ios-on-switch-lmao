@@ -77,18 +77,19 @@ bool kernelSamplersMapped(Plan &plan, const State &state, const gm20b::PackKerne
     const auto &samplers = plan.samplers[2][state.samplers].objects;
     for (uint32_t i = 0; i < record.entries; ++i) {
         const gm20b::PackKernelEntry &e = record.entry[i];
-        SwitchMetalSampler *s =
-            e.kind == gm20b::KernelSampler && e.slot < 16 ? (__bridge SwitchMetalSampler *)samplers[e.slot] : nil;
+        SwitchMetalSampler *s = gm20b::kernelEntryKind(e) == gm20b::KernelSampler && e.slot < 16
+                                    ? (__bridge SwitchMetalSampler *)samplers[e.slot]
+                                    : nil;
         const bool leaves =
             !s || gm20b::mapLeavesModes(s->_raw.desc.sAddress, s->_raw.desc.tAddress, s->_raw.desc.rAddress, map);
-        if (e.kind == gm20b::KernelTexture && gm20b::kernelTextureSlot(e) < 31 &&
+        if (gm20b::kernelEntryKind(e) == gm20b::KernelTexture && gm20b::kernelTextureSlot(e) < 31 &&
             textures[gm20b::kernelTextureSlot(e)]) {
             SwitchMetalTexture *t = (__bridge SwitchMetalTexture *)textures[gm20b::kernelTextureSlot(e)];
             allMapped = allMapped && t->_gm20bOk && t->_raw.addressMap == map;
-        } else if (e.kind == gm20b::KernelSampler && gm20b::kernelSamplerPairsKnown(e)) {
+        } else if (gm20b::kernelEntryKind(e) == gm20b::KernelSampler && gm20b::kernelSamplerPairsKnown(e)) {
             if (gm20b::kernelSamplerPairs(e) >> slot & 1)
                 kept = kept && ((e.slot & 0x80) ? gRM->raw->constexprLeaves(e.slot & 0x7f, map) : leaves);
-        } else if (e.kind == gm20b::KernelSampler) {
+        } else if (gm20b::kernelEntryKind(e) == gm20b::KernelSampler) {
             constant = constant || (e.slot & 0x80);  // a constexpr sampler: its record's header, never mapped
             unchanged = unchanged && leaves;
         }
@@ -109,7 +110,7 @@ gm20b::SlotView entryView(const gm20b::PackKernelEntry &x, const gm20b::Texture 
 // the slot as the stand-in's own format (compute.cpp); else it reads the texture's codes
 bool readsStandIn(const gm20b::PackKernelEntry &x, SwitchMetalTexture *t, bool writes)
 {
-    return t && !writes && x.kind == gm20b::KernelTexture && t->_raw.standIn &&
+    return t && !writes && gm20b::kernelEntryKind(x) == gm20b::KernelTexture && t->_raw.standIn &&
            entryView(x, *t->_raw.standIn) == gm20b::SlotView::Own;
 }
 
@@ -158,11 +159,12 @@ void kernelUses(SwitchMetalCommandBuffer *cb, size_t at, std::vector<gm20b::Kern
         for (uint32_t i = 0; i < record.entries; ++i) {
             const auto &e = record.entry[i];
             const bool writes = gm20b::kernelEntryWrites(record, i);
-            if ((e.kind == gm20b::KernelTexture || e.kind == gm20b::KernelTexturePlane) &&
+            if ((gm20b::kernelEntryKind(e) == gm20b::KernelTexture ||
+                 gm20b::kernelEntryKind(e) == gm20b::KernelTexturePlane) &&
                 gm20b::kernelTextureSlot(e) < 31 && textures[gm20b::kernelTextureSlot(e)]) {
                 SwitchMetalTexture *t = (__bridge SwitchMetalTexture *)textures[gm20b::kernelTextureSlot(e)];
                 addTextureUses(t, writes, readsStandIn(e, t, writes), uses);
-            } else if (e.kind == gm20b::KernelBuffer && e.slot < 31 &&
+            } else if (gm20b::kernelEntryKind(e) == gm20b::KernelBuffer && e.slot < 31 &&
                        bindings[e.slot].source == gm20b::BufferBinding::Source::Buffer && bindings[e.slot].object)
                 uses.push_back(
                     bufferUse((__bridge SwitchMetalBuffer *)bindings[e.slot].object, bindings[e.slot].offset, writes));
@@ -209,7 +211,8 @@ bool admitComputeDispatch(SwitchMetalCommandBuffer *cb, size_t at,
         const auto *k = kernels->jobs[region]->value();
         for (uint32_t e = 0; e < k->rec->entries; e++) {
             const gm20b::PackKernelEntry &x = k->rec->entry[e];
-            const bool texture = x.kind == gm20b::KernelTexture || x.kind == gm20b::KernelTexturePlane;
+            const bool texture = gm20b::kernelEntryKind(x) == gm20b::KernelTexture ||
+                                 gm20b::kernelEntryKind(x) == gm20b::KernelTexturePlane;
             const uint8_t slot = texture ? gm20b::kernelTextureSlot(x) : x.slot;
             SwitchMetalTexture *t = texture && slot < 31 ? textureAt(slot) : nil;
             const bool writes = gm20b::kernelEntryWrites(*k->rec, e);
@@ -254,9 +257,9 @@ bool admitComputeDispatch(SwitchMetalCommandBuffer *cb, size_t at,
             }
             // a two-plane texture is reached through its planes (compute.cpp): its color words at the slot's entry,
             // its alpha bytes at its plane entry, each through a view of its own texel size
-            const gm20b::Texture *plane = !twoPlanes                            ? nullptr
-                                          : x.kind == gm20b::KernelTexturePlane ? t->_raw.chroma
-                                                                                : t->_raw.luma;
+            const gm20b::Texture *plane = !twoPlanes                                               ? nullptr
+                                          : gm20b::kernelEntryKind(x) == gm20b::KernelTexturePlane ? t->_raw.chroma
+                                                                                                   : t->_raw.luma;
             if (twoPlanes && !standIn && (!plane || entryView(x, *plane) == gm20b::SlotView::None)) {
                 imageRefused(cb, slot, TermTwoPlanesBare, t, k->rec->keyHash);
                 return refuse(imageTermName(TermTwoPlanesBare));
@@ -294,15 +297,16 @@ bool admitComputeDispatch(SwitchMetalCommandBuffer *cb, size_t at,
                 const auto &entry = record.entry[i];
                 const uint8_t access =
                     gm20b::ResourceUse::Read | (gm20b::kernelEntryWrites(record, i) ? gm20b::ResourceUse::Write : 0);
-                if (entry.kind == gm20b::KernelBuffer && entry.slot < 31) {
+                if (gm20b::kernelEntryKind(entry) == gm20b::KernelBuffer && entry.slot < 31) {
                     const auto &binding = plan.buffers[2][state.buffers][entry.slot];
                     if (binding.source == gm20b::BufferBinding::Source::Buffer)
                         exact.push_back({binding.object, access});
-                } else if ((entry.kind == gm20b::KernelTexture || entry.kind == gm20b::KernelTexturePlane) &&
+                } else if ((gm20b::kernelEntryKind(entry) == gm20b::KernelTexture ||
+                            gm20b::kernelEntryKind(entry) == gm20b::KernelTexturePlane) &&
                            gm20b::kernelTextureSlot(entry) < 31) {
                     exact.push_back({plan.kernelTextures[state.textures].objects[gm20b::kernelTextureSlot(entry)],
                                      uint8_t(access | gm20b::ResourceUse::Sample)});
-                } else if (entry.kind == gm20b::KernelSampler && entry.slot < 16) {
+                } else if (gm20b::kernelEntryKind(entry) == gm20b::KernelSampler && entry.slot < 16) {
                     exact.push_back({plan.samplers[2][state.samplers].objects[entry.slot], gm20b::ResourceUse::Read});
                 }
             }

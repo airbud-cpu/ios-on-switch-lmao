@@ -498,12 +498,12 @@ TEST(GM20BComputeLookup, SurfaceAliasesUseEveryRegionResourceEvenWhenSpecializat
 {
     gm20b::PackKernel interior{}, edge{};
     interior.entries = 1;
-    interior.entry[0].kind = gm20b::KernelTexture;
+    interior.entry[0].kindLevel = gm20b::KernelTexture;
     interior.entry[0].slot = 7;
     edge.entries = 2;
-    edge.entry[0].kind = gm20b::KernelBuffer;
+    edge.entry[0].kindLevel = gm20b::KernelBuffer;
     edge.entry[0].slot = 2;
-    edge.entry[1].kind = gm20b::KernelTexture;
+    edge.entry[1].kindLevel = gm20b::KernelTexture;
     edge.entry[1].slot = 4;
     gm20b::ComputeResourceSlots used;
     used.add(interior);
