@@ -6871,6 +6871,16 @@ facade_test(
     deps = ["//kits/SwitchGM20B:classes"],
 )
 
+# A compute encoder's imageblock size (setImageblockWidth:height:) is part of which kernel its dispatches run
+facade_test(
+    name = "facade_imageblock_test",
+    srcs = [
+        "facade_compute.h",
+        "facade_imageblock_test.cpp",
+    ],
+    deps = ["//kits/SwitchGM20B:classes"],
+)
+
 # Indirect command buffers of dispatches: slots grown past eight launches, a blit's copy and reset run by the model GPU,
 # a pipeline variant made again once memory is back for a command outside an earlier execute
 facade_test(

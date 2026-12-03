@@ -275,6 +275,7 @@ mod tests {
             samplers: std::ptr::null(),
             sampler_count: 0,
             region_mode: 0,
+            imageblock: [0; 2],
         };
         let mut bgra4 = kernel_write_stub(avk::Format::R4G4B4A4_UNORM_PACK16.as_raw() as u32, [6, 5, 4, 3]);
         restore_bgra4_view(&ask, 0, &mut bgra4);

@@ -318,6 +318,7 @@ mod tests {
             samplers: std::ptr::null(),
             sampler_count: 0,
             region_mode: 0,
+            imageblock: [0; 2],
         };
         let write = TextureAccess::new(false, false, true);
         let state = dropped_stores(|_| Some(write), &ask, kernel_state(&textures)).unwrap();
@@ -357,6 +358,7 @@ mod tests {
             samplers: std::ptr::null(),
             sampler_count: 0,
             region_mode: 0,
+            imageblock: [0; 2],
         };
         let state = bind_state(Run::Bytes, &ask, false).unwrap();
         let buf_fmt = |slot| match &state.stages[&Stage::Kernel].textures[&slot] {
@@ -368,5 +370,25 @@ mod tests {
         assert_eq!(buf_fmt(2), PixelFormat::RGB10A2Unorm);
         assert_eq!(buf_fmt(3), PixelFormat::RGB10A2Unorm);
         assert_eq!(buf_fmt(4), PixelFormat::BGR10XR);
+    }
+
+    // A kernel's explicit imageblock is planned at the size its compute encoder set (setImageblockWidth:height:);
+    // an encoder that set none leaves the translator's 0 by 0, which a kernel with an imageblock is refused at
+    #[test]
+    fn the_encoders_imageblock_size_is_the_bind_states() {
+        let ask = |imageblock| NmbDirectDispatch {
+            threads: [16, 16, 1],
+            memory: [0; 31],
+            textures: std::ptr::null(),
+            texture_count: 0,
+            samplers: std::ptr::null(),
+            sampler_count: 0,
+            region_mode: 0,
+            imageblock,
+        };
+        let sized = bind_state(Run::Bytes, &ask([16, 32]), false).unwrap();
+        assert_eq!(sized.imageblock_size, ImageblockSize::new(16, 32));
+        let unset = bind_state(Run::Bytes, &ask([0, 0]), false).unwrap();
+        assert_eq!(unset.imageblock_size, ImageblockSize::default());
     }
 }
