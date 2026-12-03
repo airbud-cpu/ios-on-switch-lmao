@@ -348,13 +348,15 @@ void releaseRecordings(bool dropAll)
 @end
 @implementation SwitchMetalCommandBuffer (Recordings)
 
-// facadecost's: the setBytes chunks' misses and those made ahead since the process began, and their live bytes now
+// facadecost's: the setBytes chunks' misses and those made ahead since the process began, their live bytes now, and the
+// chunks the pool keeps now
 + (NSDictionary<NSString *, NSNumber *> *)switchMetalBytesChunkStats
 {
     return @{
         @"misses" : @(gChunkMisses.load(std::memory_order_relaxed)),
         @"made_ahead" : @(gChunksMadeAhead.load(std::memory_order_relaxed)),
         @"live_bytes" : @(gChunkBytesLive.load(std::memory_order_relaxed)),
+        @"kept" : @(gBytesChunks.kept()),
     };
 }
 

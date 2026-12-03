@@ -358,6 +358,88 @@ void releaseNotOvertaken(SwitchMetalGrowStage holdAt)
         << "the rings and tables alone stay mapped after the release";
 }
 
+// An icon encoded and not committed: its setBytes take a chunk now, which goes back to the pool at its completion
+id<MTLCommandBuffer> encodeIcon(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLRenderPipelineState> state)
+{
+    MTLTextureDescriptor *td =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:kFormat width:kIcon height:kIcon mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageRenderTarget;
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = [device newTextureWithDescriptor:td];
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass];
+    [e setRenderPipelineState:state];
+    const float vertices[12] = {-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1};
+    [e setVertexBytes:vertices length:sizeof vertices atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e endEncoding];
+    return cb;
+}
+
+uint64_t bytesChunksKept()
+{
+    NSDictionary *stats = ((NSDictionary * (*)(id, SEL)) objc_msgSend)(NSClassFromString(@"SwitchMetalCommandBuffer"),
+                                                                       sel_registerName("switchMetalBytesChunkStats"));
+    return [stats[@"kept"] unsignedLongLongValue];
+}
+
+// A grow a release overtook gives back the one chunk it made, not what came back to the pool after the release: three
+// command buffers that complete between the release and the grow's publish leave their chunks in the pool
+void whatCameBackAfterTheReleaseStays()
+{
+    const std::string metallib = writeMetallib();
+    id<MTLDevice> device = open(writePack(packKey(kFormat)));
+    ASSERT_NE(device, nil);
+    NSError *error = nil;
+    id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@(metallib.c_str())] error:&error];
+    id<MTLRenderPipelineState> state =
+        library ? [device newRenderPipelineStateWithDescriptor:descriptor(library, kFormat) error:&error] : nil;
+    ASSERT_NE(state, nil);
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    Overtaking &o = overtaking();
+    o.holdAt = SwitchMetalGrowStage::Made;
+    gm20bBytesGrowProbe.store(holdTheGrowUntilTheRelease, std::memory_order_release);
+    @autoreleasepool {
+        id<MTLBuffer> readback = [device newBufferWithLength:kIcon * kIcon * 4 options:MTLResourceStorageModeShared];
+        for (int i = 0; i < 6; i++)
+            EXPECT_EQ(drawIcon(device, queue, state, readback).status, MTLCommandBufferStatusCompleted);
+    }
+    {
+        std::unique_lock<std::mutex> l(o.lock);
+        ASSERT_TRUE(o.changed.wait_for(l, kBound, [&] {
+            return o.held > 0;
+        })) << "no grow of the setBytes pool reached the stage held: the icons asked for none";
+    }
+    gRawRelease.release(GpuMemoryRelease::Pressure::Critical);
+    ASSERT_EQ(bytesChunksKept(), 0u) << "a client's critical release keeps no setBytes chunk";
+    constexpr uint64_t kTogether = 3;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cbs[kTogether];
+        for (uint64_t i = 0; i < kTogether; i++)
+            cbs[i] = encodeIcon(device, queue, state);
+        for (id<MTLCommandBuffer> cb : cbs)
+            [cb commit];
+        for (id<MTLCommandBuffer> cb : cbs) {
+            [cb waitUntilCompleted];
+            EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted);
+        }
+    }
+    ASSERT_EQ(bytesChunksKept(), kTogether) << "the command buffers after the release gave their chunks back";
+    {
+        std::unique_lock<std::mutex> l(o.lock);
+        o.released = true;
+        o.changed.notify_all();
+        ASSERT_TRUE(o.changed.wait_for(l, kBound, [&] {
+            return o.ended == o.begun;
+        })) << "the held grow did not end";
+    }
+    gm20bBytesGrowProbe.store(nullptr, std::memory_order_release);
+    EXPECT_EQ(bytesChunksKept(), kTogether) << "the overtaken grow took back more than the one chunk it made";
+}
+
 }  // namespace
 
 TEST(GM20BFacadeSmallProcess, AGrowAskedBeforeAReleaseAndBegunAfterItMakesNothing)
@@ -372,6 +454,11 @@ TEST(GM20BFacadeSmallProcess, AChunkMadeAsAReleaseRunsIsGivenBackAfterIt)
     switch_ios::test::ExpectPassesInFreshProcess([] {
         releaseNotOvertaken(SwitchMetalGrowStage::Made);
     });
+}
+
+TEST(GM20BFacadeSmallProcess, WhatCameBackAfterAReleaseStaysWhenTheOvertakenGrowGivesBack)
+{
+    switch_ios::test::ExpectPassesInFreshProcess(whatCameBackAfterTheReleaseStays);
 }
 
 TEST(GM20BFacadeSmallProcess, TheLastTextureOverALetGoSurfaceTakesItsImportWithIt)
