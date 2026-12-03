@@ -29,22 +29,70 @@ static inline bool switch_ui_critical_tg_name(const char *name)
 }
 
 /*
- * The shell and the render server are recognised by where they live on the sealed system volume, which nothing
- * installed later can write to. A binary of the same name anywhere else is not them: the mark exempts a whole
- * coalition from the wait windows' holds (<switch/sfi_overlay.h>). Both paths are the same on 21H461 and 24B119.
+ * The shell and the render server, by where they live on the sealed system volume first. That these are the strings
+ * exec is handed is read from one build's crash reports and inferred for the other, so an executable with their name
+ * anywhere else is still taken for them, as before the paths were asked: the mark is what keeps both off the wait
+ * windows' holds and gives their thread groups strict timers, and a wrong guess at a path must not cost it. A match
+ * by name alone is logged once per boot with the path seen (switch_ui_exec_note, thread_group.c).
  */
 #define SWITCH_UI_SHELL_PATH         "/System/Library/CoreServices/SpringBoard.app/SpringBoard"
 #define SWITCH_UI_RENDER_SERVER_PATH "/usr/libexec/backboardd"
 
+enum switch_ui_exec {
+    SWITCH_UI_EXEC_NONE = 0,
+    SWITCH_UI_EXEC_RENDER_SERVER = 1,
+    SWITCH_UI_EXEC_SHELL = 2,
+};
+
+/* What the executable at `path` is; *by_name when its path is not the system one and only its name says so. */
+static inline enum switch_ui_exec switch_ui_exec_kind(const char *path, bool *by_name)
+{
+    const char *base = path;
+
+    *by_name = false;
+    if (switch_ui_critical_streq(path, SWITCH_UI_SHELL_PATH)) {
+        return SWITCH_UI_EXEC_SHELL;
+    }
+    if (switch_ui_critical_streq(path, SWITCH_UI_RENDER_SERVER_PATH)) {
+        return SWITCH_UI_EXEC_RENDER_SERVER;
+    }
+    for (const char *p = path; p != NULL && *p != '\0'; p++) {
+        if (*p == '/') {
+            base = p + 1;
+        }
+    }
+    *by_name = true;
+    if (switch_ui_critical_streq(base, "SpringBoard")) {
+        return SWITCH_UI_EXEC_SHELL;
+    }
+    if (switch_ui_critical_streq(base, "backboardd")) {
+        return SWITCH_UI_EXEC_RENDER_SERVER;
+    }
+    *by_name = false;
+    return SWITCH_UI_EXEC_NONE;
+}
+
+/* The first match by name of each kind in a boot is the one logged: `noted_before` is the kinds noted so far. */
+#define SWITCH_UI_EXEC_BIT(kind) (1u << (kind))
+
+static inline bool switch_ui_exec_first_by_name(uint32_t noted_before, enum switch_ui_exec kind)
+{
+    return kind != SWITCH_UI_EXEC_NONE && (noted_before & SWITCH_UI_EXEC_BIT(kind)) == 0;
+}
+
 /* The shell: its exec opens the boot's wait window (<switch/wait_windows.h>). */
 static inline bool switch_ui_shell_exec_path(const char *path)
 {
-    return switch_ui_critical_streq(path, SWITCH_UI_SHELL_PATH);
+    bool by_name;
+
+    return switch_ui_exec_kind(path, &by_name) == SWITCH_UI_EXEC_SHELL;
 }
 
 static inline bool switch_ui_critical_exec_path(const char *path)
 {
-    return switch_ui_critical_streq(path, SWITCH_UI_RENDER_SERVER_PATH) || switch_ui_shell_exec_path(path);
+    bool by_name;
+
+    return switch_ui_exec_kind(path, &by_name) != SWITCH_UI_EXEC_NONE;
 }
 
 static inline bool switch_ui_critical_wi_type(uint32_t create_flags, uint32_t type_mask, uint32_t ca_render_server,

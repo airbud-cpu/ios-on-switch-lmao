@@ -418,6 +418,7 @@ static errno_t exec_handle_exception_port_actions(const struct image_params *img
 extern int switch_boot_band_classify(const char *path);
 extern void switch_boot_band_spawned(task_t task, int band_class);
 extern void switch_task_mark_ui_critical(task_t task);
+extern void switch_ui_exec_note(const char *path);
 extern void switch_task_isolate_thread_group(task_t task, const char *name);
 #include <switch/connectivity_tg.h>
 #include <switch/ui_critical_tg.h>
@@ -2438,6 +2439,7 @@ encapsulated_binary:
 		 */
 		imgp->ip_switch_band = switch_boot_band_classify(imgp->ip_strings + strlen(EXECUTABLE_KEY));
 		imgp->ip_switch_ui_critical = switch_ui_critical_exec_path(imgp->ip_strings + strlen(EXECUTABLE_KEY));
+		switch_ui_exec_note(imgp->ip_strings + strlen(EXECUTABLE_KEY));
 		imgp->ip_switch_connectivity_tg = switch_connectivity_tg_exec_name(imgp->ip_strings + strlen(EXECUTABLE_KEY));
 
 		/*

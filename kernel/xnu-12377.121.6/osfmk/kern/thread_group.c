@@ -38,6 +38,7 @@
 #include <kern/queue.h>
 #include <kern/locks.h>
 #include <kern/thread_group.h>
+#include <os/log.h>
 #include <switch/sfi_overlay.h>
 #include <switch/ui_critical_tg.h>
 #include <kern/sched_clutch.h>
@@ -387,6 +388,27 @@ switch_thread_group_waited(thread_t thread, bool *shell, bool *adopted)
 	*shell = home != NULL && os_atomic_load(&home->tg_switch_ui, relaxed);
 	*adopted = tg != NULL && switch_sfi_group_adopted(tg == home, os_atomic_load(&tg->tg_switch_ui, relaxed),
 	    (tg->tg_flags & THREAD_GROUP_FLAGS_UI_APP) != 0);
+}
+
+/*
+ * exec_activate_image, on every successful exec, with the path exec was handed. A shell or render server recognised
+ * by its name and not by its system path says so, once per boot each, with that path: it is how a build whose real
+ * string differs from SWITCH_UI_SHELL_PATH or SWITCH_UI_RENDER_SERVER_PATH tells us what to put there.
+ */
+void
+switch_ui_exec_note(const char *path)
+{
+	static uint32_t noted;
+	bool by_name = false;
+	const enum switch_ui_exec kind = switch_ui_exec_kind(path, &by_name);
+
+	if (!by_name) {
+		return;
+	}
+	if (switch_ui_exec_first_by_name(os_atomic_or_orig(&noted, SWITCH_UI_EXEC_BIT(kind), relaxed), kind)) {
+		os_log_error(OS_LOG_DEFAULT, "SwitchUICritical: %{public}s recognised by its name, not by its system path: "
+		    "exec path %{public}s", kind == SWITCH_UI_EXEC_SHELL ? "SpringBoard" : "backboardd", path);
+	}
 }
 
 void
