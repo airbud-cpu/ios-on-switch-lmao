@@ -9,6 +9,7 @@
 #include <gtest/gtest.h>
 #include <objc/message.h>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -201,6 +202,56 @@ TEST(GM20BFacadeCompressedMove, AutomaticPrivateHeapCompressesWritableTargetsAnd
         id<MTLTexture> pt = [placedHeap newTextureWithDescriptor:d offset:0];
         ASSERT_NE(pt, nil);
         EXPECT_TRUE([facts(dev, pt) containsString:@"comptags=0"]) << facts(dev, pt).UTF8String;
+    }
+}
+
+// A heap's 4x target made while gpu.perf.nvn's cbr probe is on takes the probe's kind once memory of it is made, and
+// one of the same shape made before or after does not: the recipe a thread keeps of a shape is that of the probe's
+// state too
+TEST(GM20BFacadeCompressedMove, AHeapsTextureOfAShapeAskedBeforeFollowsTheCbrProbe)
+{
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        kernel_model::model.infoFlags |= TegraGM20BInfoCompression;
+    }
+    ASSERT_TRUE(opened().device != nil);
+    @autoreleasepool {
+        id<MTLDevice> dev = opened().device;
+        MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+        hd.type = MTLHeapTypeAutomatic;
+        hd.storageMode = MTLStorageModePrivate;
+        hd.size = 8u << 20;
+        id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
+        ASSERT_NE(heap, nil);
+        ASSERT_EQ(harness::compressionSettled(dev), 1);
+
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                     width:64
+                                                                                    height:64
+                                                                                 mipmapped:NO];
+        d.textureType = MTLTextureType2DMultisample;
+        d.sampleCount = 4;
+        d.storageMode = MTLStorageModePrivate;
+        d.usage = MTLTextureUsageRenderTarget;
+        const auto probe = [&](bool on) {
+            (void)((NSString * (*)(id, SEL, id)) objc_msgSend)((id)dev, sel_registerName("switchMetalProbeMs4Cbr:"),
+                                                               @(on));
+        };
+        // the first of a kind asks for memory of it and is made plain; the next is made after that memory is
+        const auto made = [&]() -> std::string {
+            id<MTLTexture> asked = [heap newTextureWithDescriptor:d];
+            EXPECT_EQ(harness::compressionSettled(dev), 1);
+            id<MTLTexture> t = [heap newTextureWithDescriptor:d];
+            return asked && t ? std::string(facts(dev, t).UTF8String) : std::string("nil");
+        };
+        const std::string before = made();
+        probe(true);
+        const std::string during = made();
+        probe(false);
+        const std::string after = made();
+        EXPECT_NE(during.find("kind=0xe0 "), std::string::npos) << "C32_MS4_2CBR under the probe: " << during;
+        EXPECT_EQ(before.find("kind=0xe0 "), std::string::npos) << before;
+        EXPECT_EQ(after, before) << "the probe's kind outlived the probe";
     }
 }
 

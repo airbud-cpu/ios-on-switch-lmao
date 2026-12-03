@@ -276,15 +276,27 @@ static uint32_t privateCompressedKindFromShape(const gm20b::shapes::TextureShape
 
 namespace {
 
-// What a private heap's compressed texture of a shape is made with: each answer is the shape's alone, so a thread keeps
-// those of the shapes it asked last and a texture of one skips its layout and the rules that could refuse it
+// What a private heap's compressed texture of a shape is made with: each answer is the shape's and the kind probe's
+// alone, so a thread keeps those of the shapes it asked last and a texture of one skips its layout and the rules that
+// could refuse it
 struct HeapRecipe {
     gm20b::shapes::TextureShape shape;
     gm20b::TextureAsk ask;
     uint64_t bytes = 0;
     uint32_t kind = 0;  // its compressed kind; 0: not a texture the heap makes compressed
     bool made = false;
+    bool probed = false;  // kindProbe() as the recipe found it
 };
+
+// comp.h probeMs4Cbr, the one runtime switch privateCompressedKind reads
+bool kindProbe()
+{
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+    return gm20b::probeMs4Cbr.load(std::memory_order_relaxed);
+#else
+    return false;
+#endif
+}
 
 constexpr size_t kHeapRecipes = 8;
 
@@ -303,13 +315,15 @@ bool sameShape(const gm20b::shapes::TextureShape &a, const gm20b::shapes::Textur
 const HeapRecipe &heapRecipe(const gm20b::shapes::TextureShape &shape)
 {
     static thread_local HeapRecipes recipes;
+    const bool probed = kindProbe();
     for (const HeapRecipe &r : recipes.kept)
-        if (r.made && sameShape(r.shape, shape))
+        if (r.made && r.probed == probed && sameShape(r.shape, shape))
             return r;
     HeapRecipe &r = recipes.kept[recipes.next++ % kHeapRecipes];
     r = {};
     r.shape = shape;
     r.made = true;
+    r.probed = probed;
     uint64_t align = 0;
     if (!textureAskFromShape(shape, true, r.ask, true, &r.bytes, &align) || !r.bytes || r.ask.standIn ||
         gm20b::decodedFormat(shape.format) || shape.format == uint32_t(MTLPixelFormatX32_Stencil8))
