@@ -2534,7 +2534,10 @@ private:
     // changed since (backingEpoch_); nullptr: ask backing() under lock_. The encoding thread's alone.
     Texture *lastBacking(const Texture &memoryless, uint32_t tag = 0, bool blockLinear = false, bool compression = true,
                          bool copied = false);
-    void trimBackings(DeferredFrees &deferred);
+    // `releasing`: a client's release (memory pressure, the background, going clean) gives back every backing no open
+    // command buffer holds and the GPU finished with, every ready compressed buffer and every idle compressed chunk,
+    // whatever their age; the spare chunks are trim's to park
+    void trimBackings(DeferredFrees &deferred, bool releasing = false);
 
     // Compressed backings (comp.cpp), lock_ held: the compressible kind a backing of this shape takes (0: none or
     // compression off); a backing on compressed memory made off this thread, or nullptr after asking compThread_ for some

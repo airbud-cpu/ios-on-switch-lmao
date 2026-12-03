@@ -406,6 +406,9 @@ Device::Trimmed Device::trim(bool dropKept)
         retireScrubs(&deferred);
         if (dropKept)
             trimmed = dropKeptImports(deferred);
+        // before the chunks are looked at, so the chunks the backings held go back with them
+        if (dropKept && role_ == Role::Client)
+            trimBackings(deferred, true);
         std::vector<Bo> nativeBos;
         reapNativeSurfaces(nativeBos);
         for (const Bo &bo : nativeBos)

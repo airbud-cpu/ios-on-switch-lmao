@@ -35,7 +35,7 @@ struct Stage {
     std::string name;
     uint64_t control = 0, chunks = 0, imports = 0, mallocBytes = 0, footprint = 0, mapped = 0, kept = 0;
     gm20b::Device::Held held;
-    uint64_t backings = 0, backingBytes = 0;
+    uint64_t backings = 0, backingBytes = 0, compressed = 0;
     uint32_t controlCount = 0, chunkCount = 0, importCount = 0, threads = 0, calls = 0, channels = 0;
     std::map<std::string, int64_t> dirty;
 };
@@ -88,6 +88,7 @@ Stage sample(const char *name)
         s.mapped = gRM->raw->controlMappedBytes() + s.held.chunks + s.held.writeCombined;
         s.kept = s.held.kept;
         s.backings = gRM->raw->stats.backings.load();
+        s.compressed = gRM->raw->stats.compHeldBytes.load();
         s.backingBytes = gRM->raw->stats.backingBytes.load();
     }
     return s;
@@ -251,6 +252,10 @@ Stages measure()
     EXPECT_EQ(st.released.chunks, 0u);
     EXPECT_EQ(st.released.kept, 0u);
     EXPECT_EQ(st.surfaces.kept, 0u);
+    // the release gives back every pass backing no open command buffer holds, and with it the chunk it kept
+    EXPECT_EQ(st.surfaces.backings, 0u) << "a pass backing outlives the release";
+    EXPECT_EQ(st.surfaces.held.chunks, 0u) << "a chunk outlives the release";
+    EXPECT_EQ(st.surfaces.compressed, 0u) << "compressed memory outlives the release";
     EXPECT_LE(int64_t(st.released.mallocBytes) - int64_t(st.base.mallocBytes), int64_t(768) << 10);
     kernel_model::arriving.store(nullptr, std::memory_order_release);
     return st;

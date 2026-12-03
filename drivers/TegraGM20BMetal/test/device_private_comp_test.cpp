@@ -80,6 +80,29 @@ TEST_F(DevicePrivateComp, ACompressedTexturesMemoryStaysMadeWhenItGoes)
     dev.destroyTexture(first);
 }
 
+// A client's release (memory pressure, the background, going clean) gives back the compressed memory made for the next
+// texture of a kind, and keeps a live texture's
+TEST_F(DevicePrivateComp, AClientsReleaseGivesBackCompressedMemoryNoTextureHolds)
+{
+    const auto make = [&](gm20b::Texture &x) {
+        return dev.createMipTexture(128, 128, kBGRA8, 3, x, nullptr, gm20b::kCompKindC32);
+    };
+    gm20b::Texture first, live, more;
+    compressedSecond(first, live, make);
+    ASSERT_TRUE(dev.privateCompressed(live));
+    ASSERT_TRUE(make(more));
+    settle();
+    ASSERT_GT(gm20b::DeviceHarness::compReady(dev), 0u) << "no compressed memory was made for the next texture";
+    const size_t freed = kernel_model::model.freed.size();
+    dev.trim();
+    EXPECT_EQ(gm20b::DeviceHarness::compReady(dev), 0u) << "made compressed memory outlives the release";
+    EXPECT_GT(kernel_model::model.freed.size(), freed);
+    EXPECT_TRUE(dev.privateCompressed(live)) << "the release took a live texture's compressed memory";
+    dev.destroyTexture(more);
+    dev.destroyTexture(live);
+    dev.destroyTexture(first);
+}
+
 // Core Animation's zoom window target, made again at each app open and close: the memory a closed one held makes the
 // next one compressed at its creation, with no BoAlloc
 TEST_F(DevicePrivateComp, AClosedTargetsMemoryServesTheNextOfItsKind)

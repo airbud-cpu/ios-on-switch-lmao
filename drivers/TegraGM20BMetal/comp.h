@@ -287,6 +287,12 @@ inline bool backingStale(uint64_t commits, uint64_t lastCommit, uint64_t closed,
     return retired || commits - lastCommit > kCompIdleCommits || (shared && now - usedNs > kCompIdleNs);
 }
 
+// Whether a backing a release gives back: none asked for since the last close (in the command buffer being encoded)
+inline bool backingIdle(uint64_t closed, uint64_t lastClosed)
+{
+    return lastClosed < closed;
+}
+
 // Whether a made buffer no backing took, made at commit count `madeAt` and `readyNs`, is stale
 inline bool readyStale(uint64_t commits, uint64_t madeAt, uint64_t now, uint64_t readyNs)
 {
