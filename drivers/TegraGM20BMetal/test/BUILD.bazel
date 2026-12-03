@@ -1306,15 +1306,29 @@ host_test(
     cxx_std = "c++17",
 )
 
-# made_ahead.h's release epoch: a product made ahead and a release, in either order and racing (made_ahead_test.cpp)
-host_test(
-    name = "made_ahead_test",
+# made_ahead.h's release epoch: a product made ahead and a release, in either order and racing (made_ahead_test.cpp),
+# plain and thread-sanitized
+[host_test(
+    name = "made_ahead" + suffix + "_test",
     srcs = [
         "made_ahead_test.cpp",
         "//drivers/TegraGM20BMetal:made_ahead.h",
     ],
+    copts = tsan,
     cxx_std = "c++17",
-)
+    env = {"TSAN_OPTIONS": "halt_on_error=1"},
+    linkopts = tsan,
+    sanitize = False,
+) for suffix, tsan in [
+    (
+        "",
+        [],
+    ),
+    (
+        "_tsan",
+        ["-fsanitize=thread"],
+    ),
+]]
 
 host_test(
     name = "take_pool_test",
