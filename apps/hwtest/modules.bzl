@@ -805,6 +805,7 @@ APP27_TESTS_SRCS = [
     "app27/PocketStripTest.swift",
     "app27/ScanoutSession.swift",
     "app27/TrueToneDefaultTest.swift",
+    "app27/VariableBlurRoutesTest.swift",
     "app27/X1BarrierKit.swift",
     "app27/X1CleanL2Probe.swift",
     "app27/X1CompressedCopyProbe.swift",

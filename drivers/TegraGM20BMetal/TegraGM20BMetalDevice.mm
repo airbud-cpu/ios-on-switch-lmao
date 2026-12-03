@@ -68,6 +68,7 @@
     d[@"priced_static"] = @(gRM->raw->stats.pricedStatic.load());
     d[@"priced_learned"] = @(gRM->raw->stats.pricedLearned.load());
     d[@"unpriced_large"] = @(gRM->raw->stats.unpricedLarge.load());
+    d[@"dispatches"] = @(gRM->raw->stats.dispatches.load());
     d[@"banded_dispatches"] = @(gRM->raw->stats.bandedDispatches.load());
     d[@"storage_barriers"] = @(gRM->raw->stats.storageBarriers.load());
     d[@"texture_uploads"] = @(gRM->raw->stats.textureUploads.load());

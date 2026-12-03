@@ -1,0 +1,176 @@
+import CoreGraphics
+import Foundation
+import HWTestCore
+import HWTestGPU
+import HWTestKit
+import Metal
+import QuartzCore
+
+/// Core Animation's variable blur drawn by Core Animation itself, twice, a CARenderer into a texture of this process:
+/// its mip pyramid made by render passes (Apple's CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR, set through QuartzCore's own
+/// CASetDebugOption) and by its compute kernels. `dispatches_render=` and `dispatches_compute=` the kernel launches the
+/// driver encoded for each draw, `differing=` the texels the two draws differ in, `max_diff=` the largest difference
+/// of a channel's code, `flat=` whether a draw is one colour. FAIL: the compute draw launched no kernel, a draw is one
+/// colour, a command buffer failed, or a code differs by more than `tolerance`.
+struct VariableBlurRoutesTest: HWTest {
+    let id = "gpu.gm20b.ca_variable_blur_routes"
+    let name = "Core Animation's variable blur draws the same through its compute pyramid as through render passes"
+    let subsystem = Subsystem.metal
+    var timeout: TimeInterval { 60 }
+
+    static let side = 256
+    static let tolerance = 2
+    static let option = "CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR"
+
+    func run(_ context: TestContext) async throws -> Outcome {
+        let gpu = try GPU.make()
+        let kind = GM20BFacade.kind(of: gpu.device)
+        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        guard GM20BFacade.counters(of: gpu.device)["dispatches"] != nil else {
+            return .skip(GM20BFacade.missing("dispatches", on: gpu.device))
+        }
+        guard let options = CADebugOptions(), let index = options.index(of: Self.option) else {
+            return .skip("this QuartzCore has no \(Self.option)")
+        }
+        guard let scene = VariableBlurScene(side: Self.side) else {
+            return .skip("this QuartzCore makes no variableBlur filter")
+        }
+        let before = GM20BFacade.counters(of: gpu.device)
+        var metrics = Metrics()
+        var draws: [[UInt8]] = []
+        var launched: [Int] = []
+        for (route, renders) in [("render", true), ("compute", false)] {
+            options.set(index, renders)
+            let already = GM20BFacade.counters(of: gpu.device)["dispatches"] ?? 0
+            draws.append(try scene.draw(gpu))
+            launched.append((GM20BFacade.counters(of: gpu.device)["dispatches"] ?? 0) - already)
+            metrics.set("dispatches_\(route)", launched.last ?? 0)
+        }
+        options.set(index, ProcessInfo.processInfo.environment[Self.option] != nil)
+
+        var differing = 0
+        var worst = 0
+        for texel in stride(from: 0, to: draws[0].count, by: 4) {
+            let diff = (0..<4).map { abs(Int(draws[0][texel + $0]) - Int(draws[1][texel + $0])) }.max() ?? 0
+            differing += diff > 0 ? 1 : 0
+            worst = max(worst, diff)
+        }
+        let flat = draws.map { draw in draw.elementsEqual(draw.indices.map { draw[$0 % 4] }) }
+        metrics.set("differing", differing)
+        metrics.set("max_diff", worst)
+        metrics.set("flat", flat.contains(true))
+        let counted = GM20BFacade.counters(of: gpu.device)
+        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
+        var checks: [(String, Bool)] = [
+            ("the compute draw launched its kernels", launched[1] > launched[0]),
+            ("each draw holds the blurred picture", !flat.contains(true)),
+            ("the two routes draw the same within \(Self.tolerance) codes", worst <= Self.tolerance),
+        ]
+        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
+        return .judged(checks, metrics, proof: gpu.proof)
+    }
+}
+
+/// QuartzCore's debug options, by the environment variable each is read from: an option's index differs between builds
+private struct CADebugOptions {
+    private typealias Name = @convention(c) (UInt32) -> UnsafePointer<CChar>?
+    private typealias Set = @convention(c) (UInt32, Bool) -> Void
+    private let name: Name
+    private let setter: Set
+
+    init?() {
+        let everywhere = UnsafeMutableRawPointer(bitPattern: -2)
+        guard let name = dlsym(everywhere, "CAGetDebugOptionEnvVariableName"),
+            let setter = dlsym(everywhere, "CASetDebugOption")
+        else { return nil }
+        self.name = unsafeBitCast(name, to: Name.self)
+        self.setter = unsafeBitCast(setter, to: Set.self)
+    }
+
+    func index(of variable: String) -> UInt32? {
+        for index in UInt32(0)..<4096 {
+            guard let found = name(index) else { return nil }
+            if String(cString: found) == variable { return index }
+        }
+        return nil
+    }
+
+    func set(_ index: UInt32, _ on: Bool) { setter(index, on) }
+}
+
+/// A striped picture under a variable blur whose radius grows down the layer
+private struct VariableBlurScene {
+    let root = CALayer()
+    let side: Int
+
+    init?(side: Int) {
+        guard let filters = NSClassFromString("CAFilter") as? NSObject.Type,
+            let filter = filters.perform(NSSelectorFromString("filterWithType:"), with: "variableBlur")?
+                .takeUnretainedValue() as? NSObject,
+            let picture = Self.image(side, { x, y in
+                let stripe: UInt8 = (x / 8 + y / 8) % 2 == 0 ? 255 : 32
+                return (stripe, UInt8(x * 255 / side), UInt8(y * 255 / side), 255)
+            }),
+            let mask = Self.image(side, { _, y in (0, 0, 0, UInt8(y * 255 / side)) })
+        else { return nil }
+        self.side = side
+        filter.setValue(24, forKey: "inputRadius")
+        filter.setValue(mask, forKey: "inputMaskImage")
+        filter.setValue(true, forKey: "inputNormalizeEdges")
+        let frame = CGRect(x: 0, y: 0, width: side, height: side)
+        root.frame = frame
+        root.backgroundColor = CGColor(red: 0.2, green: 0.3, blue: 0.4, alpha: 1)
+        let blurred = CALayer()
+        blurred.frame = frame.insetBy(dx: 16, dy: 16)
+        blurred.contents = picture
+        blurred.filters = [filter]
+        root.addSublayer(blurred)
+    }
+
+    /// The scene drawn into a new BGRA8 texture of `gpu`'s device: its bytes
+    func draw(_ gpu: GPU) throws -> [UInt8] {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: side, height: side, mipmapped: false)
+        descriptor.usage = [.renderTarget, .shaderRead]
+        descriptor.storageMode = .shared
+        guard let target = gpu.device.makeTexture(descriptor: descriptor) else {
+            throw TestFailure("no target for Core Animation's renderer")
+        }
+        let renderer = CARenderer(mtlTexture: target, options: nil)
+        renderer.layer = root
+        renderer.bounds = root.frame
+        CATransaction.flush()
+        renderer.beginFrame(atTime: CACurrentMediaTime(), timeStamp: nil)
+        renderer.addUpdate(root.frame)
+        renderer.render()
+        renderer.endFrame()
+        // the renderer's command buffers are committed by now: one of this queue's completes after them
+        let after = try gpu.commit { _ in }
+        after.waitUntilCompleted()
+        var bytes = [UInt8](repeating: 0, count: side * side * 4)
+        target.getBytes(
+            &bytes, bytesPerRow: side * 4, from: MTLRegionMake2D(0, 0, side, side), mipmapLevel: 0)
+        return bytes
+    }
+
+    private static func image(_ side: Int, _ texel: (Int, Int) -> (UInt8, UInt8, UInt8, UInt8)) -> CGImage? {
+        var bytes = [UInt8](repeating: 0, count: side * side * 4)
+        for y in 0..<side {
+            for x in 0..<side {
+                let (r, g, b, a) = texel(x, y)
+                // premultiplied, as Core Animation takes a layer's contents
+                let at = (y * side + x) * 4
+                bytes[at] = UInt8(Int(r) * Int(a) / 255)
+                bytes[at + 1] = UInt8(Int(g) * Int(a) / 255)
+                bytes[at + 2] = UInt8(Int(b) * Int(a) / 255)
+                bytes[at + 3] = a
+            }
+        }
+        guard let provider = CGDataProvider(data: Data(bytes) as CFData) else { return nil }
+        return CGImage(
+            width: side, height: side, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: side * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+    }
+}

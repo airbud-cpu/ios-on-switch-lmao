@@ -730,6 +730,7 @@ BY_IOS: dict[str, dict[str, bool]] = {
         'gpu.ca.glass_axes': False,
         'gpu.ca.glass_split': False,
         'gpu.ca.fetch_routes': False,
+        'gpu.gm20b.ca_variable_blur_routes': False,
         'metal4.device': False,
         'metal.archive.framework': False,
         'ui.glass_ab': False,
@@ -810,6 +811,10 @@ OPEN: dict[str, str] = {
         'accepted 26 Nov (no frame time traded for a code): GM20B has no tile memory, so a fetching pass reads its '
         "target's codes where an M4 Max holds halves; 19:18: BGR5A1 blue 1 code off at 1 triangle and 3 at 2 (the "
         'case triples what it reads), 4x BGRA8Unorm_sRGB 1 code at 2 triangles, every other case exact'
+    ),
+    'gpu.gm20b.ca_variable_blur_routes': (
+        "built, unjudged: Core Animation's variable blur pyramid by its compute kernels beside its render passes; no "
+        'device has drawn either, and the 2 codes the two may differ by is a guess'
     ),
     'gpu.gm20b.plain_rows_quarter_turns': (
         "an M4 Max stores a quarter-turned pass's frame tiles concurrently: no fixed order fits the rows it keeps "

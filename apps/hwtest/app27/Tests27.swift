@@ -16,7 +16,7 @@ enum Tests27 {
     static let all: [any HWTest] =
         [
             GPUSceneTest(scene: Scenes.glass), GPUSceneTest(scene: Scenes.glassAxes), CAGlassSplitTest(),
-            GPUSceneTest(scene: CAFetchRouteScene()),
+            GPUSceneTest(scene: CAFetchRouteScene()), VariableBlurRoutesTest(),
             Metal4Test(), BinaryArchiveTest(), UIGlassABTest(), UIGlassTest(), UIGlassMotionTest(),
             UIGlassFirstFrameTest(), UIGlassLiveTest(), UIGlassSidebarTest(), UIGlassSettingsTest(),
             PocketStripTest(), PocketKeylineTest(),
