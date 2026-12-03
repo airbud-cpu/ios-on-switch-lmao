@@ -6,6 +6,7 @@
 // rows wait for the worker before the commit, so what they report is the code's and not the host's speed; paced rows
 // record a pass every 120 us as Core Animation does and are printed only. The table goes to glass_frame.txt.
 #include "glass_frame.h"
+#include "kernel_event_signals.h"
 #include "../TegraGM20BMetalInternal.h"
 #include "../frame_cpu_counts.h"
 
@@ -154,6 +155,8 @@ Frame frame(id<MTLCommandQueue> queue, glass_frame::Scene &scene, const Features
     f.committerCalls = gCommitterCalls - mine0;
     [cb waitUntilCompleted];
     EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted) << cb.error.description.UTF8String;
+    if (features.signal)
+        EXPECT_EQ(scene.signalled.signaledValue, scene.signals) << "frame " << number << "'s signal was not delivered";
     f.otherCalls = gOtherCalls - other0;
     f.jobsRecording = jobs1 - jobs0;
     f.jobs = jobCount() - jobs1;
@@ -241,8 +244,10 @@ uint64_t draws()
 
 void withKernelEvents(bool on = true)
 {
+    if (on)
+        return kernel_event_signals::on();
     std::lock_guard<std::mutex> l(kernel_model::callLock);
-    kernel_model::model.kernelEvents = on;
+    kernel_model::model.kernelEvents = false;
 }
 
 TEST(GM20BFacadeGlassFrame, WhatAControlCenterShapedFrameMeets)

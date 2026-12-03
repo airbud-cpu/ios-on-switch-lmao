@@ -5,6 +5,7 @@
 // crashes the process, and a second endEncoding aborts it, which the driver turns into its command buffer failing
 // InvalidResource. Blits run on the copy engine's model (facade_blit_engines.h); draws are emitted, not run.
 #include "facade_blit_engines.h"
+#include "kernel_event_signals.h"
 #include "scale_frames.h"
 #include "bazel/testing/fresh_process.h"
 
@@ -285,10 +286,7 @@ enum class Between {
 // the one the worker would otherwise cross, into a command with no encoder open.
 void lateCommandAfter(Between between, bool copy)
 {
-    {
-        std::lock_guard<std::mutex> l(kernel_model::callLock);
-        kernel_model::model.kernelEvents = true;
-    }
+    kernel_event_signals::on();
     ASSERT_TRUE(opened().device != nil && opened().state != nil);
     id<MTLCommandQueue> queue = [opened().device newCommandQueue];
     const scale_frames::Shape shape{12, 48, 2};
