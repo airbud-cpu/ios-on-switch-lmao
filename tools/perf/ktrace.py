@@ -69,6 +69,20 @@ SD_CLASSES = ('high', 'default', 'low', 'background')
 ENGINES = {1: 'GM20B', 2: 'copy engine', 3: 'VIC', 4: 'NVDEC', 5: 'display', 6: 'NVENC', 7: 'promise', 8: 'NVJPG'}
 CLOCK = code(6, 18, 0x3E2)  # kernel/switch/include/switch/recorder_clock.h: clock, value, the value before
 CLOCKS = ('CPU', 'GPU', 'memory', 'SFI')
+SFI_DEFER = code(
+    1, 0xA2, 4
+)  # osfmk/kern/sfi.c sfi_ast: the thread, on itself, parked to its class's on-timer; its class
+# osfmk/mach/sfi_class.h, by the name kernel/switch/include/switch/sfi_overlay.h's holds give each
+SFI_CLASSES = {
+    0x01: 'background',
+    0x02: 'App Nap',
+    0x04: 'managed',
+    0x06: 'default',
+    0x09: 'utility',
+    0x0B: 'default',
+    0x10: 'maintenance',
+    0x11: 'runaway',
+}
 VSYNC, SUBMIT, GPU_DONE, SWAP = code(6, 18, 0x3F0), code(6, 18, 0x3F1), code(6, 18, 0x3F2), code(6, 18, 0x3F3)
 PRESENT, PRESENT_DONE, FLIP, LATCH = code(6, 18, 0x3F4), code(6, 18, 0x3F5), code(6, 18, 0x3F6), code(6, 18, 0x3F7)
 FRAME_TICKET = code(6, 18, 0x3F8)

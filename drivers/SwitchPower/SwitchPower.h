@@ -42,13 +42,15 @@ void switch_5v_rail_vote(unsigned int user_bit, bool need);
 // thread context, it logs). Callers: SwitchTouch (each touch interrupt), NativeLegacyDisplay (a present two or more
 // refresh periods after the last one, while frames keep coming), XNU exec_activate_image (LAUNCH), switch_perf_role
 // (FOREGROUND, a launch counted apart) and IOPMrootDomain at SpringBoard's System Boot Complete (BOOT_DONE, whether or
-// not the boot band's 60 s bound closed the band first).
+// not the boot band's 60 s bound closed the band first). SHELL moves no clock: XNU exec_activate_image sends it when
+// SpringBoard starts, which opens the boot's wait window (SwitchWaitWindows.h) until BOOT_DONE.
 enum {
     SWITCH_PERF_HINT_TOUCH = 1,
     SWITCH_PERF_HINT_FRAME_MISS = 2,
     SWITCH_PERF_HINT_LAUNCH = 3,
     SWITCH_PERF_HINT_BOOT_DONE = 4,
     SWITCH_PERF_HINT_FOREGROUND = 5,
+    SWITCH_PERF_HINT_SHELL = 6,
 };
 
 void switch_perf_hint(unsigned int hint);

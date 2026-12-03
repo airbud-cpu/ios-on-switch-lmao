@@ -103,9 +103,11 @@ A dossier also lists the frames swapped around the trigger. Each frame has the c
 and end on the GPU), then its vsync, present, the present's completion, flip, latch and the time it went on screen, and
 its render passes when the archive holds Apple's FrameUpdate signpost for that swap. GPU times come from the GPU's own
 stamps, placed on the CPU clock by the interrupt pass that saw each job end. The dossier also gives the CPU, GPU and
-memory clocks and whether interactive SFI was on at the window's start, and every change inside the window. A recorder
-kernel writes the timeline's tracepoints and stamps each job's start and end for this; the render thread pays one
-tracepoint per GPU submission and one per swap.
+memory clocks and the wait windows SFI held for (boot, launch, touch): their state at the window's start and every
+change inside it. It counts how often SFI parked a thread in the window, by class and by process, names the threads
+parked most with their ids, and says whether SpringBoard or backboardd was ever parked. A recorder kernel writes the
+timeline's tracepoints and stamps each job's start and end for this; the render thread pays one tracepoint per GPU
+submission and one per swap.
 
 ## A session
 

@@ -1,4 +1,4 @@
-"""The CPU, GPU and memory clocks and the interactive SFI overlay across a flight-recorder window.
+"""The CPU, GPU and memory clocks and the wait windows SFI holds for across a flight-recorder window.
 
 The drivers trace a clock only when it changes (kernel/switch/include/switch/recorder_clock.h): each event carries the
 value before it, so the first event of a clock in the ring says what it was from the ring's start. A clock that never
@@ -12,11 +12,15 @@ from tools.perf import ktrace
 from tools.perf.source import TICK_HZ
 
 HEADER_KEYS = ('cpu_khz', 'gpu_khz', 'emc_khz', 'sfi')
+# kernel/switch/include/switch/wait_windows.h: the SFI clock's value is the mask of windows it holds for
+WAIT_WINDOWS = ('boot', 'launch', 'touch')
+# The shell and the render server: waited on in every window
+WAITED = ('SpringBoard', 'backboardd')
 
 
 def _value(clock: int, value: int) -> str:
     if clock == 3:
-        return 'on' if value else 'off'
+        return '+'.join(name for bit, name in enumerate(WAIT_WINDOWS) if value >> bit & 1) or 'off'
     return f'{value / 1000:.0f} MHz' if value else '?'
 
 
@@ -50,6 +54,70 @@ def state_at(moves: list[tuple[int, int, int, int]], head: dict[str, str], t: in
         else:
             out.append(None)
     return out
+
+
+def _thread(threads: dict[int, tuple[int, str, str]], tid: int) -> str:
+    pid, proc, name = threads.get(tid, (0, '?', ''))
+    return f'{proc}[{pid}]' + (f' {name}' if name else '') + f' ({tid})'
+
+
+def _ranked(counts: dict) -> list:
+    return sorted(counts.items(), key=lambda kv: -kv[1])
+
+
+def _parks(
+    ring: ktrace.Ring, threads: dict[int, tuple[int, str, str]], lo: int, hi: int
+) -> tuple[dict[str, int], dict[str, int], dict[tuple[int, str], int]]:
+    """Return SFI's parks in the window counted by class, by process and by thread with its class."""
+    by_class: dict[str, int] = {}
+    by_proc: dict[str, int] = {}
+    by_thread: dict[tuple[int, str], int] = {}
+    for e in ring.events:
+        if e.id != ktrace.SFI_DEFER or not lo < e.ts <= hi:
+            continue
+        name = ktrace.SFI_CLASSES.get(e.args[1], f'class {e.args[1]:#x}')
+        proc = threads.get(e.args[0], (0, '?', ''))[1]
+        by_class[name] = by_class.get(name, 0) + 1
+        by_proc[proc] = by_proc.get(proc, 0) + 1
+        by_thread[e.args[0], name] = by_thread.get((e.args[0], name), 0) + 1
+    return by_class, by_proc, by_thread
+
+
+def held_lines(
+    ring: ktrace.Ring, threads: dict[int, tuple[int, str, str]], head: dict[str, str], lo: int, hi: int
+) -> list[str]:
+    """Return what SFI parked in the window: by class, by process, and the threads parked most, each with its tid.
+
+    A park lasts to the class's on-timer (kernel/switch/include/switch/sfi_overlay.h): 10 ms for the default classes,
+    13 for utility, 16 for background. A stall of one of those lengths in something the user waits on is a parked
+    thread on its path, and the thread list names the candidates. The shell and the render server are never to be
+    parked, so their count is always given. A window SFI held for with no park in it is said so: a recorder whose
+    filter lacks SFI's subclass looks the same as a hold that parked nobody.
+    """
+    by_class, by_proc, by_thread = _parks(ring, threads, lo, hi)
+    if not by_class:
+        moves = changes(ring.events)
+        held = bool(state_at(moves, head, lo)[3]) or any(c == 3 and v for t, c, v, _ in moves if lo < t <= hi)
+        return ['SFI held for a wait window here and the ring has no park in it'] if held else []
+
+    def named(rows: list) -> str:
+        return ', '.join(f'{_thread(threads, tid)} {name} {n}' for (tid, name), n in rows[:8])
+
+    def of(rows: list, what: str = '') -> str:
+        return f' (of {len(rows)}{what})' if len(rows) > 8 else ''
+
+    procs, parked = _ranked(by_proc), _ranked(by_thread)
+    waited = [row for row in parked if threads.get(row[0][0], (0, '', ''))[1] in WAITED]
+    return [
+        'SFI parks in the window (a park lasts 10 ms for default, 13 for utility, 16 for background): '
+        + ', '.join(f'{name} {n}' for name, n in _ranked(by_class))
+        + '; most parked: '
+        + ', '.join(f'{proc} {n}' for proc, n in procs[:8])
+        + of(procs, ' processes'),
+        'SFI parked threads: ' + named(parked) + of(parked),
+        'SFI parks of SpringBoard and backboardd: '
+        + (named(waited) + ': the wait windows must never park these' if waited else 'none'),
+    ]
 
 
 def lines(ring: ktrace.Ring, head: dict[str, str], lo: int, hi: int) -> list[str]:

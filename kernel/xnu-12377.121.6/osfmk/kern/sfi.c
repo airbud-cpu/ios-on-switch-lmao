@@ -52,6 +52,7 @@
 
 #include <sys/kdebug.h>
 
+#include <kern/thread_group.h>
 #include <switch/sfi_overlay.h>
 
 #if CONFIG_SCHED_SFI
@@ -116,8 +117,11 @@ uint64_t sfi_next_off_deadline;
 
 static uint64_t sfi_ext_window_usecs;
 static uint64_t sfi_ext_offtime_usecs[MAX_SFI_CLASS_ID];
-static boolean_t sfi_interactive_active;
-static bool switch_sfi_interactive_active;
+/* <switch/wait_windows.h>: written under sfi_lock, read without it. */
+static uint32_t switch_sfi_windows;
+
+/* bsd/kern/kern_memorystatus_notify.c */
+extern bool switch_memorystatus_managed_unsafe(void *proc);
 
 static_assert(MAX_SFI_CLASS_ID <= 32, "wakeup_mask fits in uint32_t");
 static_assert(SWITCH_SFI_CLASS_UNSPECIFIED == SFI_CLASS_UNSPECIFIED, "SFI class mismatch");
@@ -138,6 +142,22 @@ static_assert(SWITCH_SFI_CLASS_USER_INTERACTIVE_FOCAL == SFI_CLASS_USER_INTERACT
 static_assert(SWITCH_SFI_CLASS_USER_INTERACTIVE_NONFOCAL == SFI_CLASS_USER_INTERACTIVE_NONFOCAL, "SFI class mismatch");
 static_assert(SWITCH_SFI_CLASS_MAINTENANCE == SFI_CLASS_MAINTENANCE, "SFI class mismatch");
 static_assert(SWITCH_SFI_CLASS_RUNAWAY_MITIGATION == SFI_CLASS_RUNAWAY_MITIGATION, "SFI class mismatch");
+static_assert(SWITCH_SFI_QOS_UNSPECIFIED == THREAD_QOS_UNSPECIFIED, "QoS mismatch");
+static_assert(SWITCH_SFI_QOS_MAINTENANCE == THREAD_QOS_MAINTENANCE, "QoS mismatch");
+static_assert(SWITCH_SFI_QOS_BACKGROUND == THREAD_QOS_BACKGROUND, "QoS mismatch");
+static_assert(SWITCH_SFI_QOS_UTILITY == THREAD_QOS_UTILITY, "QoS mismatch");
+static_assert(SWITCH_SFI_QOS_LEGACY == THREAD_QOS_LEGACY, "QoS mismatch");
+static_assert(SWITCH_SFI_QOS_USER_INITIATED == THREAD_QOS_USER_INITIATED, "QoS mismatch");
+static_assert(SWITCH_SFI_QOS_USER_INTERACTIVE == THREAD_QOS_USER_INTERACTIVE, "QoS mismatch");
+static_assert(SWITCH_SFI_ROLE_UNSPECIFIED == TASK_UNSPECIFIED, "task role mismatch");
+static_assert(SWITCH_SFI_ROLE_FOREGROUND == TASK_FOREGROUND_APPLICATION, "task role mismatch");
+static_assert(SWITCH_SFI_ROLE_BACKGROUND == TASK_BACKGROUND_APPLICATION, "task role mismatch");
+static_assert(SWITCH_SFI_ROLE_CONTROL == TASK_CONTROL_APPLICATION, "task role mismatch");
+static_assert(SWITCH_SFI_ROLE_GRAPHICS_SERVER == TASK_GRAPHICS_SERVER, "task role mismatch");
+static_assert(SWITCH_SFI_ROLE_THROTTLE == TASK_THROTTLE_APPLICATION, "task role mismatch");
+static_assert(SWITCH_SFI_ROLE_NONUI == TASK_NONUI_APPLICATION, "task role mismatch");
+static_assert(SWITCH_SFI_ROLE_DEFAULT == TASK_DEFAULT_APPLICATION, "task role mismatch");
+static_assert(SWITCH_SFI_ROLE_DARWINBG == TASK_DARWINBG_APPLICATION, "task role mismatch");
 
 typedef struct {
 	sfi_class_id_t          class_id;
@@ -260,8 +280,7 @@ sfi_init(void)
 	timer_call_setup(&sfi_timer_call_entry, sfi_timer_global_off, NULL);
 	sfi_window_is_set = FALSE;
 	sfi_ext_window_usecs = 0;
-	sfi_interactive_active = FALSE;
-	os_atomic_init(&switch_sfi_interactive_active, false);
+	os_atomic_init(&switch_sfi_windows, 0);
 	os_atomic_init(&sfi_enabled_class_count, 0);
 	sfi_is_enabled = FALSE;
 
@@ -445,7 +464,7 @@ sfi_recompute_locked(uint64_t now)
 	int enabled_count = 0;
 
 	switch_sfi_compose(sfi_ext_offtime_usecs, MAX_SFI_CLASS_ID, sfi_ext_window_usecs,
-	    sfi_interactive_active != FALSE, MIN_SFI_WINDOW_USEC,
+	    os_atomic_load(&switch_sfi_windows, relaxed) != 0, MIN_SFI_WINDOW_USEC,
 	    &eff_window_usecs, eff_offtime_usecs);
 
 	for (sfi_class_id_t i = SFI_CLASS_UNSPECIFIED + 1; i < MAX_SFI_CLASS_ID; i++) {
@@ -529,22 +548,23 @@ sfi_wakeup_classes_unlocked(uint32_t wakeup_mask)
 	}
 }
 
+/*
+ * SwitchPower's governor, from its work loop: the wait windows in force (<switch/wait_windows.h>), 0 for none. The
+ * holds are the same in every window, so only the first window to open and the last to close move the timers.
+ */
 void
-switch_sfi_set_interactive(bool active)
+switch_sfi_set_windows(uint32_t windows)
 {
 	uint64_t now = mach_absolute_time();
 	uint32_t wakeup_mask = 0;
 	spl_t s = splsched();
 
 	simple_lock(&sfi_lock, LCK_GRP_NULL);
-	if ((sfi_interactive_active != FALSE) == active) {
-		simple_unlock(&sfi_lock);
-		splx(s);
-		return;
+	const uint32_t was = os_atomic_load(&switch_sfi_windows, relaxed);
+	os_atomic_store(&switch_sfi_windows, windows, relaxed);
+	if ((was != 0) != (windows != 0)) {
+		wakeup_mask = sfi_recompute_locked(now);
 	}
-	sfi_interactive_active = active ? TRUE : FALSE;
-	os_atomic_store(&switch_sfi_interactive_active, active, relaxed);
-	wakeup_mask = sfi_recompute_locked(now);
 	simple_unlock(&sfi_lock);
 	splx(s);
 
@@ -553,24 +573,21 @@ switch_sfi_set_interactive(bool active)
 	}
 }
 
+/*
+ * proc_get_effective_thread_policy(TASK_POLICY_IO), on any thread's I/O: whether the thread's disk tier drops to 2
+ * with its CPU hold (<switch/sfi_overlay.h>). thread->sfi_class is the class of its last dispatch, so what may have
+ * changed since then and must keep its tier is asked again here: a promotion, and a task on its way out.
+ */
 bool
 switch_sfi_should_demote_io(void *thread_ptr)
 {
-	if (!os_atomic_load(&switch_sfi_interactive_active, relaxed)) {
-		return false;
-	}
+	const uint32_t windows = os_atomic_load(&switch_sfi_windows, relaxed);
 	thread_t thread = (thread_t)thread_ptr;
-	if (thread == THREAD_NULL) {
-		return false;
-	}
-	task_t task = get_threadtask(thread);
-	if (task == TASK_NULL || task == kernel_task) {
+
+	if ((windows & SWITCH_SFI_IO_WINDOWS) == 0 || thread == THREAD_NULL) {
 		return false;
 	}
 	if (thread->sched_mode == TH_MODE_REALTIME || thread->sched_mode == TH_MODE_FIXED) {
-		return false;
-	}
-	if (thread->iotier_override != THROTTLE_LEVEL_NONE) {
 		return false;
 	}
 	if (thread->kern_promotion_schedpri != 0 ||
@@ -579,42 +596,10 @@ switch_sfi_should_demote_io(void *thread_ptr)
 	    thread->effective_policy.thep_promote_above_task) {
 		return false;
 	}
-	if (thread->effective_policy.thep_terminated || task->effective_policy.tep_terminated) {
+	if (thread->effective_policy.thep_terminated || get_threadtask(thread)->effective_policy.tep_terminated) {
 		return false;
 	}
-	switch (task->effective_policy.tep_role) {
-	case TASK_GRAPHICS_SERVER:
-	case TASK_CONTROL_APPLICATION:
-	case TASK_FOREGROUND_APPLICATION:
-		return false;
-	case TASK_BACKGROUND_APPLICATION:
-	case TASK_DEFAULT_APPLICATION:
-	case TASK_UNSPECIFIED:
-		if (task_coalition_focal_count(task) > 0) {
-			return false;
-		}
-		break;
-	default:
-		break;
-	}
-	int thread_qos = thread->effective_policy.thep_qos;
-	if (thread->effective_policy.thep_darwinbg ||
-	    thread_qos == THREAD_QOS_MAINTENANCE ||
-	    thread_qos == THREAD_QOS_BACKGROUND ||
-	    thread_qos == THREAD_QOS_UTILITY) {
-		return true;
-	}
-	int latency_qos = task->effective_policy.tep_latency_qos;
-	if (latency_qos != 0 && (latency_qos - 1) >= 4 && (latency_qos - 1) <= 5) {
-		return true;
-	}
-	if (task->effective_policy.tep_sfi_managed &&
-	    (thread_qos == THREAD_QOS_UNSPECIFIED ||
-	    thread_qos == THREAD_QOS_LEGACY ||
-	    thread_qos == THREAD_QOS_USER_INITIATED)) {
-		return true;
-	}
-	return false;
+	return switch_sfi_demotes_io(windows, thread->sfi_class);
 }
 
 bool
@@ -902,7 +887,6 @@ sfi_thread_classify(thread_t thread)
 	task_t task = get_threadtask(thread);
 	boolean_t is_kernel_thread = (task == kernel_task);
 	sched_mode_t thmode = thread->sched_mode;
-	boolean_t focal = FALSE;
 
 	/* kernel threads never reach the user AST boundary, and are in a separate world for SFI */
 	if (is_kernel_thread) {
@@ -922,107 +906,38 @@ sfi_thread_classify(thread_t thread)
 		return SFI_CLASS_OPTED_OUT;
 	}
 
-	int task_role       = proc_get_effective_task_policy(task, TASK_POLICY_ROLE);
-	int latency_qos     = proc_get_effective_task_policy(task, TASK_POLICY_LATENCY_QOS);
-	int managed_task    = proc_get_effective_task_policy(task, TASK_POLICY_SFI_MANAGED);
-	int runaway_bg      = proc_get_effective_task_policy(task, TASK_POLICY_RUNAWAY_MITIGATION);
+	const uint32_t windows = os_atomic_load(&switch_sfi_windows, relaxed);
+	struct switch_sfi_thread t = {
+		.role = proc_get_effective_task_policy(task, TASK_POLICY_ROLE),
+		.qos = proc_get_effective_thread_policy(thread, TASK_POLICY_QOS),
+		.latency_qos = proc_get_effective_task_policy(task, TASK_POLICY_LATENCY_QOS),
+		.darwinbg = proc_get_effective_thread_policy(thread, TASK_POLICY_DARWIN_BG) != 0,
+		.runaway = proc_get_effective_task_policy(task, TASK_POLICY_RUNAWAY_MITIGATION) != 0,
+		.managed = proc_get_effective_task_policy(task, TASK_POLICY_SFI_MANAGED) != 0,
+		.fixed = thmode == TH_MODE_REALTIME || thmode == TH_MODE_FIXED,
+	};
 
-	int thread_qos      = proc_get_effective_thread_policy(thread, TASK_POLICY_QOS);
-	int thread_bg       = proc_get_effective_thread_policy(thread, TASK_POLICY_DARWIN_BG);
-
-	if (thread_qos == THREAD_QOS_MAINTENANCE) {
-		return runaway_bg ? SFI_CLASS_RUNAWAY_MITIGATION : SFI_CLASS_MAINTENANCE;
-	}
-
-	if (thread_bg || thread_qos == THREAD_QOS_BACKGROUND) {
-		return runaway_bg ? SFI_CLASS_RUNAWAY_MITIGATION : SFI_CLASS_DARWIN_BG;
-	}
-
-	if (latency_qos != 0) {
-		int latency_qos_wtf = latency_qos - 1;
-
-		if ((latency_qos_wtf >= 4) && (latency_qos_wtf <= 5)) {
-			return SFI_CLASS_APP_NAP;
-		}
-	}
-
-	/*
-	 * Realtime and fixed priority threads express their duty cycle constraints
-	 * via other mechanisms, and are opted out of (most) forms of SFI
-	 */
-	if (thmode == TH_MODE_REALTIME || thmode == TH_MODE_FIXED || task_role == TASK_GRAPHICS_SERVER) {
-		return SFI_CLASS_OPTED_OUT;
-	}
-
-	/*
-	 * Threads with unspecified, legacy, or user-initiated QOS class can be individually managed.
-	 */
-	switch (task_role) {
-	case TASK_CONTROL_APPLICATION:
-	case TASK_FOREGROUND_APPLICATION:
-		focal = TRUE;
-		break;
+	switch (t.role) {
 	case TASK_BACKGROUND_APPLICATION:
 	case TASK_DEFAULT_APPLICATION:
 	case TASK_UNSPECIFIED:
 		/* Focal if the task is in a coalition with a FG/focal app */
-		if (task_coalition_focal_count(task) > 0) {
-			focal = TRUE;
-		}
+		t.coalition_focal = task_coalition_focal_count(task) > 0;
 		break;
-	case TASK_THROTTLE_APPLICATION:
-	case TASK_DARWINBG_APPLICATION:
-	case TASK_NONUI_APPLICATION:
-	/* Definitely not focal */
 	default:
 		break;
 	}
-
-	if (managed_task) {
-		switch (thread_qos) {
-		case THREAD_QOS_UNSPECIFIED:
-		case THREAD_QOS_LEGACY:
-		case THREAD_QOS_USER_INITIATED:
-			if (focal) {
-				return SFI_CLASS_MANAGED_FOCAL;
-			} else {
-				return SFI_CLASS_MANAGED_NONFOCAL;
-			}
-		default:
-			break;
-		}
+	if (windows != 0) {
+		t.task_darwinbg = proc_get_effective_task_policy(task, TASK_POLICY_DARWIN_BG) != 0;
+		t.supervised = switch_memorystatus_managed_unsafe(get_bsdtask_info(task));
+		t.above_default = thread->base_pri > BASEPRI_DEFAULT;
+#if CONFIG_THREAD_GROUPS
+		switch_thread_group_waited(thread, &t.shell, &t.adopted);
+#endif
 	}
 
-	if (thread_qos == THREAD_QOS_UTILITY) {
-		return SFI_CLASS_UTILITY;
-	}
-
-	/*
-	 * Classify threads in non-managed tasks
-	 */
-	if (focal) {
-		switch (thread_qos) {
-		case THREAD_QOS_USER_INTERACTIVE:
-			return SFI_CLASS_USER_INTERACTIVE_FOCAL;
-		case THREAD_QOS_USER_INITIATED:
-			return SFI_CLASS_USER_INITIATED_FOCAL;
-		case THREAD_QOS_LEGACY:
-			return SFI_CLASS_LEGACY_FOCAL;
-		default:
-			return SFI_CLASS_DEFAULT_FOCAL;
-		}
-	} else {
-		switch (thread_qos) {
-		case THREAD_QOS_USER_INTERACTIVE:
-			return SFI_CLASS_USER_INTERACTIVE_NONFOCAL;
-		case THREAD_QOS_USER_INITIATED:
-			return SFI_CLASS_USER_INITIATED_NONFOCAL;
-		case THREAD_QOS_LEGACY:
-			return SFI_CLASS_LEGACY_NONFOCAL;
-		default:
-			return SFI_CLASS_DEFAULT_NONFOCAL;
-		}
-	}
+	/* The order of Apple's cases, and what a wait window changes in it, are in <switch/sfi_overlay.h>. */
+	return (sfi_class_id_t)switch_sfi_class(&t, windows);
 }
 
 /*
@@ -1348,7 +1263,7 @@ sfi_thread_classify(thread_t thread)
 }
 
 void
-switch_sfi_set_interactive(bool active __unused)
+switch_sfi_set_windows(uint32_t windows __unused)
 {
 }
 

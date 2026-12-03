@@ -28,18 +28,26 @@ static inline bool switch_ui_critical_tg_name(const char *name)
            switch_ui_critical_streq(name, "SpringBoard") || switch_ui_critical_streq(name, "com.apple.SpringBoard");
 }
 
-static inline bool switch_ui_critical_exec_path(const char *path)
+static inline const char *switch_ui_critical_basename(const char *path)
 {
-    if (path == NULL) {
-        return false;
-    }
     const char *base = path;
-    for (const char *p = path; *p != '\0'; p++) {
+    for (const char *p = path; p != NULL && *p != '\0'; p++) {
         if (*p == '/') {
             base = p + 1;
         }
     }
-    return switch_ui_critical_streq(base, "backboardd") || switch_ui_critical_streq(base, "SpringBoard");
+    return base;
+}
+
+/* The shell: its exec opens the boot's wait window (<switch/wait_windows.h>). */
+static inline bool switch_ui_shell_exec_path(const char *path)
+{
+    return switch_ui_critical_streq(switch_ui_critical_basename(path), "SpringBoard");
+}
+
+static inline bool switch_ui_critical_exec_path(const char *path)
+{
+    return switch_ui_critical_streq(switch_ui_critical_basename(path), "backboardd") || switch_ui_shell_exec_path(path);
 }
 
 static inline bool switch_ui_critical_wi_type(uint32_t create_flags, uint32_t type_mask, uint32_t ca_render_server,

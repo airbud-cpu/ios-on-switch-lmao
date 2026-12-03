@@ -2776,20 +2776,31 @@ copy_file(
     out = "switch/sfi_overlay.h",
 )
 
+copy_file(
+    name = "switch_wait_windows",
+    src = "//kernel/switch:include/switch/wait_windows.h",
+    out = "switch/wait_windows.h",
+)
+
 host_test(
     name = "switch_sfi_overlay_test",
     srcs = [
         "switch/sfi_overlay.h",
+        "switch/wait_windows.h",
         "switch_sfi_overlay_test.cpp",
     ],
     data = [
+        "//kernel/xnu-10063.141.1/bsd:kern/kern_memorystatus_notify.c",
         "//kernel/xnu-10063.141.1/osfmk:kern/sched_prim.c",
         "//kernel/xnu-10063.141.1/osfmk:kern/sfi.c",
         "//kernel/xnu-10063.141.1/osfmk:kern/sfi.h",
+        "//kernel/xnu-10063.141.1/osfmk:kern/thread_group.c",
         "//kernel/xnu-10063.141.1/osfmk:kern/thread_policy.c",
+        "//kernel/xnu-12377.121.6/bsd:kern/kern_memorystatus_notify.c",
         "//kernel/xnu-12377.121.6/osfmk:kern/sched_prim.c",
         "//kernel/xnu-12377.121.6/osfmk:kern/sfi.c",
         "//kernel/xnu-12377.121.6/osfmk:kern/sfi.h",
+        "//kernel/xnu-12377.121.6/osfmk:kern/thread_group.c",
         "//kernel/xnu-12377.121.6/osfmk:kern/thread_policy.c",
     ],
     includes = ["."],

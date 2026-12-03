@@ -6,6 +6,7 @@
 // own thread at once.
 #include "drivers/SwitchPower/SwitchPerfGovernor.h"
 #include "drivers/SwitchPower/SwitchPower.h"
+#include "drivers/SwitchPower/SwitchWaitWindows.h"
 #include "drivers/SwitchPower/test/switch_perf_governor_kernel_stubs.h"
 
 #include "bazel/testing/fresh_process.h"
@@ -33,10 +34,9 @@ std::atomic<uint64_t> gNow{1'000'000'000};
 std::atomic<sched_perfcontrol_callbacks *> gCallbacks;
 std::atomic<uint64_t> gDeadline;
 std::atomic<unsigned> gSignals;
-std::atomic<uint64_t> gEmcCpuTime;  // what the last tick handed the EMC
-std::atomic<unsigned> gGpuHint;     // the last hint the GPU's idle clock took
-std::atomic<bool> gInteractiveSfi{false};
-std::atomic<unsigned> gInteractiveSfiCalls{0};
+std::atomic<uint64_t> gEmcCpuTime;      // what the last tick handed the EMC
+std::atomic<unsigned> gGpuHint;         // the last hint the GPU's idle clock took
+std::atomic<uint32_t> gWaitWindows{0};  // what the owner last handed to XNU's SFI overlay
 unsigned gTouchSent;
 
 constexpr uint64_t kMs = 1'000'000;  // the stand-in timebase counts nanoseconds
@@ -289,11 +289,10 @@ int switch_battery_avg_ma(bool *)
     return INT32_MIN;
 }
 
-void switch_sfi_set_interactive(bool active)
+void switch_sfi_set_windows(uint32_t windows)
 {
-    mayNotBlock("switch_sfi_set_interactive");
-    gInteractiveSfi.store(active, std::memory_order_relaxed);
-    gInteractiveSfiCalls.fetch_add(1, std::memory_order_relaxed);
+    mayNotBlock("switch_sfi_set_windows");
+    gWaitWindows.store(windows, std::memory_order_relaxed);
 }
 }
 
@@ -549,6 +548,37 @@ TEST_F(SwitchPerfCallouts, AUiThreadsSpinIsNotCountedAsUtilityWork)
     EXPECT_NE(text.find(", from utility and background work alone 0"), std::string::npos) << text;
 }
 
+// The boot's wait window: nothing is held before SpringBoard starts, everything from its exec to System Boot Complete.
+TEST(SwitchPerfBootWindow, TheShellsExecOpensTheWaitWindowAndBootDoneClosesIt)
+{
+    switch_ios::test::ExpectPassesInFreshProcess([] {
+        char why[256] = "";
+        REQUIRE(switchperf::start(kKhz, kMv, kCount, kTop, &signalOwner, nullptr, why, sizeof(why)));
+        switch_perf_cltm_ceiling(0x10000);
+        switchperf::limits(0, 0);
+        const auto busy = [](unsigned windows) {
+            for (unsigned w = 0; w < windows; ++w) {
+                for (uint32_t cpu = 0; cpu < 4; ++cpu)
+                    contextSwitch(cpu, false, gNow);
+                gNow += 8 * kMs;
+                tick(gNow);
+                own();
+            }
+        };
+        busy(50);
+        EXPECT_EQ(gWaitWindows.load(), 0u) << "the boot before SpringBoard";
+        switch_perf_hint(SWITCH_PERF_HINT_SHELL);
+        busy(2);
+        EXPECT_EQ(gWaitWindows.load(), unsigned{SWITCH_WAIT_BOOT});
+        busy(500);
+        EXPECT_EQ(gWaitWindows.load(), unsigned{SWITCH_WAIT_BOOT});
+        switch_perf_hint(SWITCH_PERF_HINT_BOOT_DONE);
+        busy(70);
+        EXPECT_EQ(gWaitWindows.load(), 0u) << "0.56 s after System Boot Complete";
+        switchperf::stop();
+    });
+}
+
 // No System Boot Complete: the first tick past the fallback wakes the owner, which closes the boot window, though the
 // clock stays at the top. Release builds have no periodic line to wake it (switch_perf_governor_release_test).
 TEST(SwitchPerfBootWindow, TheFallbackWakesTheOwnerWhenTheClockStays)
@@ -679,38 +709,59 @@ TEST_F(SwitchPerfCallouts, LowLatencyAudioOverridesLowPowerHoldShortening)
     EXPECT_EQ(kKhz[own()], 1224000u);
 }
 
-TEST_F(SwitchPerfCallouts, InteractiveSfiEngagesOnlyUnderInteractiveContentionAndClearsOnStop)
+TEST_F(SwitchPerfCallouts, ATouchHoldsOnlyUnderContentionAndStopClearsIt)
 {
-    gInteractiveSfi.store(false, std::memory_order_relaxed);
-    gInteractiveSfiCalls.store(0, std::memory_order_relaxed);
+    gWaitWindows = 0;
 
-    // High background load with no interactive hint must not engage SFI.
+    // High background load with no window open holds nothing.
     load(100, 10);
-    EXPECT_FALSE(gInteractiveSfi.load(std::memory_order_relaxed));
+    EXPECT_EQ(gWaitWindows.load(), 0u);
 
-    // Light load with a touch must not engage SFI.
+    // Light load with a touch holds nothing.
     switch_perf_hint(SWITCH_PERF_HINT_TOUCH);
     load(20, 5);
-    EXPECT_FALSE(gInteractiveSfi.load(std::memory_order_relaxed));
+    EXPECT_EQ(gWaitWindows.load(), 0u);
 
-    // Touch plus multi-core contention engages SFI within two 8 ms ticks (and only from owner take(), never callouts).
+    // A touch plus contention holds within two 8 ms ticks (and only from the owner's take(), never a callout).
     switch_perf_hint(SWITCH_PERF_HINT_TOUCH);
     load(100, 2);
-    EXPECT_TRUE(gInteractiveSfi.load(std::memory_order_relaxed));
+    EXPECT_EQ(gWaitWindows.load(), unsigned{SWITCH_WAIT_TOUCH});
 
-    // Holds while touch window lasts, then releases after boost expires.
+    // Holds while the touch window lasts, then releases after the boost expires.
     load(25, 30);
-    EXPECT_TRUE(gInteractiveSfi.load(std::memory_order_relaxed));
+    EXPECT_EQ(gWaitWindows.load(), unsigned{SWITCH_WAIT_TOUCH});
     load(100, 55);
-    EXPECT_FALSE(gInteractiveSfi.load(std::memory_order_relaxed));
+    EXPECT_EQ(gWaitWindows.load(), 0u);
 
-    // Game mode under contention engages SFI without touches, and stop() clears it immediately.
+    // Game Mode under contention holds without touches, and stop() clears it at once.
     thread_group_data tg = {77, nullptr, 0, 0x800u};
     gCallbacks.load()->thread_group_init(&tg);
     load(80, 2);
-    EXPECT_TRUE(gInteractiveSfi.load(std::memory_order_relaxed));
+    EXPECT_EQ(gWaitWindows.load(), unsigned{SWITCH_WAIT_TOUCH});
     switchperf::stop();
-    EXPECT_FALSE(gInteractiveSfi.load(std::memory_order_relaxed));
+    EXPECT_EQ(gWaitWindows.load(), 0u);
+}
+
+// A foreground role opens the launch window; an exec alone (an app extension's, a prewarmed app's) does not.
+TEST_F(SwitchPerfCallouts, AForegroundRoleOpensTheLaunchWindowAndAnExecDoesNot)
+{
+    gWaitWindows = 0;
+    switch_perf_hint(SWITCH_PERF_HINT_LAUNCH);
+    load(100, 4);
+    EXPECT_EQ(gWaitWindows.load(), 0u);
+
+    switch_perf_role(true);
+    load(100, 2);
+    EXPECT_EQ(gWaitWindows.load(), unsigned{SWITCH_WAIT_LAUNCH});
+    load(100, 360);  // 2.9 s of a launch on busy cores
+    EXPECT_EQ(gWaitWindows.load(), unsigned{SWITCH_WAIT_LAUNCH});
+    load(100, 80);  // past the 3 s bound and the minimum hold
+    EXPECT_EQ(gWaitWindows.load(), 0u);
+
+    // After System Boot Complete, SpringBoard starting again (a respring) cannot reopen the boot window.
+    switch_perf_hint(SWITCH_PERF_HINT_SHELL);
+    load(100, 10);
+    EXPECT_EQ(gWaitWindows.load(), 0u);
 }
 
 TEST_F(SwitchPerfCallouts, TheTenSecondLineReportsSfiActiveWindowsAndTransitions)

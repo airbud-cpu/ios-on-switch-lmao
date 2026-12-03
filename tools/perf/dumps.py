@@ -510,4 +510,5 @@ def _summary(  # noqa: PLR0913, PLR0917  summary's dump, read once, and what nam
     out += ['  ' + line for line in compositor.lines(ring, n.thread, lo, at)]
     out += ['  ' + line for line in ringframes.lines(ring, lo, last, at, passes)]
     out += ['  ' + line for line in ringclocks.lines(ring, dump.head if dump else {}, lo, at)]
+    out += ['  ' + line for line in ringclocks.held_lines(ring, n.thread, dump.head if dump else {}, lo, at)]
     return out
