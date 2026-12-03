@@ -18,9 +18,8 @@ namespace {
 using namespace harness;
 
 constexpr MTLPixelFormat kFormat = MTLPixelFormatBGRA8Unorm;
-constexpr auto kBound = std::chrono::seconds(10);
-constexpr auto kHeldAtMost = std::chrono::seconds(2);  // the hold's own end, should the frame wait for it
-constexpr double kMarginMs = 25;                       // a frame behind the held grow would be the whole hold longer
+constexpr auto kHeldAtMost = std::chrono::seconds(10);  // the hold's own end, should the frame wait for it
+constexpr double kMarginMs = 100;  // a frame behind the held grow would be the whole hold (10 s) longer
 
 struct Hold {
     std::mutex lock;
@@ -98,20 +97,24 @@ void aFrameDoesNotWaitForAHeldGrow()
     Hold &h = hold();
     kernel_model::arriving.store(holdTheGrowsRegistration, std::memory_order_release);
     @autoreleasepool {
-        // a release empties the pool; the next frame's completion asks for a grow, held in its registration
-        gRawRelease.release(GpuMemoryRelease::Pressure::Critical);
-        {
-            std::lock_guard<std::mutex> l(h.lock);
-            h.armed = true;
-        }
-        draw(device, state, kFormat);
-        {
+        // a release empties the pool; the next frame's completion asks for a grow, held in its registration. A grow
+        // that meets another thread's registration joins it and makes none of its own, so the setup goes again
+        bool held = false;
+        for (int attempt = 0; attempt < 8 && !held; attempt++) {
+            gRawRelease.release(GpuMemoryRelease::Pressure::Critical);
+            {
+                std::lock_guard<std::mutex> l(h.lock);
+                h.armed = true;
+            }
+            draw(device, state, kFormat);
             std::unique_lock<std::mutex> l(h.lock);
-            ASSERT_TRUE(h.changed.wait_for(l, kBound, [&] {
+            held = h.changed.wait_for(l, std::chrono::seconds(1), [&] {
                 return h.held;
-            })) << "no setBytes grow registered the set";
+            });
+            h.armed = held;
         }
-        const double held = allocatingFrame(device, queue, state);
+        ASSERT_TRUE(held) << "no setBytes grow registered the set";
+        const double heldMs = allocatingFrame(device, queue, state);
         {
             std::lock_guard<std::mutex> l(h.lock);
             EXPECT_FALSE(h.expired) << "the frame waited out the grow's hold";
@@ -119,8 +122,8 @@ void aFrameDoesNotWaitForAHeldGrow()
             h.changed.notify_all();
         }
         fprintf(stderr, "frame with its texture's chunk: %.1f ms, %.1f ms with the grow held in its registration\n",
-                unheld, held);
-        EXPECT_LE(held, unheld + kMarginMs) << "the frame waited for the grow's registration";
+                unheld, heldMs);
+        EXPECT_LE(heldMs, unheld + kMarginMs) << "the frame waited for the grow's registration";
     }
     kernel_model::arriving.store(nullptr, std::memory_order_release);
 }

@@ -15,7 +15,7 @@ namespace {
 
 constexpr uint32_t kBgra8 = 80;
 constexpr auto kBound = std::chrono::seconds(10);
-constexpr auto kHeldAtMost = std::chrono::seconds(2);  // the hold's own end, should the render thread wait for it
+constexpr auto kHeldAtMost = std::chrono::seconds(10);  // the hold's own end, should the render thread wait for it
 
 struct Hold {
     std::mutex lock;
