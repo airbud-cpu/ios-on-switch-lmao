@@ -329,6 +329,9 @@ static MTLTextureDescriptor *kernelDescriptor(SwitchMetalTexture *t, SwitchMetal
         failCommandBuffer(_cb, reason, MTLCommandBufferErrorInvalidResource);
     }
     const bool refused = invalid || unaddressable;
+    if (gm20bCAPassCapture() && _textures[1])
+        gm20bCAPassDispatch(_state->_libraryName, _textures[0] ? _textures[0]->_descriptor : nil,
+                            _textures[1]->_descriptor);
     bool sameShape = _shape.count == dispatch.count && _shape.multi == dispatch.multi;
     for (uint8_t i = 0; sameShape && i < dispatch.count; ++i)
         sameShape = _shape.regions[i].local == dispatch.regions[i].local;

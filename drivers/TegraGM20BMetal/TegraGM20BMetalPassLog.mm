@@ -24,9 +24,14 @@
 #include <utility>
 #include <vector>
 #include "ca_pass_log.h"
+#include "kernel_texture.h"
 
 #if SWITCH_METAL_DIAGNOSTICS
+std::atomic<bool> gm20bCAPassLogOpen{false};
+
 namespace {
+
+std::atomic<bool> &gOpen = gm20bCAPassLogOpen;
 
 // libsystem_trace's hook (os/log_private.h): every message the process logs at or above a level, with its private
 // arguments, on the thread that logs it
@@ -46,7 +51,6 @@ struct Kept {
 };
 
 Kept gKept;
-std::atomic<bool> gOpen{false};
 CopyLogMessage gCopyLogMessage;
 LogHook gBefore;  // the hook that was in place, which ours passes every message on to
 
@@ -58,23 +62,27 @@ uint64_t nowNs()
     return mach_absolute_time() * base.numer / base.denom;
 }
 
+// `line` kept at `at`, where the window is still open: asked under the lock, so a line that arrives as the window
+// closes is not left for the next capture
+void keepLine(uint64_t at, const char *line)
+{
+    os_unfair_lock_lock(&gKept.lock);
+    if (gOpen.load(std::memory_order_relaxed)) {
+        if (gKept.lines.size() < kCAPassLogLines)
+            gKept.lines.emplace_back(at, line);
+        else
+            ++gKept.dropped;
+    }
+    os_unfair_lock_unlock(&gKept.lock);
+}
+
 void keep(LogMessage message)
 {
     char *text = gCopyLogMessage(message);
     if (!text)
         return;
-    if (gm20b::caPassLine(text)) {
-        const uint64_t at = nowNs();
-        os_unfair_lock_lock(&gKept.lock);
-        // asked again under the lock: a line that arrives as the window closes is not left for the next capture
-        if (gOpen.load(std::memory_order_relaxed)) {
-            if (gKept.lines.size() < kCAPassLogLines)
-                gKept.lines.emplace_back(at, text);
-            else
-                ++gKept.dropped;
-        }
-        os_unfair_lock_unlock(&gKept.lock);
-    }
+    if (gm20b::caPassLine(text))
+        keepLine(nowNs(), text);
     free(text);
 }
 
@@ -118,6 +126,27 @@ void watchComputePaths(dispatch_queue_t queue)
 }
 
 }  // namespace
+
+void gm20bCAPassTexture(MTLTextureDescriptor *d)
+{
+    if (d.mipmapLevelCount < 2 || !gm20b::kernelMayStore(d.usage))
+        return;
+    char line[160];
+    gm20b::caPassTextureFact(line, sizeof line, (unsigned long)d.pixelFormat, (unsigned long)d.mipmapLevelCount,
+                             (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.usage);
+    keepLine(nowNs(), line);
+}
+
+void gm20bCAPassDispatch(NSString *kernel, MTLTextureDescriptor *source, MTLTextureDescriptor *pyramid)
+{
+    if (pyramid.mipmapLevelCount < 2)
+        return;
+    char line[256];
+    gm20b::caPassDispatchFact(line, sizeof line, kernel.UTF8String ?: "-", (unsigned long)source.pixelFormat,
+                              (unsigned long)source.mipmapLevelCount, (unsigned long)pyramid.pixelFormat,
+                              (unsigned long)pyramid.mipmapLevelCount);
+    keepLine(nowNs(), line);
+}
 
 void watchCompositorPassLog()
 {

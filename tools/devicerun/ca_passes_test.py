@@ -141,6 +141,21 @@ class Report(unittest.TestCase):
         self.assertIn('frame 7 pid 69: 6 passes (6 lines)', text)
         self.assertIn('compute lines 0; memoryless (inside an open encoder) a frame: median 0', text)
 
+    def test_the_drivers_own_lines_are_tabled_and_are_no_pass(self) -> None:
+        texture = '[switch] texture format 115 levels 4 size 320x180 usage 0x10005'
+        copy = '[switch] dispatch copy_base source format 550 levels 1 into format 115 levels 4'
+        down = '[switch] dispatch downsample source format 115 levels 4 into format 115 levels 4'
+        records = [record(line(7, 'a', 'filter', size=(64, 64)), 1), record(texture, 2), record(texture, 3)]
+        records += [record(copy, 4), record(down, 5), record(down, 6), off(6)]
+        capture = ca_passes.parse(records)
+        self.assertEqual(capture.textures, {(115, 4): 2})
+        self.assertEqual(capture.dispatches, {('copy_base', 550, 1, 115, 4): 1, ('downsample', 115, 4, 115, 4): 2})
+        self.assertEqual((len(capture.frames), len(capture.frames[0].passes), capture.unparsed), (1, 1, []))
+        self.assertEqual(capture.missing, 0)
+        report = ca_passes.report(capture, each=False)
+        self.assertIn('    2  format 115 with 4 levels', report)
+        self.assertIn('    1  copy_base reads format 550 with 1 levels, stores format 115 with 4 levels', report)
+
     def test_unmatched_and_lost_lines_are_reported(self) -> None:
         text = ca_passes.report(ca_passes.parse([record('[9][RENDER] odd', 100), off(4, dropped=3)]), each=False)
         self.assertIn('1 lines the pattern does not match', text)

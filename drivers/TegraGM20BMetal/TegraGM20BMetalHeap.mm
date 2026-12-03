@@ -520,6 +520,8 @@ void gm20bHeapForget(SwitchMetalHeap *heap, uint64_t va)
 {
     if (_descriptor.type == MTLHeapTypePlacement)
         return nil;
+    if (gm20bCAPassCapture())
+        gm20bCAPassTexture(d);
     const gm20b::shapes::TextureShape shape = textureShape(d);
     const bool privateArena = _arena && _descriptor.storageMode == MTLStorageModePrivate;
     if (const HeapRecipe *r = privateArena ? &heapRecipe(shape) : nullptr;

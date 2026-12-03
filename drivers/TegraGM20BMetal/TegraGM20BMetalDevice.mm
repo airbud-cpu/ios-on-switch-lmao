@@ -425,6 +425,8 @@
 // caller pages stay pitch, as another binding names those bytes.
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d
 {
+    if (gm20bCAPassCapture())
+        gm20bCAPassTexture(d);
     id<MTLTexture> made =
         swizzled([self gm20bNewTexture:d
                                  tiled:d.storageMode == MTLStorageModePrivate || d.storageMode == MTLStorageModeShared],

@@ -121,4 +121,16 @@ TEST_F(CAPassLog, ATableThatNeverEndsIsReadNoFurtherThanTheLimit)
     EXPECT_EQ(table.asked, kCADebugOptionLimit);
 }
 
+// The driver's own lines in a capture, as tools/devicerun/ca_passes.py reads them (FACT_TEXTURE, FACT_DISPATCH)
+TEST_F(CAPassLog, TheDriversFactsAreTheLinesTheReportReads)
+{
+    char line[256];
+    caPassTextureFact(line, sizeof line, 115, 4, 320, 180, 0x10005);
+    EXPECT_STREQ(line, "[switch] texture format 115 levels 4 size 320x180 usage 0x10005");
+    caPassDispatchFact(line, sizeof line, "variable_blur_copy_base_mip_compute", 550, 1, 115, 4);
+    EXPECT_STREQ(line, "[switch] dispatch variable_blur_copy_base_mip_compute source format 550 levels 1 into format "
+                       "115 levels 4");
+    EXPECT_FALSE(caPassLine(line)) << "not one of QuartzCore's pass lines";
+}
+
 }  // namespace

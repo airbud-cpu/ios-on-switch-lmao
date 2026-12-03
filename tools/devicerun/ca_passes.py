@@ -22,6 +22,11 @@ so the first frame of a capture is the switch's own: on a still screen, later fr
 
 The line's shape is read from 24B119's format strings, not from a captured line: lines the pattern does not match are
 counted and the first few printed, so a wrong pattern shows.
+
+While a capture is open the driver adds lines of its own among them (ca_pass_log.h): each mipmapped texture a kernel
+may store as it is made, with its format and level count, and each dispatch over one, with the formats of the texture
+it reads and of the pyramid it stores. The report prints them as two small tables: what Core Animation's compute
+variable blur was handed.
 """
 
 import argparse
@@ -37,6 +42,14 @@ from tools.devicerun import devicerun
 PREDICATE = 'subsystem == "com.brunostjohn.switch.TegraGM20BMetal" AND eventMessage BEGINSWITH "SwitchMetal: ca-pass"'
 KEPT = re.compile(r'^SwitchMetal: ca-pass (?P<number>\d+) (?P<ns>\d+) (?P<line>.*)$', re.DOTALL)
 OFF = re.compile(r'^SwitchMetal: ca-passes off: (?P<lines>\d+) lines, (?P<dropped>\d+) dropped')
+FACT_TEXTURE = re.compile(
+    r'^\[switch\] texture format (?P<format>\d+) levels (?P<levels>\d+) size (?P<size>\d+x\d+) '
+    r'usage (?P<usage>0x[0-9a-f]+)$'
+)
+FACT_DISPATCH = re.compile(
+    r'^\[switch\] dispatch (?P<kernel>\S+) source format (?P<source>\d+) levels (?P<source_levels>\d+) '
+    r'into format (?P<format>\d+) levels (?P<levels>\d+)$'
+)
 HEAD = re.compile(r'^\[(?P<render>\d+)\]\[(?P<kind>RENDER|COMPUTE)(?P<coalesced> COALESCED)?\](?P<rest>.*)$', re.DOTALL)
 FLAGS = re.compile(r' \((?P<which>offscreen|group)-flags \[(?P<names>[^\]]*)\]\)')
 SIZE = re.compile(
@@ -134,6 +147,10 @@ class Capture:
     kept: int = 0  # lines the driver says it kept, over every window
     dropped: int = 0  # lines it had no room for
     seen: int = 0
+    # the driver's own lines: (format, levels) of each texture a kernel may store, and (kernel, source format, source
+    # levels, format, levels) of each dispatch over one
+    textures: Counter = field(default_factory=Counter)
+    dispatches: Counter = field(default_factory=Counter)
 
     @property
     def missing(self) -> int:
@@ -157,6 +174,14 @@ def parse(records: Iterable[dict]) -> Capture:
         if not kept:
             continue
         capture.seen += 1
+        texture, dispatch = FACT_TEXTURE.match(kept['line']), FACT_DISPATCH.match(kept['line'])
+        if texture:
+            capture.textures[(int(texture['format']), int(texture['levels']))] += 1
+            continue
+        if dispatch:
+            key = (dispatch['kernel'], *(int(dispatch[k]) for k in ('source', 'source_levels', 'format', 'levels')))
+            capture.dispatches[key] += 1
+            continue
         one = parse_line(kept['line'])
         if one is None:
             capture.unparsed.append(kept['line'].strip())
@@ -190,6 +215,20 @@ def frame_table(frame: Frame) -> str:
     return '\n'.join(lines)
 
 
+def pyramid_tables(capture: Capture) -> list[str]:
+    """Return the driver's own facts of the capture: the textures a kernel may store, and the dispatches over them."""
+    out = []
+    if capture.textures:
+        out.append('mipmapped textures a kernel may store, as made (all frames):')
+        out += [f'  {n:5d}  format {fmt} with {levels} levels' for (fmt, levels), n in sorted(capture.textures.items())]
+    if capture.dispatches:
+        out.append('dispatches over a mipmapped texture (all frames):')
+        for (kernel, source, source_levels, fmt, levels), n in sorted(capture.dispatches.items()):
+            read = f'format {source} with {source_levels} levels' if source else 'nothing'
+            out.append(f'  {n:5d}  {kernel} reads {read}, stores format {fmt} with {levels} levels')
+    return out
+
+
 def report(capture: Capture, each: bool) -> str:
     frames, unparsed = capture.frames, capture.unparsed
     out = [f'{len(frames)} frames, {sum(len(f.passes) for f in frames)} pass lines']
@@ -198,6 +237,7 @@ def report(capture: Capture, each: bool) -> str:
     if unparsed:
         out.append(f'{len(unparsed)} lines the pattern does not match, the first:')
         out += [f'  {line}' for line in unparsed[:5]]
+    out += pyramid_tables(capture)
     if not frames:
         return '\n'.join(out)
     counted = [f.counted for f in frames]

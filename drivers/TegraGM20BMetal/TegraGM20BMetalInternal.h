@@ -739,3 +739,27 @@ void watchFrameWeights(gm20b::Device *dev);
 // TegraGM20BMetalPassLog.mm
 void watchCompositorPassLog();
 #endif
+#if SWITCH_METAL_DIAGNOSTICS
+// A capture of Core Animation's passes is open (TegraGM20BMetalPassLog.mm): for its quarter of a second the driver
+// keeps, among QuartzCore's lines, each mipmapped texture a kernel may store as it is made and each dispatch over one
+// (ca_pass_log.h). Outside a capture each site reads this flag and does nothing else.
+extern std::atomic<bool> gm20bCAPassLogOpen;
+void gm20bCAPassTexture(MTLTextureDescriptor *d);
+void gm20bCAPassDispatch(NSString *kernel, MTLTextureDescriptor *source, MTLTextureDescriptor *pyramid);
+
+inline bool gm20bCAPassCapture()
+{
+    return gm20bCAPassLogOpen.load(std::memory_order_relaxed);
+}
+#else
+constexpr bool gm20bCAPassCapture()
+{
+    return false;
+}
+
+inline void gm20bCAPassTexture(MTLTextureDescriptor *)
+{}
+
+inline void gm20bCAPassDispatch(NSString *, MTLTextureDescriptor *, MTLTextureDescriptor *)
+{}
+#endif

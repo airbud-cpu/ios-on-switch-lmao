@@ -6,6 +6,7 @@
 // builds (CA_DISABLE_DETACHED is 21 on 21H461 and 22 on 24B119). QuartzCore logs the line as a private string, which a
 // log archive holds as <private>: the lines are read in the process, by a log hook, and written again in the clear.
 #pragma once
+#include <cstdio>
 #include <cstring>
 
 namespace gm20b {
@@ -61,6 +62,25 @@ inline bool caComputeBlur(const CADebugOptions &ca, bool on)
         return false;
     ca.set(chain, !on);
     return true;
+}
+
+// The driver's own lines in a capture, kept among QuartzCore's and written out with them (tools/devicerun/ca_passes.py
+// reads them back): what a capture cannot say of Core Animation's compute pyramid from its pass lines alone.
+// A mipmapped texture a kernel may store, as it is made:
+inline int caPassTextureFact(char *out, size_t bytes, unsigned long format, unsigned long levels, unsigned long width,
+                             unsigned long height, unsigned long usage)
+{
+    return snprintf(out, bytes, "[switch] texture format %lu levels %lu size %lux%lu usage 0x%lx", format, levels,
+                    width, height, usage);
+}
+
+// A dispatch over a mipmapped texture at slot 1, the pyramid its kernel stores a level of: the kernel's function, and
+// the formats and level counts of what it reads at slot 0 and stores at slot 1 (0 0: none bound)
+inline int caPassDispatchFact(char *out, size_t bytes, const char *kernel, unsigned long sourceFormat,
+                              unsigned long sourceLevels, unsigned long format, unsigned long levels)
+{
+    return snprintf(out, bytes, "[switch] dispatch %s source format %lu levels %lu into format %lu levels %lu", kernel,
+                    sourceFormat, sourceLevels, format, levels);
 }
 
 // Whether a log message is a pass line: "[<render>][RENDER" or "[<render>][COMPUTE", as prepare_destination_ begins one
