@@ -18,8 +18,15 @@ constexpr uint64_t kEnd = kFirst + kSectors;
 constexpr uint32_t kRead = 16;  // 8 KiB, what the FAT walk reads
 
 // The queue is run first in, first out, which is one of the orders the real one allows (it never lets a request pass a
-// write it overlaps). A sector's value is the number of the write that last wrote it.
+// write it overlaps). A sector's value is the number of the write that last wrote it, and until one has, a value of
+// its own: bytes from the wrong place are wrong bytes.
 struct Model {
+    Model()
+    {
+        for (uint32_t i = 0; i < kSectors; ++i)
+            card[i] = queued[i] = 0x40000000u + i;
+    }
+
     SwitchSdReadAhead ahead;
     std::vector<uint32_t> card = std::vector<uint32_t>(kSectors);
     std::vector<uint32_t> queued = std::vector<uint32_t>(kSectors);  // the card once every queued write has run
@@ -39,6 +46,7 @@ struct Model {
 
     bool locked = false;
     std::function<void()> duringCopy;  // run once, while a read's bytes are being copied out of the buffer
+    std::function<void()> afterFill;   // run once, as a fill's completion drops the lock with the buffer handed on
     bool present = true;
     bool refuseSubmits = false;
     bool failFills = false;
@@ -124,12 +132,17 @@ struct Model {
         Model &m;
         std::vector<uint32_t> got;
 
-        bool submitAlone()
+        Request takeFill() const
+        {
+            return m.held;
+        }
+
+        bool submitAlone(const Request &read)
         {
             EXPECT_FALSE(m.locked);
             if (m.refuseSubmits)
                 return false;
-            m.queue.push_back(m.held);
+            m.queue.push_back(read);
             return true;
         }
 
@@ -142,18 +155,23 @@ struct Model {
         void unlock()
         {
             m.locked = false;
+            if (m.afterFill) {
+                const std::function<void()> then = m.afterFill;
+                m.afterFill = nullptr;
+                then();
+            }
         }
 
-        bool copyFill()
+        bool copyFill(const Request &read)
         {
             EXPECT_FALSE(m.locked);
-            got.assign(m.buffer.begin(), m.buffer.begin() + m.held.n);
+            got.assign(m.buffer.begin(), m.buffer.begin() + read.n);
             return true;
         }
 
-        void answerFill(bool copied)
+        void answerFill(const Request &read, bool copied)
         {
-            m.complete(m.held, got, copied);
+            m.complete(read, got, copied);
         }
     };
 
@@ -513,6 +531,26 @@ TEST(SdReadAhead, NoFillStartsOverBytesBeingCopiedOut)
     EXPECT_EQ(m.ahead.pins, 0u);
     EXPECT_EQ(m.wrong + m.failed, 0u);
     EXPECT_EQ(m.read(elsewhere + (kSwitchSdAheadRun + 1) * kRead, kRead), SwitchSdAheadRead::kQueued);
+}
+
+// The moment a fill's completion hands the buffer on, another thread's read can be at the buffer's end with a run
+// behind it, and its fill takes the place of the one just ended while the first fill's read is still to be completed.
+TEST(SdReadAhead, AFillStartedAsTheLastEndsDoesNotTakeItsRead)
+{
+    Model m;
+    for (unsigned i = 0; i < kSwitchSdAheadRun; ++i)
+        m.read(kFirst + i * kRead, kRead);
+    const uint64_t at = kFirst + kSwitchSdAheadRun * kRead;
+    ASSERT_EQ(m.read(at, kRead), SwitchSdAheadRead::kQueued);
+    for (uint64_t next = at + kRead; next < at + kSwitchSdAheadSectors; next += kRead)
+        ASSERT_EQ(m.read(next, kRead), SwitchSdAheadRead::kAlone);
+    const unsigned reads = kSwitchSdAheadRun + kSwitchSdAheadSectors / kRead + 1;
+    m.afterFill = [&] {
+        EXPECT_EQ(m.read(at + kSwitchSdAheadSectors, kRead), SwitchSdAheadRead::kQueued);
+    };
+    m.run();
+    EXPECT_EQ(m.completed, reads);
+    EXPECT_EQ(m.wrong + m.failed, 0u);
 }
 
 // A fill reads 256 KiB for a read that asked for 8: an error anywhere in it is not that read's. It goes to the card

@@ -160,18 +160,21 @@ inline SwitchSdAheadRead switchSdAheadRead(SwitchSdReadAhead &ahead, uint64_t at
     return SwitchSdAheadRead::kAlone;
 }
 
-// The fill's completion. `ops`: copyFill(), the buffer's first bytes into the read the fill was made from;
-// answerFill(copied), that read's completion; submitAlone() queues that read as it was asked. The read gets its bytes
-// before the buffer may answer anyone else: until ended() nothing but this touches the buffer.
+// The fill's completion. `ops`: takeFill(), the read the fill was made from, by value; copyFill(read), the buffer's
+// first bytes into it; answerFill(read, copied), its completion; submitAlone(read) queues it as it was asked.
+//
+// The read is taken, and gets its bytes, before ended(): until then nothing but this touches the buffer or the held
+// read, and from then on another thread's read may be answered from the one and replace the other with a new fill's.
 //
 // A fill that failed says nothing about its read, which asked for a thirty-second of it: the read goes to the card by
 // itself, and fails here only when the queue takes nothing more (stop, shutdown).
 template <typename Ops> inline void switchSdAheadFilled(SwitchSdReadAhead &ahead, bool ok, Ops &&ops)
 {
-    const bool copied = ok && ops.copyFill();
+    const auto read = ops.takeFill();
+    const bool copied = ok && ops.copyFill(read);
     ops.lock();
     ahead.ended(ok);
     ops.unlock();
-    if (copied || !ops.submitAlone())
-        ops.answerFill(copied);
+    if (copied || !ops.submitAlone(read))
+        ops.answerFill(read, copied);
 }

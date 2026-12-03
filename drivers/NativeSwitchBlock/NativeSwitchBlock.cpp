@@ -703,13 +703,14 @@ class NativeSwitchBlock : public IOService {
     switch_dma_buffer aheadMemory = {};
     SwitchSdReadAhead ahead;
 
-    struct {
+    struct AheadJob {
         IOMemoryDescriptor *buffer;
         IOStorageCompletion completion;
         uint64_t lba;
         uint32_t sectors;
         uint8_t klass;
-    } aheadJob = {};
+    };
+    AheadJob aheadJob = {};
 
     bool gapsOn = false;
     // The interrupt status the last controlCommand() ended with, for the discard and erase refusal lines.
@@ -1258,23 +1259,26 @@ void NativeSwitchBlock::aheadFilled(void *target, void *, IOReturn status, UInt6
             IOLockUnlock(self->queueLock);
         }
 
-        bool copyFill() const
+        AheadJob takeFill() const
         {
-            return stage(self->aheadJob.buffer, 0, self->aheadMemory.va, self->aheadJob.sectors * kSector, true);
+            return self->aheadJob;
+        }
+
+        bool copyFill(const AheadJob &job) const
+        {
+            return stage(job.buffer, 0, self->aheadMemory.va, job.sectors * kSector, true);
         }
 
         // The job's hold on the buffer becomes the queued request's.
-        bool submitAlone() const
+        bool submitAlone(const AheadJob &job) const
         {
-            const auto job = self->aheadJob;
             const Request spec = {nullptr, job.buffer, job.lba, job.sectors, job.klass,      false, false,
                                   false,   true,       false,   false,       job.completion, 0};
             return self->submit(spec) == kIOReturnSuccess;
         }
 
-        void answerFill(bool copied) const
+        void answerFill(const AheadJob &job, bool copied) const
         {
-            const auto job = self->aheadJob;
             job.buffer->release();
             if (job.completion.action)
                 job.completion.action(job.completion.target, job.completion.parameter,
