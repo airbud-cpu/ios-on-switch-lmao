@@ -72,6 +72,7 @@
 #include "SwitchTimedPresent.h"
 #if SWITCH_IPSW_KIND_24B119
 #include "SwitchRelbufInfo.h"
+#include "SwitchSwapStage.h"
 #endif
 #include "../SwitchSuspend/SwitchSleepSteps.h"
 #include "../TegraVIC/TegraVICConfig.h"
@@ -781,6 +782,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
 
     static IOReturn swapSubmitFilter(IOMobileFramebufferLegacy *fb, void *swap, IOUserClient *client, uint32_t *out)
     {
+        [[maybe_unused]] const SwitchSwapStage stage(switch_swap_stage::kSubmit);
         const auto original = reinterpret_cast<SwapSubmitFn>(originalLegacyVtable[kSwapSubmitSlot]);
         if (!swap)
             return original(fb, swap, client, out);
@@ -4103,6 +4105,7 @@ public:
     // NOLINTNEXTLINE(misc-no-recursion): kickSwapQueue's kicking flag stops re-entry; a nested kick only loops
     void kickSwapQueue() override
     {
+        [[maybe_unused]] const SwitchSwapStage stage(switch_swap_stage::kKick);
         if (primary)
             kickUnmaskFrameEnd();
         armVsync();
@@ -5707,6 +5710,7 @@ public:
 
     bool validateSwap(const OriginalLegacySwapRequest *request) override
     {
+        [[maybe_unused]] const SwitchSwapStage stage(switch_swap_stage::kValidate);
         // Qualified original request fields are packed; use memcpy for each access. r18-planes: every swap Core Animation
         // can build from the limits this display publishes is accepted (NativePlanes.h: a refused swap is sent again every
         // frame, the r6h freezes): the UI as one full-frame, untransformed BGRA surface with real original backing memory

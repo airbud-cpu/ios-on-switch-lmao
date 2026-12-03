@@ -488,6 +488,7 @@ bool queueAsyncPrepare(const OriginalLegacySwapRequest *request, OSObject *surfa
                        uint64_t stride, uint64_t allocation, uint32_t width, uint32_t height, bool directAllowed,
                        bool gpuCopyAllowed, bool bypass, uint64_t kickAt, bool hasPlaneChange)
 {
+    [[maybe_unused]] const SwitchSwapStage stage(switch_swap_stage::kAsyncPrepare);
     if (!asyncPresentReady() || !asyncPresent->pipeline.canQueuePrepare())
         return false;
     const int slotIndex = asyncPresent->pipeline.queuePrepare(request, kickAt, hasPlaneChange);
