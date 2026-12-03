@@ -50,6 +50,34 @@ class ImageTest(unittest.TestCase):
             with gzip.open(directory / '00000000001a2b3c', 'wb') as log:
                 log.write(b'3SLD' + os.urandom(600))
             (root / 'Switch').mkdir()
+        cards._histories.clear()
+
+    def verdict(self) -> list[str]:
+        with cards.mounted(self.volume, self.log, read_only=True) as root:
+            return [str(p) for p in events.kept(root)]
+
+    def age(self) -> None:
+        """Put the uuid file's change time out of reach of the volume's next modification, as on a card moved over."""
+        time.sleep(events.SYNC_WINDOW + 3)
+
+    def test_reading_changes_nothing_and_a_write_of_ours_keeps_the_history(self):
+        self.assertEqual(self.verdict(), ['.fseventsd/fseventsd-uuid'])
+        self.age()
+        self.assertEqual(self.verdict(), ['.fseventsd/fseventsd-uuid'])
+        cards._histories.clear()
+        with cards.mounted(self.volume, self.log) as root:
+            (root / 'Switch/deployed.json').write_text('{}')
+        self.assertEqual(self.verdict(), ['.fseventsd/fseventsd-uuid'])
+
+    def test_a_write_without_the_stamp_is_what_drops_it(self):
+        self.age()
+        with tempfile.TemporaryDirectory() as directory:
+            run(
+                'diskutil', 'mount', '-mountOptions', 'nobrowse,noatime,noowners', '-mountPoint', directory, self.volume
+            )
+            (Path(directory) / 'Switch/deployed.json').write_text('{}')
+            run('diskutil', 'unmount', self.volume)
+        self.assertEqual(self.verdict(), [])
 
     def names(self) -> list[str]:
         with cards.mounted(self.volume, self.log, read_only=True) as root:

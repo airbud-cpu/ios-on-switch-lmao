@@ -285,12 +285,18 @@ def _private(identifier: str, log: host.Log, mode: list[str], owners: bool) -> I
             disks.unmount(identifier, log)
 
 
+# identifier: the file-event histories (events.kept) that were valid when this run first mounted the volume.
+_histories: dict[str, list[Path]] = {}
+
+
 @contextlib.contextmanager
 def mounted(identifier: str, log: host.Log, read_only: bool = False, owners: bool = False) -> Iterator[Path]:
     """Mount a volume at a private mount point (MOUNT_OPTIONS); unmount what we mounted.
 
     The FAT is used where macOS already has it. An iPad volume macOS mounted by itself is taken back first
-    (_take_back).
+    (_take_back). A writable mount ends with the device's file-event histories as valid as this run found them
+    (events.py). An owners mount without root cannot read or stamp them, they are root's, so a mount without owners
+    does it before and after.
     """
     current = host.mount_point(identifier)
     if current:
@@ -304,17 +310,33 @@ def mounted(identifier: str, log: host.Log, read_only: bool = False, owners: boo
             return
         else:
             disks.unmount(identifier, log)
+    blind = owners and os.geteuid() != 0
+    if blind and not read_only and identifier not in _histories:
+        with _private(identifier, log, ['readOnly'], False) as directory:
+            _histories[identifier] = events.kept(directory)
     with _private(identifier, log, ['readOnly'] if read_only else [], owners) as directory:
+        if not blind:
+            _histories.setdefault(identifier, events.kept(directory))
         if owners and os.geteuid() == 0:
             host.run('diskutil', 'enableOwnership', directory, log=log)
-        yield directory
+        try:
+            yield directory
+        finally:
+            if not read_only and not blind:
+                events.stamp(directory, _histories[identifier])
+    if blind and not read_only and _histories[identifier]:
+        with _private(identifier, log, [], False) as directory:
+            events.stamp(directory, _histories[identifier])
 
 
 def _take_back(identifier: str, where: Path, info: dict, log: host.Log) -> None:
     """Unmount an iPad volume macOS mounted by itself without its fseventsd writing a log there.
 
-    The marker that silences it goes on before the unmount and comes off through a mount of ours.
+    The marker that silences it goes on before the unmount and comes off through a mount of ours, which is a write to
+    the volume, so the histories that were valid are stamped again.
     """
+    if info.get('WritableVolume'):
+        _histories.setdefault(identifier, events.kept(where))
     added = events.silence(where) if info.get('WritableVolume') else []
     log(
         f'{identifier}: macOS had mounted it at {where}; taken back, its file-event log '
@@ -324,6 +346,7 @@ def _take_back(identifier: str, where: Path, info: dict, log: host.Log) -> None:
     if added:
         with _private(identifier, log, [], False) as directory:
             events.restore(directory, added)
+            events.stamp(directory, _histories.get(identifier, []))
 
 
 def boot_entry_files(package: str | Path) -> dict[str, Path]:

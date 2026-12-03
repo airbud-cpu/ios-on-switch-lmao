@@ -260,7 +260,13 @@ class TakeBackTest(unittest.TestCase):
         self.uuid = self.volume / '.fseventsd/fseventsd-uuid'
         self.uuid.write_text('6F1D0B3C-0000-0000-0000-000000001234')
         (self.volume / '.fseventsd/00000000001a2b3c').write_bytes(b'the device wrote this')
+        (self.volume / 'db/fseventsd').mkdir(parents=True)
+        self.root_uuid = self.volume / 'db/fseventsd/fseventsd-uuid'
+        self.root_uuid.write_text('6F1D0B3C-0000-0000-0000-00000000ABCD')
+        self.changed = int(self.uuid.stat().st_ctime)
+        self.stamps = (self.uuid.stat().st_ctime_ns, self.root_uuid.stat().st_ctime_ns)
         self.logged = []
+        cards._histories.clear()
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -315,12 +321,62 @@ class TakeBackTest(unittest.TestCase):
         self.assertIn('macOS had mounted it at /Volumes/Data', self.logged[0])
         self.assertIn('silenced', self.logged[0])
 
+    def stamped(self) -> tuple[bool, bool]:
+        now = (self.uuid.stat().st_ctime_ns, self.root_uuid.stat().st_ctime_ns)
+        return now[0] > self.stamps[0], now[1] > self.stamps[1]
+
+    def modified(self, seconds_past: int) -> mock.Mock:
+        return mock.Mock(return_value=self.changed + seconds_past)
+
+    def test_valid_histories_are_stamped_after_a_writable_mount_both_of_them(self):
+        self.session(automounted=False, last_modified=self.modified(cards.events.SYNC_WINDOW - 2))
+        self.assertEqual(self.stamped(), (True, True))
+        self.assertEqual(self.uuid.read_text(), '6F1D0B3C-0000-0000-0000-000000001234')
+        self.assertEqual(
+            [str(p) for p in cards.events.UUID_FILES], ['.fseventsd/fseventsd-uuid', 'db/fseventsd/fseventsd-uuid']
+        )
+
+    def test_a_history_the_device_would_drop_is_left_to_it(self):
+        self.session(automounted=False, last_modified=self.modified(cards.events.SYNC_WINDOW + 2))
+        self.assertEqual(self.stamped(), (False, False))
+
+    def test_a_read_only_mount_stamps_nothing_and_a_fat_has_no_history(self):
+        self.session(automounted=False, read_only=True, last_modified=self.modified(0))
+        self.assertEqual(self.stamped(), (False, False))
+        cards._histories.clear()
+        self.session(automounted=False, last_modified=mock.Mock(return_value=None))
+        self.assertEqual(self.stamped(), (False, False))
+
+    def test_the_verdict_is_the_one_from_before_this_runs_first_write(self):
+        self.session(automounted=False, last_modified=self.modified(0))
+        first = (self.uuid.stat().st_ctime_ns, self.root_uuid.stat().st_ctime_ns)
+        self.session(automounted=False, last_modified=self.modified(cards.events.SYNC_WINDOW + 500))
+        self.assertGreater(self.uuid.stat().st_ctime_ns, first[0])
+
+    def test_an_owners_mount_without_root_is_judged_and_stamped_through_mounts_without_owners(self):
+        with mock.patch.object(cards.os, 'geteuid', return_value=501):
+            calls = self.session(automounted=False, owners=True, last_modified=self.modified(0))
+        mounts = [c[2:-3] for c in calls if c[:2] == ['diskutil', 'mount']]
+        self.assertEqual(
+            mounts,
+            [
+                ['readOnly', '-mountOptions', 'nobrowse,noatime,noowners'],
+                ['-mountOptions', 'nobrowse,noatime,owners'],
+                ['-mountOptions', 'nobrowse,noatime,noowners'],
+            ],
+        )
+        self.assertEqual(self.stamped(), (True, True))
+
+    def test_a_taken_back_volume_is_stamped_after_the_marker_comes_off(self):
+        self.session(automounted=True, read_only=True, last_modified=self.modified(0))
+        self.assertEqual(self.stamped(), (True, True))
+
     def test_a_volume_with_no_log_directory_gets_none(self):
         shutil.rmtree(self.volume / '.fseventsd')
         added = cards.events.silence(self.volume)
         self.assertEqual([str(p) for p in added], ['.fseventsd/no_log', '.fseventsd'])
         cards.events.restore(self.volume, added)
-        self.assertEqual(list(self.volume.iterdir()), [])
+        self.assertEqual([p.name for p in self.volume.iterdir()], ['db'])
 
 
 if __name__ == '__main__':
