@@ -483,6 +483,58 @@ device_test(
     ),
 ]]
 
+# resource_set.h while another thread registers the set (resource_set_join_test.cpp), plain and thread-sanitized: an add
+# waits for no one and every job names it until the owner's one last round; a free, a remove and a member's left() of
+# what joined; a promotion waits on the owner's lock
+[host_test(
+    name = "resource_set_join" + suffix + "_test",
+    srcs = [
+        "kernel_model.h",
+        "resource_set_join_test.cpp",
+        "//drivers/TegraGM20B:TegraGM20BABI.h",
+        "//drivers/TegraGM20B:TegraGM20BCompilerABI.h",
+        "//drivers/TegraGM20B:TegraGM20BClockABI.h",
+        "//drivers/TegraGM20B:TegraGM20BFencePageABI.h",
+        "//drivers/TegraGM20B:TegraGM20BJobABI.h",
+        "//drivers/TegraGM20B:TegraGM20BLayout.h",
+        "//drivers/TegraGM20B:TegraGM20BSchedABI.h",
+        "//drivers/TegraGM20B:TegraGM20BVolatileABI.h",
+        "//drivers/TegraGM20BMetal:batch.h",
+        "//drivers/TegraGM20BMetal:control_memory.h",
+        "//drivers/TegraGM20BMetal:cpu_completion.h",
+        "//drivers/TegraGM20BMetal:encode_profile.h",
+        "//drivers/TegraGM20BMetal:follow.h",
+        "//drivers/TegraGM20BMetal:kernel.cpp",
+        "//drivers/TegraGM20BMetal:kernel.h",
+        "//drivers/TegraGM20BMetal:lock.h",
+        "//drivers/TegraGM20BMetal:kernel_job.cpp",
+        "//drivers/TegraGM20BMetal:resource_set.cpp",
+        "//drivers/TegraGM20BMetal:resource_set.h",
+        "//drivers/TegraGM20BMetal:shared_events.cpp",
+        "//drivers/TegraGM20BMetal:shared_events.h",
+        "//drivers/TegraGM20BMetal:surfaces.h",
+    ],
+    copts = ["-Idrivers/TegraGM20B"] + tsan,
+    cxx_std = "c++17",
+    env = {"TSAN_OPTIONS": "halt_on_error=1"},
+    linkopts = [
+        "-framework",
+        "IOKit",
+        "-framework",
+        "CoreFoundation",
+    ] + tsan,
+    sanitize = not tsan,
+) for suffix, tsan in [
+    (
+        "",
+        [],
+    ),
+    (
+        "_tsan",
+        ["-fsanitize=thread"],
+    ),
+]]
+
 # gm20b::Device itself over the kernel model (device_harness.h): a kill fails what it took and the next command buffer
 # gets a new channel, a reopen the kernel refuses, rings outgrown before a kill freed once the channel is made again (its
 # slot's fence behind their seqnos), and an event job checked against a channel the kill replaced ordered again
@@ -1337,6 +1389,15 @@ host_test(
 ]]
 
 host_test(
+    name = "recent_peak_test",
+    srcs = [
+        "recent_peak_test.cpp",
+        "//drivers/TegraGM20BMetal:recent_peak.h",
+    ],
+    cxx_std = "c++17",
+)
+
+host_test(
     name = "take_pool_test",
     srcs = [
         "take_pool_test.cpp",
@@ -1972,6 +2033,13 @@ host_test(
         "//drivers/TegraGM20BMetal:TegraGM20BMetalSplitPlan.h",
         "//drivers/TegraGM20BMetal:TegraGM20BMetalStandIns.h",
     ],
+)
+
+# Every wait with no owner the kernel can see in the plugin, listed with its reason (frame_waits_source_test.cpp)
+host_test(
+    name = "frame_waits_source_test",
+    srcs = ["frame_waits_source_test.cpp"],
+    data = ["//drivers/TegraGM20BMetal:plugin_sources"],
 )
 
 host_test(
@@ -3801,6 +3869,17 @@ device_test(
     ],
 )
 
+# The render thread's allocation and command buffer while the pool's grower or the compressed-memory thread is held in its
+# resource set registration (device_set_registration_test.cpp)
+device_test(
+    name = "device_set_registration_test",
+    srcs = [
+        "device_private_comp.h",
+        "device_set_registration_test.cpp",
+        "//drivers/TegraGM20BMetal:surface_image.cpp",
+    ],
+)
+
 # A private target made plain for want of compressed memory moves onto it once some is made (private_comp.h
 # Device::compressedFromPlain)
 # A state's written colour targets are the ones its key names, whatever SET_CT_WRITE the pack's baseline leaves the others
@@ -5475,6 +5554,19 @@ host_library(
     sanitize = False,
     visibility = ["//drivers/TegraGM20BMetal/test/eq:__pkg__"],
     deps = METAL_HOST_DEPS + ["//kits/SwitchGM20BEmit:emit_ndebug"],
+)
+
+# A frame that allocates while the setBytes grow is held inside its resource set registration completes without it
+# (facade_set_registration_test.cpp)
+facade_test(
+    name = "facade_set_registration_test",
+    srcs = ["facade_set_registration_test.cpp"],
+)
+
+# The setBytes pool: a command buffer takes a chunk that holds what its kind needs (facade_bytes_pool_test.cpp)
+facade_test(
+    name = "facade_bytes_pool_test",
+    srcs = ["facade_bytes_pool_test.cpp"],
 )
 
 # What opening the device, a first state, six icons and the release a daemon's going-clean warning runs cost a small

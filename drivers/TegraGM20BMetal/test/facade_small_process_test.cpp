@@ -16,6 +16,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <fstream>
+#include <memory>
 #include <mutex>
 
 namespace {
@@ -35,7 +36,7 @@ struct Stage {
     std::string name;
     uint64_t control = 0, chunks = 0, imports = 0, mallocBytes = 0, footprint = 0, mapped = 0, kept = 0;
     gm20b::Device::Held held;
-    uint64_t backings = 0, backingBytes = 0;
+    uint64_t backings = 0, backingBytes = 0, compressed = 0;
     uint32_t controlCount = 0, chunkCount = 0, importCount = 0, threads = 0, calls = 0, channels = 0;
     std::map<std::string, int64_t> dirty;
 };
@@ -88,6 +89,7 @@ Stage sample(const char *name)
         s.mapped = gRM->raw->controlMappedBytes() + s.held.chunks + s.held.writeCombined;
         s.kept = s.held.kept;
         s.backings = gRM->raw->stats.backings.load();
+        s.compressed = gRM->raw->stats.compHeldBytes.load();
         s.backingBytes = gRM->raw->stats.backingBytes.load();
     }
     return s;
@@ -199,8 +201,65 @@ void drawIntoSurfaces(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLRen
     CFRelease(next);
 }
 
+// The setBytes pool's grows begun and ended (gm20bBytesGrowProbe), to sample a release's result once every grow begun
+// before it has ended: one stamped before the release gives back what it made after it, as the kernel would see it
+struct Grows {
+    std::mutex lock;
+    std::condition_variable changed;
+    int begun = 0, ended = 0;
+};
+
+Grows &grows()
+{
+    static Grows *g = new Grows;
+    return *g;
+}
+
+void countGrows(SwitchMetalGrowStage stage)
+{
+    Grows &g = grows();
+    std::lock_guard<std::mutex> l(g.lock);
+    g.begun += stage == SwitchMetalGrowStage::Begins;
+    g.ended += stage == SwitchMetalGrowStage::Ends;
+    g.changed.notify_all();
+}
+
+void growsEnded()
+{
+    Grows &g = grows();
+    std::unique_lock<std::mutex> l(g.lock);
+    EXPECT_TRUE(g.changed.wait_for(l, std::chrono::seconds(10), [&] {
+        return g.ended == g.begun;
+    })) << "a setBytes grow did not end";
+}
+
+// Every command buffer of `queue` committed so far has finished its completion, its setBytes chunks back in the pool
+// included: a queue's completions run in order, so an empty command buffer's completed handler runs after them
+void completionsDone(id<MTLCommandQueue> queue)
+{
+    struct Done {
+        std::mutex lock;
+        std::condition_variable changed;
+        bool ran = false;
+    };
+
+    auto done = std::make_shared<Done>();
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+        std::lock_guard<std::mutex> l(done->lock);
+        done->ran = true;
+        done->changed.notify_all();
+    }];
+    [cb commit];
+    std::unique_lock<std::mutex> l(done->lock);
+    EXPECT_TRUE(done->changed.wait_for(l, std::chrono::seconds(10), [&] {
+        return done->ran;
+    })) << "the queue's completions did not finish";
+}
+
 Stages measure()
 {
+    gm20bBytesGrowProbe.store(countGrows, std::memory_order_release);
     kernel_model::arriving.store(
         +[](uint32_t method, const void *) -> int {
             if (method < calls().size())
@@ -232,13 +291,17 @@ Stages measure()
             EXPECT_EQ(drawIcon(device, queue, state, readback).status, MTLCommandBufferStatusCompleted);
         st.drawn = sample("six icons");
     }
+    completionsDone(queue);
     gRawRelease.release(GpuMemoryRelease::Pressure::Critical);
+    growsEnded();
     st.released = sample("given back");
     @autoreleasepool {
         id<MTLBuffer> readback = [device newBufferWithLength:kIcon * kIcon * 4 options:MTLResourceStorageModeShared];
         drawIntoSurfaces(device, queue, state, readback);
     }
+    completionsDone(queue);
     gRawRelease.release(GpuMemoryRelease::Pressure::Critical);
+    growsEnded();
     st.surfaces = sample("surface icons");
     for (const Stage *s : {&st.opened, &st.stated, &st.drawn, &st.released, &st.surfaces})
         note(line(st.base, *s));
@@ -251,8 +314,13 @@ Stages measure()
     EXPECT_EQ(st.released.chunks, 0u);
     EXPECT_EQ(st.released.kept, 0u);
     EXPECT_EQ(st.surfaces.kept, 0u);
+    // the release gives back every pass backing no open command buffer holds, and with it the chunk it kept
+    EXPECT_EQ(st.surfaces.backings, 0u) << "a pass backing outlives the release";
+    EXPECT_EQ(st.surfaces.held.chunks, 0u) << "a chunk outlives the release";
+    EXPECT_EQ(st.surfaces.compressed, 0u) << "compressed memory outlives the release";
     EXPECT_LE(int64_t(st.released.mallocBytes) - int64_t(st.base.mallocBytes), int64_t(768) << 10);
     kernel_model::arriving.store(nullptr, std::memory_order_release);
+    gm20bBytesGrowProbe.store(nullptr, std::memory_order_release);
     return st;
 }
 
@@ -358,6 +426,88 @@ void releaseNotOvertaken(SwitchMetalGrowStage holdAt)
         << "the rings and tables alone stay mapped after the release";
 }
 
+// An icon encoded and not committed: its setBytes take a chunk now, which goes back to the pool at its completion
+id<MTLCommandBuffer> encodeIcon(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLRenderPipelineState> state)
+{
+    MTLTextureDescriptor *td =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:kFormat width:kIcon height:kIcon mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageRenderTarget;
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = [device newTextureWithDescriptor:td];
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass];
+    [e setRenderPipelineState:state];
+    const float vertices[12] = {-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1};
+    [e setVertexBytes:vertices length:sizeof vertices atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e endEncoding];
+    return cb;
+}
+
+uint64_t bytesChunksKept()
+{
+    NSDictionary *stats = ((NSDictionary * (*)(id, SEL)) objc_msgSend)(NSClassFromString(@"SwitchMetalCommandBuffer"),
+                                                                       sel_registerName("switchMetalBytesChunkStats"));
+    return [stats[@"kept"] unsignedLongLongValue];
+}
+
+// A grow a release overtook gives back the one chunk it made, not what came back to the pool after the release: three
+// command buffers that complete between the release and the grow's publish leave their chunks in the pool
+void whatCameBackAfterTheReleaseStays()
+{
+    const std::string metallib = writeMetallib();
+    id<MTLDevice> device = open(writePack(packKey(kFormat)));
+    ASSERT_NE(device, nil);
+    NSError *error = nil;
+    id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@(metallib.c_str())] error:&error];
+    id<MTLRenderPipelineState> state =
+        library ? [device newRenderPipelineStateWithDescriptor:descriptor(library, kFormat) error:&error] : nil;
+    ASSERT_NE(state, nil);
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    Overtaking &o = overtaking();
+    o.holdAt = SwitchMetalGrowStage::Made;
+    gm20bBytesGrowProbe.store(holdTheGrowUntilTheRelease, std::memory_order_release);
+    @autoreleasepool {
+        id<MTLBuffer> readback = [device newBufferWithLength:kIcon * kIcon * 4 options:MTLResourceStorageModeShared];
+        for (int i = 0; i < 6; i++)
+            EXPECT_EQ(drawIcon(device, queue, state, readback).status, MTLCommandBufferStatusCompleted);
+    }
+    {
+        std::unique_lock<std::mutex> l(o.lock);
+        ASSERT_TRUE(o.changed.wait_for(l, kBound, [&] {
+            return o.held > 0;
+        })) << "no grow of the setBytes pool reached the stage held: the icons asked for none";
+    }
+    gRawRelease.release(GpuMemoryRelease::Pressure::Critical);
+    ASSERT_EQ(bytesChunksKept(), 0u) << "a client's critical release keeps no setBytes chunk";
+    constexpr uint64_t kTogether = 3;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cbs[kTogether];
+        for (uint64_t i = 0; i < kTogether; i++)
+            cbs[i] = encodeIcon(device, queue, state);
+        for (id<MTLCommandBuffer> cb : cbs)
+            [cb commit];
+        for (id<MTLCommandBuffer> cb : cbs) {
+            [cb waitUntilCompleted];
+            EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted);
+        }
+    }
+    ASSERT_EQ(bytesChunksKept(), kTogether) << "the command buffers after the release gave their chunks back";
+    {
+        std::unique_lock<std::mutex> l(o.lock);
+        o.released = true;
+        o.changed.notify_all();
+        ASSERT_TRUE(o.changed.wait_for(l, kBound, [&] {
+            return o.ended == o.begun;
+        })) << "the held grow did not end";
+    }
+    gm20bBytesGrowProbe.store(nullptr, std::memory_order_release);
+    EXPECT_EQ(bytesChunksKept(), kTogether) << "the overtaken grow took back more than the one chunk it made";
+}
+
 }  // namespace
 
 TEST(GM20BFacadeSmallProcess, AGrowAskedBeforeAReleaseAndBegunAfterItMakesNothing)
@@ -372,6 +522,11 @@ TEST(GM20BFacadeSmallProcess, AChunkMadeAsAReleaseRunsIsGivenBackAfterIt)
     switch_ios::test::ExpectPassesInFreshProcess([] {
         releaseNotOvertaken(SwitchMetalGrowStage::Made);
     });
+}
+
+TEST(GM20BFacadeSmallProcess, WhatCameBackAfterAReleaseStaysWhenTheOvertakenGrowGivesBack)
+{
+    switch_ios::test::ExpectPassesInFreshProcess(whatCameBackAfterTheReleaseStays);
 }
 
 TEST(GM20BFacadeSmallProcess, TheLastTextureOverALetGoSurfaceTakesItsImportWithIt)

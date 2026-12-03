@@ -406,6 +406,12 @@ Device::Trimmed Device::trim(bool dropKept)
         retireScrubs(&deferred);
         if (dropKept)
             trimmed = dropKeptImports(deferred);
+        // before the chunks are looked at, so the chunks the backings and spares held go back with them. The render
+        // server gives back only compressed memory made ahead that no backing holds: its backings are the screen's
+        if (dropKept && role_ == Role::Client)
+            trimBackings(deferred, true);
+        else if (dropKept)
+            compTrim(UINT64_MAX, deferred);
         std::vector<Bo> nativeBos;
         reapNativeSurfaces(nativeBos);
         for (const Bo &bo : nativeBos)

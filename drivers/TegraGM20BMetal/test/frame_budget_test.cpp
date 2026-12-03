@@ -334,9 +334,18 @@ struct Cost {
     uint64_t worker = UINT64_MAX, housekeeping = UINT64_MAX;
     uint64_t calls[kCallers][kMethods] = {};
     uint64_t fewestJobs = UINT64_MAX;  // the worker's jobs in the round and process that made fewest
+    // other threads' chunk calls (allocation, map, bind, resource set) in the round and process that made fewest
+    uint64_t fewestOtherChunkCalls = UINT64_MAX;
 };
 
 // `housekeepingTid`: the thread that makes compressed memory and trims what went idle (comp.cpp), 0 before it exists
+// The calls that make a chunk: its allocation, CPU mapping, bind and the resource set made again
+bool chunkCall(size_t method)
+{
+    return method == TegraGM20BMethodBoAlloc || method == TegraGM20BMethodMap || method == TegraGM20BMethodVmBind ||
+           method == TegraGM20BMethodResourceSetCreate;
+}
+
 Cost frame(const Shape &shape, uint32_t number, uint64_t workerTid, uint64_t housekeepingTid = 0)
 {
     const Opened &o = opened();
@@ -373,11 +382,15 @@ Cost frame(const Shape &shape, uint32_t number, uint64_t workerTid, uint64_t hou
         if (housekeepingTid)
             c.housekeeping = threadInstructions(housekeepingTid) - housekeeping0;
         if (worker0 != UINT64_MAX && worker1 != UINT64_MAX)
-            c.worker = worker1 - worker0 - std::min(worker1 - worker0, k.modelOthers.load());
+            c.worker = worker1 - worker0 - std::min(worker1 - worker0, k.modelWorker.load());
         for (int who = 0; who < kCallers; who++)
             for (size_t i = 0; i < kMethods; i++)
                 c.calls[who][i] = k.calls[size_t(who)][i];
         c.fewestJobs = c.calls[CallerWorker][TegraGM20BMethodSubmitJob];
+        c.fewestOtherChunkCalls = 0;
+        for (size_t i = 0; i < kMethods; i++)
+            if (chunkCall(i))
+                c.fewestOtherChunkCalls += c.calls[CallerOther][i];
     }
     return c;
 }
@@ -387,7 +400,7 @@ constexpr int kWarm = 8, kRounds = 24;
 // a pass and a draw more cost it is printed only: the difference of two frames' counts moves with how much of each
 // the worker encoded before its commit.
 constexpr double kWorkerLightFrame[kBuilds] = {820000, 720000, 690000},
-                 kWorkerGlassPass[kBuilds] = {32500, 28500, 28500};
+                 kWorkerGlassPass[kBuilds] = {31000, 28500, 27500};
 
 // Which kernel calls a frame makes is a count, not a cost: the most of each kind by each caller. How many jobs the
 // worker cuts a frame into is a cost: it splits a committed range at the commit's turn where it had encoded ahead, more
@@ -398,6 +411,7 @@ void keepMostCalls(Cost &best, const Cost &c)
         for (size_t i = 0; i < kMethods; i++)
             best.calls[who][i] = std::max(best.calls[who][i], c.calls[who][i]);
     best.fewestJobs = std::min(best.fewestJobs, c.fewestJobs);
+    best.fewestOtherChunkCalls = std::min(best.fewestOtherChunkCalls, c.fewestOtherChunkCalls);
 }
 
 // The cheapest of the measured rounds, each step and thread on its own: a busy host only ever adds. Kernel calls are a
@@ -504,7 +518,8 @@ void keepCheaper(Cost &best, const Cost &c)
 // - from the submit worker its one writer promise and its jobs, and nothing else; two jobs in the frame that made fewest;
 // - from any other thread at most one chunk made ahead (its allocation, CPU mapping, bind and the resource set made
 //   again): the setBytes pool's grow, one in flight at a time, which a completion that left the pool at one chunk asks
-//   for and which lands in a measured frame about 1 frame in 1,700 on a busy host (and did at 846a18d80 too);
+//   for and which lands in a measured frame about 1 frame in 1,700 on a busy host (and did at 846a18d80 too); and
+//   none at all in the frame that made fewest, so a chunk made and given back every frame cannot pass;
 // - the memory release's queue is not the frame's: the host's memory pressure runs it. Its calls are printed only.
 void expectFrameCalls(const Cost &c, const char *frame)
 {
@@ -516,11 +531,9 @@ void expectFrameCalls(const Cost &c, const char *frame)
                 << frame << ": the worker's method " << i;
     }
     EXPECT_LE(c.fewestJobs, 2u) << frame << ": the worker's jobs in its fewest frame";
-    for (size_t i = 0; i < kMethods; i++) {
-        const bool chunk = i == TegraGM20BMethodBoAlloc || i == TegraGM20BMethodMap || i == TegraGM20BMethodVmBind ||
-                           i == TegraGM20BMethodResourceSetCreate;
-        EXPECT_LE(c.calls[CallerOther][i], chunk ? 1u : 0u) << frame << ": another thread's method " << i;
-    }
+    for (size_t i = 0; i < kMethods; i++)
+        EXPECT_LE(c.calls[CallerOther][i], chunkCall(i) ? 1u : 0u) << frame << ": another thread's method " << i;
+    EXPECT_EQ(c.fewestOtherChunkCalls, 0u) << frame << ": another thread made a chunk in every frame";
 }
 
 struct FrameCosts {

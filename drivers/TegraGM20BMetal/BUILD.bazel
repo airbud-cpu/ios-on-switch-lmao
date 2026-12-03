@@ -46,6 +46,18 @@ filegroup(
     ],
 )
 
+# The plugin's own units and headers, read as text by test/frame_waits_source_test.cpp
+filegroup(
+    name = "plugin_sources",
+    srcs = glob([
+        "*.cpp",
+        "*.mm",
+        "*.h",
+        "plugin/*.h",
+    ]),
+    visibility = ["//drivers/TegraGM20BMetal/test:__pkg__"],
+)
+
 # The plugin's own headers, which the plugin's units, the compiler daemon's and the runtime's include by name
 filegroup(
     name = "plugin_headers",

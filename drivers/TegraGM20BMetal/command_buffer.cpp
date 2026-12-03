@@ -138,6 +138,9 @@ CommandBuffer *Device::begin()
         freeMovedPlain();
     growRing(push_, kSizes[0].push);
     growRing(upload_, kSizes[0].upload);
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+    rawOpened();
+#endif
     CommandBuffer &cb = cb_;
     cb.dev_ = this;
     cb.segments_.clear();
@@ -885,6 +888,9 @@ bool CommandBuffer::commit(uint32_t &seqno)
         k.usedNs.store(now, std::memory_order_relaxed);
     }
     d.commitCount_.store(d.commitCount_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+    d.rawClosing();
+#endif
     d.closedCount_.store(d.closedCount_.load(std::memory_order_relaxed) + 1, std::memory_order_release);
     for (const auto &[id, gen] : cbCrossSeen_) {
         uint64_t &seen = d.arenaCrossSeen_[id];
@@ -1030,6 +1036,9 @@ void CommandBuffer::abandon()
     releaseNativeReads();
     Device &d = *dev_;
     d.scrubsReturned(*this);
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+    d.rawClosing();
+#endif
     d.closedCount_.store(d.closedCount_.load(std::memory_order_relaxed) + 1, std::memory_order_release);
     d.overflowing_ = false;
     d.wouldBlock_ = false;
@@ -1072,5 +1081,25 @@ void CommandBuffer::abandon()
         computeHeaderUpdated_ = false;
     }
 }
+
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+void Device::rawOpened()
+{
+    if (closedAtBegin_ != kNotOpen) {
+        os_log_fault(gm20b::log(), "SwitchMetal: a raw command buffer begun while another is open");
+        abort();
+    }
+    closedAtBegin_ = closedCount_.load(std::memory_order_relaxed);
+}
+
+void Device::rawClosing()
+{
+    if (closedAtBegin_ != closedCount_.load(std::memory_order_relaxed)) {
+        os_log_fault(gm20b::log(), "SwitchMetal: command buffers closed while a raw one was open");
+        abort();
+    }
+    closedAtBegin_ = kNotOpen;
+}
+#endif
 
 }  // namespace gm20b

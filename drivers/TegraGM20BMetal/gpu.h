@@ -2427,6 +2427,14 @@ private:
     std::atomic<uint64_t> commitCount_{0};
     uint64_t begun_ = 0;                    // CommandBuffer::serial's source: Device::begin's, on the submit worker
     std::atomic<uint64_t> closedCount_{0};  // command buffers committed or abandoned
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+    // closedCount_ when cb_ was begun, kNotOpen while none is: a release frees a backing once closedCount_ passes the
+    // stamp an open command buffer put on it (comp.h backingIdle), so only that command buffer's own close may move it
+    static constexpr uint64_t kNotOpen = UINT64_MAX;
+    uint64_t closedAtBegin_ = kNotOpen;
+    void rawOpened();
+    void rawClosing();
+#endif
 
     // A pass's backing texture (Device::backing) is its Backing's first member
     static Backing &backingOf(Texture &t)
@@ -2542,7 +2550,10 @@ private:
     // changed since (backingEpoch_); nullptr: ask backing() under lock_. The encoding thread's alone.
     Texture *lastBacking(const Texture &memoryless, uint32_t tag = 0, bool blockLinear = false, bool compression = true,
                          bool copied = false);
-    void trimBackings(DeferredFrees &deferred);
+    // `releasing`: a client's release (memory pressure, the background, going clean) gives back every backing no open
+    // command buffer holds and the GPU finished with, every ready compressed buffer and every idle compressed chunk,
+    // whatever their age; the spare chunks are trim's to park
+    void trimBackings(DeferredFrees &deferred, bool releasing = false);
 
     // Compressed backings (comp.cpp), lock_ held: the compressible kind a backing of this shape takes (0: none or
     // compression off); a backing on compressed memory made off this thread, or nullptr after asking compThread_ for some

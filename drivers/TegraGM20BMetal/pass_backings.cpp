@@ -324,18 +324,21 @@ void Device::reclaimIdleNow()
 // one (a compressed backing, or one on larger memory of its tag, replaced it) as soon as its last use completed, as no pass
 // takes it again; one on compressed or shared plain memory after 10 s unused too, also while the process commits nothing
 // (comp.h backingStale; the compressed-memory thread trims then).
-void Device::trimBackings(DeferredFrees &deferred)
+void Device::trimBackings(DeferredFrees &deferred, bool releasing)
 {
     // the counts before the backings' stamps: a commit stores its stamps before it moves them
     const uint64_t committed = commits(), closedNow = closedCount_.load(std::memory_order_acquire);
-    uint64_t now = compClock();
+    uint64_t now = releasing ? UINT64_MAX : compClock();
 #if SWITCH_METAL_DIAGNOSTICS
-    now += std::exchange(reclaimAhead_, 0);
+    if (!releasing)
+        now += std::exchange(reclaimAhead_, 0);
 #endif
     const auto stale = [&](const Backing *b) {
-        return backingStale(committed, b->lastCommit.load(std::memory_order_seq_cst), closedNow,
-                            b->lastClosed.load(std::memory_order_seq_cst), now,
-                            b->usedNs.load(std::memory_order_relaxed), b->retired, b->comp || b->plain) &&
+        const uint64_t lastClosed = b->lastClosed.load(std::memory_order_seq_cst);
+        return (releasing
+                    ? backingIdle(closedNow, lastClosed)
+                    : backingStale(committed, b->lastCommit.load(std::memory_order_seq_cst), closedNow, lastClosed, now,
+                                   b->usedNs.load(std::memory_order_relaxed), b->retired, b->comp || b->plain)) &&
                (!b->submitted.load(std::memory_order_relaxed) || done(b->lastUse.load(std::memory_order_relaxed)));
     };
     const size_t ready = comp_.ready.size();
