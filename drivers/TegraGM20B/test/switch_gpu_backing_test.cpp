@@ -1400,3 +1400,32 @@ TEST_F(Backing, ARepeatSnapshotTakesNoNewLeaseAndTheLeaseGoesWithItsBacking)
 	} while (retirement_scheduled);
 	EXPECT_EQ(ioLive<switch_gpu_cpu_lease>(), leasesBefore) << "a lease outlived its backing";
 }
+
+// The display's own order: a warm slot snapshots its surface while it still holds the previous frame's lease, then
+// releases that one. Two leases are made once; after that they take turns.
+TEST_F(Backing, ASnapshotTakenWhileThePreviousFrameIsHeldMakesTwoLeasesOnly)
+{
+	struct Allocations {
+		~Allocations()
+		{
+			failAllocation() = false;
+		}
+	} allocations;
+	auto *allocation = backing();
+	switch_gpu_backing_token producer = {};
+	switch_gpu_cpu_lease *shown = nullptr, *next = nullptr;
+	ASSERT_EQ(switch_gpu_backing_snapshot_read(allocation, &producer, &shown), 0);
+	ASSERT_EQ(switch_gpu_backing_snapshot_read(allocation, &producer, &next), 0);
+	ASSERT_EQ(switch_gpu_backing_cpu_release_owned(&shown, 0), 0);
+	shown = next;
+	failAllocation() = true;
+	for (int frame = 0; frame < 3; ++frame) {
+		ASSERT_EQ(switch_gpu_backing_snapshot_read(allocation, &producer, &next), 0)
+			<< "frame " << frame << " allocated its lease";
+		ASSERT_EQ(switch_gpu_backing_cpu_release_owned(&shown, 0), 0);
+		shown = next;
+	}
+	failAllocation() = false;
+	ASSERT_EQ(switch_gpu_backing_cpu_release_owned(&shown, 0), 0);
+	switch_gpu_backing_release(allocation);
+}
