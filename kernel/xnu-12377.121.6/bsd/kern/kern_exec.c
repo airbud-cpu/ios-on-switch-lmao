@@ -6968,10 +6968,10 @@ switch_bootstrap_environment(struct image_params *imgp, int pointer_size)
 /*
  * Core Animation's compute paths over imageblocks are its to take (switch_ui_scale_sites_24B119.h, QuartzCore), and
  * each is held off by Apple's own switch for it until it runs here:
- * - the blur chain (CA_DISABLE_COMPUTE_BLUR): it also runs into extended-range surfaces, and the translator has no
- *   imageblock slice write into one, so those kernels are refused and their command buffers fail;
- * - the variable blur's mips (CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR): the pyramid takes its context's destination
- *   format, and in an extended-range context its two kernels meet the same missing write;
+ * - the blur chain (CA_DISABLE_COMPUTE_BLUR): it also runs into extended-range surfaces, which no device has yet
+ *   seen its kernels store or the pack hold their lines for;
+ * - the variable blur's mips (CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR): its kernels store each level of their pyramid
+ *   through a texture header of that level alone, which no device has yet seen a kernel store through;
  * - the backdrop capture (CA_DISABLE_BACKDROP_COMPUTE): its kernel is one function specialised by a layer state's
  *   function constants as a fragment state is, and nothing makes those states for the pack.
  * drivers/TegraGM20BMetal/test/compiler_ca_compute_test.cpp holds each fact: a switch goes when its test says so.
