@@ -706,7 +706,9 @@ class NativeSwitchBlock : public IOService {
     struct {
         IOMemoryDescriptor *buffer;
         IOStorageCompletion completion;
+        uint64_t lba;
         uint32_t sectors;
+        uint8_t klass;
     } aheadJob = {};
 
     bool gapsOn = false;
@@ -1164,74 +1166,117 @@ IOReturn NativeSwitchBlockDevice::doAsyncReadWrite(IOMemoryDescriptor *buffer, U
     return kIOReturnSuccess;
 }
 
-// A small read of the files partition, answered from the read-ahead buffer or queued as the buffer's next fill
-// (SwitchSdReadAhead.h). False: the caller queues it as it is. The copy runs under queueLock, which is what keeps a new
-// fill from starting over the bytes being copied; the completion runs outside it, since it may send the next read.
+// A small read of the files partition: answered from the read-ahead buffer, queued as the buffer's next fill, or
+// (false) left for the caller to queue as it is. SwitchSdReadAhead.h has the rules.
 bool NativeSwitchBlock::readFilesAhead(IOMemoryDescriptor *buffer, uint64_t lba, uint32_t sectors, uint8_t klass,
                                        const IOStorageCompletion &completion)
 {
-    if (!aheadMemory.va || sectors > kSwitchSdAheadMaxRead)
-        return false;
-    IOLockLock(queueLock);
-    if (shutdownDone || !filesPresent()) {
-        IOLockUnlock(queueLock);
-        return false;
-    }
-    const uint64_t writes = filesWrites.submitted;
-    if (ahead.holds(lba, sectors, writes)) {
-        const bool copied = stage(buffer, 0, aheadMemory.va + (lba - ahead.lba) * kSector, sectors * kSector, true);
-        (void)ahead.note(lba, sectors, filesWindow.first + filesWindow.count);
+    struct Ops {
+        NativeSwitchBlock *self;
+        IOMemoryDescriptor *buffer;
+        uint64_t lba;
+        uint32_t sectors;
+        uint8_t klass;
+        const IOStorageCompletion &completion;
+
+        void lock() const
+        {
+            IOLockLock(self->queueLock);
+        }
+
+        void unlock() const
+        {
+            IOLockUnlock(self->queueLock);
+        }
+
+        bool usable() const
+        {
+            return self->aheadMemory.va && !self->shutdownDone && self->filesPresent();
+        }
+
+        bool copyOut(uint64_t from, uint32_t bytes) const
+        {
+            return stage(buffer, 0, self->aheadMemory.va + from, bytes, true);
+        }
+
+        void answered(bool copied) const
+        {
 #if SWITCH_SD_STATS
-        ++stats.aheadHits;
+            __atomic_fetch_add(&self->stats.aheadHits, 1, __ATOMIC_RELAXED);
 #endif
-        IOLockUnlock(queueLock);
-        if (completion.action)
-            completion.action(completion.target, completion.parameter, copied ? kIOReturnSuccess : kIOReturnIOError,
-                              copied ? sectors * kSector : 0);
-        return true;
-    }
-    const uint32_t fill = ahead.note(lba, sectors, filesWindow.first + filesWindow.count);
-    if (!fill) {
-        IOLockUnlock(queueLock);
-        return false;
-    }
-    ahead.began(lba, fill, writes);
-    aheadJob = {buffer, completion, sectors};
+            if (completion.action)
+                completion.action(completion.target, completion.parameter, copied ? kIOReturnSuccess : kIOReturnIOError,
+                                  copied ? sectors * kSector : 0);
+        }
+
+        void hold() const
+        {
+            buffer->retain();
+            self->aheadJob = {buffer, completion, lba, sectors, klass};
 #if SWITCH_SD_STATS
-    ++stats.aheadFills;
+            ++self->stats.aheadFills;
 #endif
-    IOLockUnlock(queueLock);
-    buffer->retain();
-    aheadMemory.memory->retain();
-    const IOStorageCompletion filled = {this, &NativeSwitchBlock::aheadFilled, nullptr};
-    const Request spec = {
-        nullptr, aheadMemory.memory, lba, fill, klass, false, false, false, true, false, false, filled, 0};
-    if (submit(spec) == kIOReturnSuccess)
-        return true;
-    aheadMemory.memory->release();
-    buffer->release();
-    IOLockLock(queueLock);
-    ahead.ended(false, filesWrites.submitted);
-    IOLockUnlock(queueLock);
-    return false;
+        }
+
+        bool submitFill(uint32_t fill) const
+        {
+            self->aheadMemory.memory->retain();
+            const IOStorageCompletion filled = {self, &NativeSwitchBlock::aheadFilled, nullptr};
+            const Request spec = {
+                nullptr, self->aheadMemory.memory, lba, fill, klass, false, false, false, true, false, false, filled,
+                0};
+            if (self->submit(spec) == kIOReturnSuccess)
+                return true;
+            self->aheadMemory.memory->release();
+            return false;
+        }
+
+        void unhold() const
+        {
+            buffer->release();
+        }
+    };
+
+    return switchSdAheadRead(ahead, lba, sectors, filesWindow.first + filesWindow.count,
+                             Ops{this, buffer, lba, sectors, klass, completion}) != SwitchSdAheadRead::kAlone;
 }
 
-// The fill's completion (the worker thread, or whoever drains the queue at shutdown): the read it was made from gets
-// its bytes before the buffer may answer anyone else.
+// The fill's completion: the worker thread, or whoever drains the queue at stop and shutdown.
 void NativeSwitchBlock::aheadFilled(void *target, void *, IOReturn status, UInt64)
 {
+    struct Ops {
+        NativeSwitchBlock *self;
+        IOReturn status;
+
+        void lock() const
+        {
+            IOLockLock(self->queueLock);
+        }
+
+        void unlock() const
+        {
+            IOLockUnlock(self->queueLock);
+        }
+
+        bool copyFill() const
+        {
+            return stage(self->aheadJob.buffer, 0, self->aheadMemory.va, self->aheadJob.sectors * kSector, true);
+        }
+
+        void answerFill(bool copied) const
+        {
+            const auto job = self->aheadJob;
+            job.buffer->release();
+            if (job.completion.action)
+                job.completion.action(job.completion.target, job.completion.parameter,
+                                      copied ? kIOReturnSuccess
+                                             : (status != kIOReturnSuccess ? status : kIOReturnIOError),
+                                      copied ? job.sectors * kSector : 0);
+        }
+    };
+
     auto *const self = static_cast<NativeSwitchBlock *>(target);
-    const auto job = self->aheadJob;
-    const bool copied =
-        status == kIOReturnSuccess && stage(job.buffer, 0, self->aheadMemory.va, job.sectors * kSector, true);
-    IOLockLock(self->queueLock);
-    self->ahead.ended(status == kIOReturnSuccess, self->filesWrites.submitted);
-    IOLockUnlock(self->queueLock);
-    job.buffer->release();
-    if (job.completion.action)
-        job.completion.action(job.completion.target, job.completion.parameter,
-                              copied ? kIOReturnSuccess : (status != kIOReturnSuccess ? status : kIOReturnIOError),
-                              copied ? job.sectors * kSector : 0);
+    switchSdAheadFilled(self->ahead, status == kIOReturnSuccess, Ops{self, status});
 }
 
 namespace {
@@ -1822,8 +1867,11 @@ void NativeSwitchBlock::enqueueLocked(Request *request)
         lastIoNs = request->queuedNs;
     if (request->write) {
         ++writes(windowOf(request->shared)).submitted;
-        if (!request->shared)
+        if (request->shared) {
+            ahead.end();
+        } else {
             switchSdTrimClear(&trim, request->lba, request->sectors);
+        }
     }
     if (tail) {
         tail->next = request;
@@ -4965,6 +5013,7 @@ void NativeSwitchBlock::suspend()
     if (filesPresent())
         (void)syncLocked(&filesWindow, false);
     suspended = true;
+    ahead.sleep();
     IOLockWakeup(queueLock, &head, false);
     thread_wakeup(&workerEvent);
     ++suspendWaiters;
@@ -5060,6 +5109,7 @@ Request *NativeSwitchBlock::drainQueueLocked()
     Request *abandoned = head;
     __atomic_store_n(&head, static_cast<Request *>(nullptr), __ATOMIC_RELEASE);
     tail = nullptr;
+    ahead.end();
     Request **abandonedTail = &abandoned;
     if (abandoned) {
 #if SWITCH_STATS_IO
@@ -5188,8 +5238,8 @@ void NativeSwitchBlock::releaseResources()
         trim = {};
     }
     freeAdma();
+    ahead.released();
     switch_dma_free(&aheadMemory);
-    ahead = {};
     switch_dma_free(&sinkMemory);
     sinkPA = 0;
     gapsOn = false;
@@ -5403,8 +5453,7 @@ void NativeSwitchBlock::resume()
         (void)enableCache(true);
     IOLockLock(queueLock);
     suspended = false;
-    // The card lost power: what the buffer holds is from before it.
-    ahead.valid = false;
+    ahead.wake();
     if (workerSleeping)
         IOLockWakeup(queueLock, &head, false);
     IOLockUnlock(queueLock);
@@ -5638,6 +5687,7 @@ void NativeSwitchBlock::verifyFilesCard()
         return;
     IOLockLock(queueLock);
     __atomic_store_n(&filesOnline, false, __ATOMIC_RELEASE);
+    ahead.end();
     IOLockWakeup(queueLock, &filesWrites, false);
     removeFilesIfOfflineLocked();
     IOLockUnlock(queueLock);

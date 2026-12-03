@@ -239,26 +239,33 @@ TEST(SdQueueSource, TheFilesPartitionQueuesBelowTierZero)
     EXPECT_LT(Index(io, "switchSdFilesClass("), Index(io, "owner->submit(spec)"));
 }
 
-// SwitchSdReadAhead.h in the driver: only the files partition's reads, the buffer's bytes copied under the queue's lock
-// (a fill cannot start over them), completions outside it, and the buffer judged against the write count read under the
-// same lock.
-TEST(SdQueueSource, TheFilesPartitionReadsAhead)
+// SwitchSdReadAhead.h's rules are tested as behaviour (sd_read_ahead_test.cpp). The driver is not built for the host,
+// so what is pinned here is only where it tells the buffer what happened: each event once, under the queue's lock.
+TEST(SdQueueSource, TheDriverTellsTheReadAheadEveryEventThatEndsIt)
 {
     const std::string io = body("IOReturn NativeSwitchBlockDevice::doAsyncReadWrite(");
     EXPECT_TRUE(Search(io, R"(if \(shared && direction == kIODirectionIn &&\s*owner->readFilesAhead\()"));
     EXPECT_LT(Index(io, "owner->readFilesAhead("), Index(io, "buffer->retain();"));
 
-    const std::string ahead = body("bool NativeSwitchBlock::readFilesAhead(");
-    EXPECT_THAT(ahead, HasSubstr("const uint64_t writes = filesWrites.submitted;"));
-    EXPECT_LT(Index(ahead, "IOLockLock(queueLock);"), Index(ahead, "ahead.holds(lba, sectors, writes)"));
-    EXPECT_LT(Index(ahead, "stage(buffer, 0, aheadMemory.va"),
-              Index(ahead, "IOLockUnlock(queueLock);\n        if (completion.action)"));
-    EXPECT_LT(Index(ahead, "ahead.began(lba, fill, writes);"), Index(ahead, "submit(spec)"));
-    EXPECT_THAT(ahead, HasSubstr("ahead.ended(false, filesWrites.submitted);"));
+    // A request enters the queue in one place, and a write to the files partition ends the buffer there.
+    EXPECT_EQ(Count(driver(), "tail->next = request;"), 1u);
+    EXPECT_EQ(Count(driver(), ".submitted;"), 1u);
+    const std::string enqueue = body("void NativeSwitchBlock::enqueueLocked(");
+    EXPECT_THAT(enqueue, HasSubstr("tail->next = request;"));
+    EXPECT_TRUE(Search(
+        enqueue,
+        R"(\+\+writes\(windowOf\(request->shared\)\)\.submitted;\s*if \(request->shared\) \{\s*ahead\.end\(\);)"));
 
-    const std::string filled = body("void NativeSwitchBlock::aheadFilled(");
-    EXPECT_LT(Index(filled, "stage(job.buffer, 0, self->aheadMemory.va"), Index(filled, "self->ahead.ended("));
-    EXPECT_LT(Index(filled, "IOLockUnlock(self->queueLock);"), Index(filled, "job.completion.action("));
-
-    EXPECT_THAT(body("void NativeSwitchBlock::resume("), HasSubstr("ahead.valid = false;"));
+    const std::string suspend = body("void NativeSwitchBlock::suspend(");
+    EXPECT_TRUE(Search(suspend, R"(suspended = true;\s*ahead\.sleep\(\);)"));
+    EXPECT_LT(Index(suspend, "IOLockLock(queueLock);"), Index(suspend, "ahead.sleep();"));
+    EXPECT_LT(Index(suspend, "ahead.sleep();"), Index(suspend, "IOLockUnlock(queueLock);"));
+    EXPECT_TRUE(Search(body("void NativeSwitchBlock::resume("), R"(suspended = false;\s*ahead\.wake\(\);)"));
+    EXPECT_THAT(body("Request *NativeSwitchBlock::drainQueueLocked("), HasSubstr("ahead.end();"));
+    EXPECT_TRUE(Search(body("void NativeSwitchBlock::verifyFilesCard("),
+                       R"(__atomic_store_n\(&filesOnline, false, __ATOMIC_RELEASE\);\s*ahead\.end\(\);)"));
+    EXPECT_TRUE(Search(body("void NativeSwitchBlock::releaseResources("),
+                       R"(ahead\.released\(\);\s*switch_dma_free\(&aheadMemory\);)"));
+    EXPECT_EQ(Count(driver(), "ahead.state"), 0u);
+    EXPECT_EQ(Count(driver(), "ahead.awake"), 0u);
 }
