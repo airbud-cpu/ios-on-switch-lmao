@@ -51,9 +51,9 @@ inline bool caPassLog(const CADebugOptions &ca, bool on)
 
 // Core Animation's compute blur chain, which the Switch's cache patch makes its to take on 24B119
 // (switch_ui_scale_sites_24B119.h, QuartzCore) and the kernel's environment holds off (kern_exec.c), by Apple's own
-// option for it. QuartzCore reads the option where it chooses the path, so the next blur takes the other one. Not the
-// variable blur's mips or the backdrop capture: those draw wrong or not at all here, whatever the screen. False when
-// this QuartzCore's table lacks the option.
+// option for it. QuartzCore reads the option where it chooses the path, so the next blur takes the other one. The
+// chain alone: the variable blur's mips and the backdrop capture are the kernel's environment's to hold off. False
+// when this QuartzCore's table lacks the option.
 inline bool caComputeBlur(const CADebugOptions &ca, bool on)
 {
     const unsigned chain = caDebugOption(ca, "CA_DISABLE_COMPUTE_BLUR");
