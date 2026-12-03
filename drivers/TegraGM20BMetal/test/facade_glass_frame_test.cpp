@@ -29,13 +29,22 @@ using glass_frame::Features;
 constexpr int kFrames = 8, kWarm = 3;
 constexpr auto kPace = std::chrono::microseconds(120);
 
-std::atomic<pthread_t> gCommitter{nullptr};
-std::atomic<uint64_t> gCommitterCalls{0}, gOtherCalls{0};
+std::atomic<pthread_t> gCommitter{nullptr}, gWorker{nullptr};
+std::atomic<uint64_t> gCommitterCalls{0}, gWorkerCalls{0}, gOtherCalls{0};
 
-// kernel_model::arriving: every call into the kernel, by whether the committing thread made it
-int countCall(uint32_t, const void *)
+// kernel_model::arriving: every call into the kernel, by the thread that made it: the committing thread, the submit
+// worker (the thread that promises and submits), or another (a new queue's first memory is made on one of the device's
+// own threads, in whichever frame that thread gets to it)
+int countCall(uint32_t method, const void *)
 {
-    (pthread_equal(pthread_self(), gCommitter.load(std::memory_order_relaxed)) ? gCommitterCalls : gOtherCalls)
+    const pthread_t self = pthread_self();
+    if (pthread_equal(self, gCommitter.load(std::memory_order_relaxed))) {
+        gCommitterCalls.fetch_add(1, std::memory_order_relaxed);
+        return KERN_SUCCESS;
+    }
+    if (method == TegraGM20BMethodSubmitJob || method == TegraGM20BMethodWriterPromise)
+        gWorker.store(self, std::memory_order_relaxed);
+    (pthread_equal(self, gWorker.load(std::memory_order_relaxed)) ? gWorkerCalls : gOtherCalls)
         .fetch_add(1, std::memory_order_relaxed);
     return KERN_SUCCESS;
 }
@@ -54,7 +63,7 @@ struct Frame {
     uint32_t stopped = 0, veto = 0, givenBack = 0;
     int early = -1;  // gm20b::EarlyOutcome its queue head's try came out as
     size_t jobsRecording = 0, jobs = 0, promises = 0;
-    uint64_t committerCalls = 0, otherCalls = 0;
+    uint64_t committerCalls = 0, workerCalls = 0, otherCalls = 0;
     uint64_t sleeps = 0;         // times that call slept for another thread
     bool handlerInside = false;  // its scheduled handler ran on the committing thread, inside that call
     // commitAndWaitUntilSubmitted, as backboardd's render thread calls it: its duration and its time on a core
@@ -129,7 +138,7 @@ Frame frame(id<MTLCommandQueue> queue, glass_frame::Scene &scene, const Features
     if (settled)
         (void)scale_frames::waitAhead(cb);
     const size_t jobs1 = jobCount(), promises0 = promiseMakes();
-    const uint64_t mine0 = gCommitterCalls, other0 = gOtherCalls;
+    const uint64_t mine0 = gCommitterCalls, worker0 = gWorkerCalls, other0 = gOtherCalls;
     const uint64_t sleeps0 = gRM->stats.scheduledWaits.load(std::memory_order_relaxed);
     const auto committing = Clock::now();
     const uint64_t onCore = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
@@ -140,7 +149,9 @@ Frame frame(id<MTLCommandQueue> queue, glass_frame::Scene &scene, const Features
     f.sleeps = gRM->stats.scheduledWaits.load(std::memory_order_relaxed) - sleeps0;
     f.committerCalls = gCommitterCalls - mine0;
     [cb waitUntilCompleted];
-    EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted) << cb.error.description.UTF8String;
+    EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted)
+        << cb.error.description.UTF8String << " (" << [[(id)cb valueForKey:@"switchMetalPath"] UTF8String] << ")";
+    f.workerCalls = gWorkerCalls - worker0;
     f.otherCalls = gOtherCalls - other0;
     f.jobsRecording = jobs1 - jobs0;
     f.jobs = jobCount() - jobs1;
@@ -182,11 +193,12 @@ std::string line(const char *name, bool settled, const std::vector<Frame> &made)
     char out[640];
     snprintf(out, sizeof out,
              "%-10s %-7s encoders %3d ahead %3d stopped %-8s veto %-8s given back %-8s early %-7s jobs %zu (+%zu "
-             "recording) promises %zu calls %llu committing %llu worker; commitAndWaitUntilSubmitted %.0f us, %.0f "
-             "on a core (least %.0f; %llu sleeps), scheduled handler %s\n",
+             "recording) promises %zu calls %llu committing %llu worker %llu other; commitAndWaitUntilSubmitted %.0f "
+             "us, %.0f on a core (least %.0f; %llu sleeps), scheduled handler %s\n",
              name, settled ? "settled" : "paced", f.encoders, f.ahead, vetoNames(f.stopped).c_str(),
              vetoNames(f.veto).c_str(), vetoNames(f.givenBack).c_str(), f.early < 0 ? "none" : kEarly[f.early], f.jobs,
-             f.jobsRecording, f.promises, (unsigned long long)f.committerCalls, (unsigned long long)f.otherCalls,
+             f.jobsRecording, f.promises, (unsigned long long)f.committerCalls, (unsigned long long)f.workerCalls,
+             (unsigned long long)f.otherCalls,
              median(commit), median(onCore), *std::min_element(onCore.begin(), onCore.end()),
              (unsigned long long)f.sleeps, f.handlerInside ? "in the call" : "on another thread");
     return out;
@@ -204,6 +216,8 @@ const Row kRows[] = {
     {"wait", {.wait = true}},
     {"wait-first", {.waitFirst = true}},
     {"waits", {.waitEach = true}},
+    {"compute", {.compute = true}},
+    {"compute-chain", {.computeChain = true}},
     {"all",
      {.heap = true, .backdrop = true, .mips = true, .xr = true, .signal = true, .wait = true, .waitFirst = true}},
 };
@@ -216,7 +230,7 @@ void expectWhole(const Frame &f, const std::string &text)
     EXPECT_LE(f.jobs, 2u) << text;
     EXPECT_EQ(f.promises, 1u) << text;
     EXPECT_EQ(f.committerCalls, 0u) << "the committing thread calls the kernel: " << text;
-    EXPECT_EQ(f.otherCalls, f.jobs + 1) << "the worker's promise and jobs: " << text;
+    EXPECT_EQ(f.workerCalls, f.jobs + 1) << "the worker's promise and jobs: " << text;
 }
 
 uint64_t draws()
@@ -236,6 +250,9 @@ TEST(GM20BFacadeGlassFrame, WhatAControlCenterShapedFrameMeets)
     ASSERT_TRUE(glass_frame::opened().device != nil);
     ASSERT_TRUE(((SwitchMetalTexture *)glass_frame::scene().xr)->_raw.standIn != nullptr)
         << "the pack's conversion state gives BGR10_XR its stand-in";
+    ASSERT_TRUE(glass_frame::opened().kernel != nil);
+    ASSERT_TRUE(gRM->completion->settleTwins(uint64_t(5) * NSEC_PER_SEC))
+        << "the forms the states' creation asks the store for, whose kernel calls are no frame's";
     gCommitter.store(pthread_self());
     kernel_model::arriving.store(countCall);
     const char *at = getenv("TEST_UNDECLARED_OUTPUTS_DIR");
@@ -254,6 +271,33 @@ TEST(GM20BFacadeGlassFrame, WhatAControlCenterShapedFrameMeets)
     const size_t n = metal_frame_rates(rates, sizeof rates);
     printf("%.*s\n", int(n), rates);
     kernel_model::arriving.store(nullptr);
+}
+
+// A state asks for the kernel of a shape it has not been dispatched in on the store's queue, where the pack is read
+// first (TegraGM20BMetalCompute.mm): until that answers, the dispatch is one whose kernel is not made yet, which the
+// encode ahead stops at and the early schedule refuses. So the first frame a state is dispatched in may lose both from
+// the dispatch on, whether or not the answer came before its commit; every later frame is whole.
+TEST(GM20BFacadeGlassFrame, AStatesFirstDispatchInAShapeIsAskedOnceAndLaterFramesAreWhole)
+{
+    withKernelEvents();
+    ASSERT_TRUE(glass_frame::opened().device != nil);
+    ASSERT_TRUE(gRM->completion->settleTwins(uint64_t(5) * NSEC_PER_SEC));
+    id<MTLCommandQueue> queue = [glass_frame::opened().device newCommandQueue];
+    glass_frame::Scene scene = glass_frame::scene();
+    scene.kernel = glass_frame::blurState(glass_frame::opened().device);
+    ASSERT_TRUE(scene.kernel != nil);
+    const Features features{.compute = true};
+    const Frame first = frame(queue, scene, features, 0, true);
+    EXPECT_EQ(first.encoders, 118);
+    printf("a state's first dispatch: ahead %d of %d, stopped %s, early %s, jobs %zu\n", first.ahead, first.encoders,
+           vetoNames(first.stopped).c_str(), first.early < 0 ? "none" : kEarly[first.early], first.jobs);
+    EXPECT_TRUE(first.ahead == first.encoders - 2 || (first.stopped & VetoOps)) << vetoNames(first.stopped);
+    for (uint32_t n = 1; n < 4; n++) {
+        const Frame later = frame(queue, scene, features, n, true);
+        EXPECT_EQ(later.ahead, later.encoders - 2) << n;
+        EXPECT_EQ(later.stopped | later.veto | later.givenBack, 0u) << n;
+        EXPECT_EQ(later.early, int(gm20b::EarlyOutcome::Made)) << n;
+    }
 }
 
 // A wait for a value its event does not hold yet stops the encode ahead and holds what follows it: nothing after it is

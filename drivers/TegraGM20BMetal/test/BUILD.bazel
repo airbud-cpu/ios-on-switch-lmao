@@ -5566,6 +5566,7 @@ facade_test(
     name = "facade_glass_frame" + suffix + "_test",
     size = "medium",
     srcs = [
+        "facade_compute.h",
         "facade_glass_frame_test.cpp",
         "glass_frame.h",
         "scale_frames.h",
