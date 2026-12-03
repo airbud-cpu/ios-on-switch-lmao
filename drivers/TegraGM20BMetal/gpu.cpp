@@ -611,7 +611,6 @@ bool Device::init(std::string &err, bool asyncPackWindow)
     memset(tsc_.cpu, 0, tsc_.bytes);
     memset(root_.cpu, 0, root_.bytes);
     memset(zero_.cpu, 0, zero_.bytes);
-    memset(tickets_.cpu, 0, tickets_.bytes);
     colorTableWords(reinterpret_cast<uint32_t *>(colorTable_.cpu));
     static constexpr uint16_t kSrgbEncode[kSrgbEncodeEntries] = {
 #include "pack/srgb_encode.h"
