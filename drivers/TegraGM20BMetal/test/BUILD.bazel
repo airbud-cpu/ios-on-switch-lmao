@@ -7353,7 +7353,7 @@ objcxx_units(
     (
         "compiler_ca_compute_test",
         "medium",
-        [],
+        ["pack"],
         [],
         select({
             # the kernels are QuartzCore 24B119's: 21H461's library has its own
@@ -7363,10 +7363,12 @@ objcxx_units(
         [
             "testdata/ca_compute_24B119.corpus",
             "//drivers/TegraGM20BMetal:precompile/corpus.log",
+            "//gpu/seed:pack",
         ],
         {
             "SWITCH_CA_COMPUTE": "$(rootpath testdata/ca_compute_24B119.corpus)",
             "SWITCH_CORPUS": "$(rootpath //drivers/TegraGM20BMetal:precompile/corpus.log)",
+            "SWITCH_PACK": "$(rootpath //gpu/seed:pack)/pack.bin",
         },
     ),
     (

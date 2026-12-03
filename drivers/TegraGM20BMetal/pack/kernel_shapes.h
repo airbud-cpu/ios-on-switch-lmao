@@ -7,6 +7,7 @@
 #pragma once
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <algorithm>
 #include <map>
 #include <sstream>
 #include <string>
@@ -110,8 +111,8 @@ inline id<MTLSamplerState> sampler(id<MTLDevice> dev, const gm20b::BoundSampler 
     return [dev newSamplerStateWithDescriptor:samplerDescriptor(b)];
 }
 
-// The levels a texture of a shape's tag size, (16 + slot) x (8 + slot), holds at every slot
-constexpr uint32_t kTagLevels = 5;
+// The most levels a texture's chain holds (fx::kMaxLevels), each a level view a kernel record names
+constexpr uint32_t kChainLevels = 15;
 
 // tex=<slot>:<pixelFormat>:<textureType>:<levels>:<arrayLength>:<swizzle>[:xr2p],... (compute_key.h computeTextures)
 inline bool parseTextures(const std::string &text, std::vector<gm20b::BoundTexture> &out, std::string &why)
@@ -128,8 +129,8 @@ inline bool parseTextures(const std::string &text, std::vector<gm20b::BoundTextu
             why = "a texture of another type than a 2D one of one layer";
             return false;
         }
-        if (t.levels < 1 || t.levels > kTagLevels) {
-            why = "a texture of more levels than the shape's stand-in of it holds";
+        if (t.levels < 1 || t.levels > kChainLevels) {
+            why = "a texture of more levels than a chain holds";
             return false;
         }
         out.push_back(t);
@@ -358,16 +359,17 @@ inline id<MTLComputePipelineState> state(id<MTLDevice> dev, const Shape &s, id<M
     return made;
 }
 
-// The shape's textures, each of its tag size, (16 + slot) x (8 + slot), and its levels: read and written, but read only
-// where swizzled (Metal makes no swizzled texture shaders write)
+// The shape's textures, each of its tag size, (16 + slot) x (8 + slot), or as much wider as its levels need: read and
+// written, but read only where swizzled (Metal makes no swizzled texture shaders write)
 inline NSArray<MTLTextureDescriptor *> *textures(const std::vector<gm20b::BoundTexture> &bound)
 {
     NSMutableArray<MTLTextureDescriptor *> *out = [NSMutableArray array];
     for (const gm20b::BoundTexture &b : bound) {
-        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormat(b.pixelFormat)
-                                                                                     width:16 + b.slot
-                                                                                    height:8 + b.slot
-                                                                                 mipmapped:b.levels > 1];
+        MTLTextureDescriptor *d =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormat(b.pixelFormat)
+                                                               width:std::max(16 + b.slot, 1u << (b.levels - 1))
+                                                              height:8 + b.slot
+                                                           mipmapped:b.levels > 1];
         d.mipmapLevelCount = b.levels;
         d.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzle(b.swizzle[0]), MTLTextureSwizzle(b.swizzle[1]),
                                                   MTLTextureSwizzle(b.swizzle[2]), MTLTextureSwizzle(b.swizzle[3]));

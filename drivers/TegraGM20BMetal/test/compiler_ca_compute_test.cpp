@@ -9,12 +9,15 @@
 #include "TegraGM20BCompilerABI.h"
 #include "compiler_requests.h"
 #include "../compiler/compiler_engine.h"
+#include "../compute_key.h"
 #include "../compute_record.h"
 #include "../gm20b_cache.h"
+#include "../pack.h"
 
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <map>
 #include <set>
 #include <vector>
@@ -48,16 +51,20 @@ struct CACompute : testing::Test {
         ASSERT_TRUE(engine.open(0, {compiler_test::emptyPack(getenv("TEST_TMPDIR")), root, {}}, why)) << why;
     }
 
-    // `levels`: the level count of each texture slot the line binds, where it is not the line's own one level (the
-    // pack's reader takes one-level textures alone; the runtime asks with the bound texture's)
+    // `levels`: the level count of each texture slot the line binds, where it is not the line's own (the runtime asks
+    // with the bound texture's); `usage`: every texture's MTLTextureUsage, where it is not the pack's stand-in's
+    // (kernel_shapes.h textures: read and written by shaders)
     int32_t compile(const std::string &line, std::string &why, std::string *key = nullptr,
-                    const std::map<uint32_t, uint32_t> &levels = {}, gm20b::ComputeRecord *record = nullptr)
+                    const std::map<uint32_t, uint32_t> &levels = {}, gm20b::ComputeRecord *record = nullptr,
+                    uint64_t usage = 0)
     {
         const std::vector<gm20b::CompileRequest> asked = made.of({line});
         if (asked.size() != 1)
             return why = "the line makes " + std::to_string(asked.size()) + " requests", TegraGM20BCompileFailed;
         gm20b::CompileRequest r = asked[0];
         for (NmbDirectBoundTexture &t : r.kernel.textures) {
+            if (usage)
+                t.usage = usage;
             const auto deeper = levels.find(t.slot);
             if (deeper == levels.end())
                 continue;
@@ -215,6 +222,15 @@ TEST_F(CACompute, TheVariableBlursLevelViewsEachNameTheirLevel)
                     EXPECT_EQ(sampled.level, -1);
                     EXPECT_FALSE(sampled.writes);
                 }
+                // the pyramid as this device's Core Animation makes it: rendered, sampled and written through
+                // imageblock slices, with no ShaderWrite. Its kernel's key states no usage, so the record a pack
+                // line makes is the one its dispatch takes.
+                gm20b::ComputeRecord devices;
+                ASSERT_EQ(compile(over(line, format, format), why, nullptr, pyramid, &devices, 0x10005),
+                          TegraGM20BCompileMade)
+                    << why;
+                EXPECT_EQ(devices.code, record.code);
+                EXPECT_EQ(0, memcmp(&devices.kernel, &record.kernel, sizeof record.kernel));
                 ++made;
             }
     }
@@ -247,10 +263,15 @@ TEST_F(CACompute, ABlurKernelsWriteIntoAnExtendedRangeTextureIsRefused)
 
 // The pack's lines (precompile/corpus.log) hold each kernel of the blur chain at the three formats the device has
 // bound Core Animation's luma kernels over (which of them a blur surface has is the device's to show), and the variable
-// blur's two over pyramids of two to five levels in each: every such line is made, so the pack's making of them
-// refuses none. A pyramid of more levels is the device's compiler's, where it is first dispatched
+// blur's two over pyramids of every level count Core Animation gives one (one to seven:
+// CA::OGL::compute_variable_blur_parameters 0x184523554) in each: every such line is made, so the pack's making of
+// them refuses none, and the build's own pack (//gpu/seed:pack) holds the kernel each names
 TEST_F(CACompute, ThePacksLinesOfTheseKernelsAreEachMade)
 {
+    static const std::string kKernel = "kernel | ";
+    gm20b::Pack pack;
+    std::string unread;
+    ASSERT_TRUE(pack.load(getenv("SWITCH_PACK"), 0, unread)) << unread;
     std::set<std::string> listed, packed;
     for (const std::string &line : compiler_test::corpusLines(getenv("SWITCH_CA_COMPUTE")))
         if (!kRefused.count(functionOf(line)))
@@ -260,8 +281,11 @@ TEST_F(CACompute, ThePacksLinesOfTheseKernelsAreEachMade)
             line.find(" os=24B119 ") == std::string::npos ||
             line.find("lib=/System/Library/Frameworks/QuartzCore.framework/default.metallib") == std::string::npos)
             continue;
-        std::string why;
-        EXPECT_EQ(compile(line, why), TegraGM20BCompileMade) << line << ": " << why;
+        std::string why, key;
+        EXPECT_EQ(compile(line, why, &key), TegraGM20BCompileMade) << line << ": " << why;
+        ASSERT_EQ(key.rfind(kKernel, 0), 0u) << key;
+        EXPECT_NE(pack.findKernel(gm20b::computeKeyHash(key.substr(kKernel.size()))), nullptr)
+            << "the build's pack holds no kernel of " << line;
         packed.insert(functionOf(line));
     }
     EXPECT_EQ(packed, listed);
