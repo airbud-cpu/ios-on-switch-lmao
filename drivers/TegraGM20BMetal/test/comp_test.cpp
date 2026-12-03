@@ -531,12 +531,60 @@ TEST(GM20BComp, CompReleaseRearmsIdleThreadOnlyWhenChunkEmptiesOrDeadlineMovesEa
 
     const std::string rearm = switch_ios::test::Body(compSrc, "void Device::compRearmIdle(");
     ASSERT_FALSE(rearm.empty());
-    EXPECT_NE(rearm.find("if (!compWaiting_)"), std::string::npos);
-    EXPECT_NE(rearm.find("dueNs < compArmedDeadline_"), std::string::npos);
+    // the rule is CompIdleSleep's (its tests below); the device asks it before any wake, and of nothing due asks nothing
+    EXPECT_NE(rearm.find("if (stopping_ || !dueNs)"), std::string::npos);
+    EXPECT_NE(rearm.find("if (!compIdle_.wakes(dueNs))"), std::string::npos);
+    EXPECT_LT(rearm.find("if (!compIdle_.wakes(dueNs))"), rearm.find("compWake_.notify_one()"));
+    const std::string loop = switch_ios::test::Body(compSrc, "void Device::compStart(");
+    EXPECT_NE(loop.find("compIdle_.sleeps(compDeadline())"), std::string::npos);
 
     const std::string rel = switch_ios::test::Body(privSrc, "void Device::compRelease(");
     ASSERT_FALSE(rel.empty());
     EXPECT_NE(rel.find("if (!stopping_ && emptyChunk != UINT32_MAX)"), std::string::npos);
     EXPECT_EQ(rel.find("compStart()"), std::string::npos);
 }
+
+// Switch-recorder-34 (2 Dec): Core Animation's release threads handed textures back 94 times a second and each one woke
+// the compressed-memory thread, which found the memory in use again, slept until asked and was woken by the next
+TEST(GM20BComp, MemoryThatEmptiesAndFillsAgainWakesItsThreadOnceAnIdlePeriod)
+{
+    gm20b::CompIdleSleep sleep;
+    constexpr uint64_t kMs = 1'000'000;
+    uint64_t now = 1000 * kMs;
+    int wakes = 0;
+    (void)sleep.sleeps(0);
+    const auto released = [&] {
+        if (!sleep.wakes(now + gm20b::kCompIdleNs))
+            return;
+        wakes++;
+        sleep.woke();
+        EXPECT_EQ(sleep.sleeps(0), now + gm20b::kCompIdleNs) << "filled again by its look: it still sleeps until then";
+    };
+    for (int release = 0; release < 200; release++, now += 10 * kMs)
+        released();
+    EXPECT_EQ(wakes, 1);
+    // its sleep over with nothing due, it sleeps until asked, and the next release is the next period's one wake
+    now += gm20b::kCompIdleNs;
+    sleep.woke();
+    EXPECT_EQ(sleep.sleeps(0), 0u);
+    for (int release = 0; release < 200; release++, now += 10 * kMs)
+        released();
+    EXPECT_EQ(wakes, 2);
+}
+
+TEST(GM20BComp, OnlyMemoryDueBeforeItsSleepEndsWakesTheThread)
+{
+    gm20b::CompIdleSleep sleep;
+    EXPECT_FALSE(sleep.wakes(4000)) << "a thread that is not asleep looks for itself";
+    EXPECT_EQ(sleep.sleeps(5000), 5000u);
+    EXPECT_FALSE(sleep.wakes(0)) << "nothing due";
+    EXPECT_FALSE(sleep.wakes(6000));
+    EXPECT_TRUE(sleep.wakes(4000));
+    EXPECT_FALSE(sleep.wakes(4500)) << "woken already for sooner";
+    sleep.woke();
+    EXPECT_EQ(sleep.sleeps(9000), 4000u);
+    sleep.woke();
+    EXPECT_EQ(sleep.sleeps(9000), 9000u);
+}
+
 }  // namespace

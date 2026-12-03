@@ -314,7 +314,7 @@ void Device::reclaimIdleNow()
 {
     std::lock_guard<gm20b::Mutex> l(lock_);
     reclaimAhead_ = kCompIdleNs + 1;
-    compRearmIdle(0);
+    compLookNow();
 }
 #endif
 

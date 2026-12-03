@@ -225,6 +225,41 @@ constexpr uint64_t kCompIdleCommits = 600, kCompIdleNs = 10'000'000'000;
 // holds it, or the GPU has not finished with it)
 constexpr uint64_t kCompRecheckNs = 1'000'000'000;
 
+// The compressed-memory thread's sleep, under the device's lock. Memory that will be idle at `due` wakes it only where
+// it would sleep past that, and the thread then sleeps until the earlier of what it finds due and what it was woken
+// for, even where it finds nothing: memory that empties and fills again between two looks (a compositor's
+// intermediates, every frame, handed back by other threads) costs one wake a kCompIdleNs and not one each time.
+struct CompIdleSleep {
+    uint64_t armed = 0;  // what it sleeps until; 0: until asked
+    uint64_t asked = 0;  // the earliest time a wake asked it to look at
+    bool waiting = false;
+
+    // Whether memory idle at `due` (0: none will be) must wake the thread
+    bool wakes(uint64_t due)
+    {
+        if (!waiting || !due || (armed && due >= armed))
+            return false;
+        asked = asked ? std::min(asked, due) : due;
+        armed = asked;
+        return true;
+    }
+
+    // The thread about to sleep, with `found` the earliest it found due (0: nothing): until when (0: until asked)
+    uint64_t sleeps(uint64_t found)
+    {
+        armed = !asked ? found : !found ? asked : std::min(found, asked);
+        asked = 0;
+        waiting = true;
+        return armed;
+    }
+
+    void woke()
+    {
+        waiting = false;
+        armed = 0;
+    }
+};
+
 inline uint64_t compClock()
 {
     return uint64_t(
