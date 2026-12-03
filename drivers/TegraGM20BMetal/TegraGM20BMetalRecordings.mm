@@ -159,8 +159,16 @@ static void keepBytesChunk(const gm20b::Buffer &chunk)
     gBytesChunks.keep(node);
 }
 
+#if SWITCH_METAL_DIAGNOSTICS
+std::atomic<void (*)(bool begins)> gm20bBytesGrowProbe{nullptr};
+#endif
+
 static void growBytesChunks(void *)
 {
+#if SWITCH_METAL_DIAGNOSTICS
+    if (const auto probe = gm20bBytesGrowProbe.load(std::memory_order_acquire))
+        probe(true);
+#endif
     gm20b::Buffer chunk;
     if (gRM->raw->createControlBuffer(gBytesChunkLength.load(std::memory_order_relaxed), chunk)) {
         SWITCH_METAL_CHUNK_COUNT(gChunksMadeAhead, 1);
@@ -168,15 +176,19 @@ static void growBytesChunks(void *)
         keepBytesChunk(chunk);
     }
     gBytesGrowing.store(false, std::memory_order_release);
+#if SWITCH_METAL_DIAGNOSTICS
+    if (const auto probe = gm20bBytesGrowProbe.load(std::memory_order_acquire))
+        probe(false);
+#endif
 }
 
-// The pool is grown by a chunk, on the utility queue, when a completion that gave chunks back leaves it at its last chunk
-// or none: the completion side decides, so a recording thread only ever takes a chunk (or, finding none, makes its own: a
-// miss)
+// The pool is grown by a chunk, on the memory release's queue (GpuMemoryRelease::later), when a completion that gave
+// chunks back leaves it at its last chunk or none: the completion side decides, so a recording thread only ever takes a
+// chunk (or, finding none, makes its own: a miss)
 static void growBytesChunksAhead()
 {
     if (gBytesChunks.kept() <= 1 && !gBytesGrowing.exchange(true, std::memory_order_acq_rel))
-        dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), nullptr, growBytesChunks);
+        gRawRelease.later(growBytesChunks, nullptr);
 }
 
 void gm20bBytesDone(SwitchMetalCommandBuffer *cb)
