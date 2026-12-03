@@ -6961,18 +6961,23 @@ switch_bootstrap_environment(struct image_params *imgp, int pointer_size)
 }
 
 static const char *const native_switch_bluetoothd_environment[] = {
-	"BT_HCI_TRANSPORT=H4BC:POSIX:com.apple.uart.bluetooth,3000000", "CA_DISABLE_GENERIC_SHADERS=1", NULL
+	"BT_HCI_TRANSPORT=H4BC:POSIX:com.apple.uart.bluetooth,3000000", "CA_DISABLE_GENERIC_SHADERS=1",
+	"CA_DISABLE_BACKDROP_COMPUTE=1", NULL
 };
 static const char *const native_switch_backboardd_environment[] = {
-	"CA_DISABLE_DETACHED=1", "CA_DISABLE_GENERIC_SHADERS=1", NULL
+	"CA_DISABLE_DETACHED=1", "CA_DISABLE_GENERIC_SHADERS=1", "CA_DISABLE_BACKDROP_COMPUTE=1", NULL
 };
 /*
  * Every process that renders Core Animation draws its specialised states, never the catch-all Core Animation draws while
  * one builds (24B119's CA::OGL::MetalContext::draw reads CA_DISABLE_GENERIC_SHADERS): each state comes from the pack,
  * which holds the closed set, and one the pack lacks is named (TegraGM20BMetalStatesMiss.mm).
+ * Core Animation's compute paths over imageblocks are on (switch_ui_scale_sites_24B119.h, QuartzCore) but for the
+ * backdrop capture: its kernel, backdrop_capture_compute_tile_lph, is one function specialised by a layer state's
+ * function constants as a fragment state is, and nothing makes those states for the pack yet, so each would be
+ * compiled when first drawn. CA_DISABLE_BACKDROP_COMPUTE, Apple's own switch, keeps that capture a render pass.
  */
 static const char *const native_switch_ca_environment[] = {
-	"CA_DISABLE_GENERIC_SHADERS=1", NULL
+	"CA_DISABLE_GENERIC_SHADERS=1", "CA_DISABLE_BACKDROP_COMPUTE=1", NULL
 };
 /* Whether the environment strings [env, end) already name `entry`'s variable: a process that passes its own environ on
  * (a shell) keeps one copy, the first, which getenv reads */

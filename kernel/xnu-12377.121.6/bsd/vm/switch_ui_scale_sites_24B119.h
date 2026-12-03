@@ -112,6 +112,16 @@
  *   dispatch's, so the case loads the low half in its three slots and branches to the hardware type case at
  *   0x1a8771e40, whose movk x21, #0x1, lsl #32; b to the tail gives the upper half. locationd has its own copy of the
  *   table, outside the cache (translate/arm64e/pretranslate/edits_24B119.json). At every scale.
+ * - QuartzCore (.01), Core Animation's compute paths over imageblocks (slots 6 and 7). CA::OGL::new_metal_context
+ *   keeps -supportsFamily: MTLGPUFamilyApple4 as bit 3 of its feature word (0x18447bca8), and the device answers NO:
+ *   other frameworks read the same family for features GM20B lacks. Two of the bit's three readers choose a path
+ *   whose kernels run here, a kernel's explicit imageblock, which the translator places in threadgroup memory at the
+ *   size the encoder sets. CA::OGL::MetalContext::get's ContextProperty 0x29 answers 1: the blur chain
+ *   (create_blur_surface_internal, BlurStateCompute; Apple's switch for it is CA_DISABLE_COMPUTE_BLUR) and the
+ *   backdrop capture (capture_backdrop; CA_DISABLE_BACKDROP_COMPUTE, which kern_exec.c sets) read it.
+ *   MetalContext::create_variable_blur_mip_surface tests its own switch alone (CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR;
+ *   the base level's copy has CA_DISABLE_COMPUTE_COPY_BASE_MIP). The third reader, add_path_buffer_texture
+ *   (0x1843f63b0), has no switch and stays as shipped. Tile shaders are another bit (17) and stay off. At every scale.
  * 21H461's other sites are not here. 27's -[_UIBatteryView _fillLayerFrame:cornerRadius:] fills the body's own
  * frame (no inset), so SpringBoard's and Control Center's batteries have no gap to even out. +[PKIconImageCache
  * settingsIconCacheWithScale:] returns nil at every scale and 24B119 ships no iconCache artwork. Control Center's
@@ -506,6 +516,30 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 			  { 0x08, 0x00, 0x68, 0x1e } },
 		},
 		"UIKitCore", "secure slot display scale ceiling", false,
+	},
+	{   /* .01: CA::OGL::MetalContext::get(ContextProperty) const (0x184343774), the case of property 0x29 alone */
+		{ 0xe7, 0xc1, 0xb4, 0x11, 0xdb, 0x39, 0x30, 0x4d, 0x91, 0x4a, 0x72, 0xe3, 0x1f, 0xa3, 0x1b, 0x86 },
+		0x184340000ULL, 0x3f40000ULL, 0x3000ULL, 6, 1,
+		{
+			/* 0x1843438b4: ldr w8, [x8, #0xe2c]; ubfx w0, w8, #3, #1; ret -> mov w0, #1 */
+			{ 0x3f438b4ULL, 12, 4, 4, SWITCH_US_FIXED,
+			  { 0x08, 0x2d, 0x4e, 0xb9, 0x00, 0x0d, 0x03, 0x53, 0xc0, 0x03, 0x5f, 0xd6 },
+			  { 0x20, 0x00, 0x80, 0x52 } },
+		},
+		"QuartzCore", "imageblock compute for the blur chain", true,
+	},
+	{   /* .01: CA::OGL::MetalContext::create_variable_blur_mip_surface (0x1845da824) */
+		{ 0xe7, 0xc1, 0xb4, 0x11, 0xdb, 0x39, 0x30, 0x4d, 0x91, 0x4a, 0x72, 0xe3, 0x1f, 0xa3, 0x1b, 0x86 },
+		0x1845d8000ULL, 0x41d8000ULL, 0x2000ULL, 7, 1,
+		{
+			/* 0x1845da8b4: ldrb w9, [x9, #0x6b6] (CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR); eor w10, w9, #0x1;
+			 * ldr w9, [x19, #0xe2c]; tst w10, w9, lsr #3; b.eq (a render pass a level) -> tst w10, w10 */
+			{ 0x41da8b4ULL, 20, 12, 4, SWITCH_US_FIXED,
+			  { 0x29, 0xd9, 0x5a, 0x39, 0x2a, 0x01, 0x00, 0x52, 0x69, 0x2e, 0x4e, 0xb9, 0x5f, 0x0d, 0x49, 0x6a,
+			    0xa0, 0x66, 0x00, 0x54 },
+			  { 0x5f, 0x01, 0x0a, 0x6a } },
+		},
+		"QuartzCore", "variable blur mips as compute", true,
 	},
 	{   /* .30 */
 		{ 0xff, 0x9f, 0xc5, 0x5c, 0xee, 0x05, 0x3e, 0x45, 0xba, 0x2d, 0x82, 0x65, 0xba, 0xb4, 0x57, 0xee },
