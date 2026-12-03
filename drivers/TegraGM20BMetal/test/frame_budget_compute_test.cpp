@@ -57,7 +57,10 @@ constexpr Budget kBudget[kSteps] = {
     {"dispatch, the kernel before", 0.5, {4580, 4580, 4580}},
     {"begin a compute encoder", 1, {1360, 1360, 1360}},
     {"end a compute encoder", 1, {2450, 2400, 2400}},
-    {"new heap pyramid", 2, {13500, 13350, 13300}},
+    // Core Animation makes a variable blur's pyramid new at each draw of it (variable_blur_surface 0x1844159a0), so
+    // this is the recording thread's every frame. Its levels' store views are made with it, each of the chain's own
+    // header (fx::mipChainLevelView): laid out one by one they cost 2,400 instructions more.
+    {"new heap pyramid", 2, {10700, 10650, 10600}},
     {"hand a heap pyramid back", 1, {740, 710, 710}},
 };
 

@@ -195,9 +195,9 @@ bool Device::createHeapCompressedTexture(const TextureAsk &ask, uint32_t kind, T
         uint32_t w[8];
         fx::mipChainTic(chain->layout, chain->va, f->tic0, f->srgb, 0, ask.levels, w);
         memcpy(tic_.cpu + 32 * t.tic, w, 32);
-        noteTicWrite();
         if (ask.storeViews)
-            makeStoreViews(*chain, ask.format);
+            makeStoreViews(*chain, ask.format, w);
+        noteTicWrite();
         t.chain = chain;
         SWITCH_METAL_DIAGNOSTIC(stats.chains++);
         SWITCH_METAL_DIAGNOSTIC(stats.chainBytes += chain->layout.bytes);
