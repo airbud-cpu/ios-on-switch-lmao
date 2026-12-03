@@ -2179,7 +2179,13 @@ deactivate_pages_in_object(
 	dwp_start = dwp = NULL;
 	dw_count = 0;
 	dw_limit = DELAYED_WORK_LIMIT(DEFAULT_DELAYED_WORK_LIMIT);
-	dwp_start = vm_page_delayed_work_get_ctx();
+	/*
+	 * Switch: one page's work fits the context on the stack, and libmalloc frees one page a call; the zone
+	 * allocation and free of a 32-entry context was about 6% of each such call on the A57.
+	 */
+	if (size > PAGE_SIZE_64) {
+		dwp_start = vm_page_delayed_work_get_ctx();
+	}
 	if (dwp_start == NULL) {
 		dwp_start = &dw_array;
 		dw_limit = 1;
