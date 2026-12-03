@@ -21,13 +21,17 @@ constexpr uint64_t kFrameEnd = 1000000;
 constexpr uint64_t kRenderWakeBeforeT = 442;
 
 // QuartzCore 24B119 IOMFBDisplay::wait_for_relbuf_info(T) (0x1842ddecc): no block once T has passed or once the newest
-// notification's time1 plus 750 us is past T; otherwise one timed wait until T. In microseconds.
-uint64_t coreAnimationBlockUs(uint64_t vsyncTime, uint64_t now, uint64_t time1)
+// notification heard has a time1 plus 750 us past T; otherwise one timed wait, which the next notification ends
+// whatever its time (relbuf_info_callback signals, the wait does not look again) and T ends at the latest. In
+// microseconds; nextHeard 0 is no notification during the wait.
+uint64_t coreAnimationBlockUs(uint64_t vsyncTime, uint64_t now, uint64_t time1, uint64_t nextHeard = 0)
 {
     if (vsyncTime <= now)
         return 0;
     if (time1 + switch_relbuf_info::kFreshUs > vsyncTime)
         return 0;
+    if (nextHeard > now && nextHeard < vsyncTime)
+        return nextHeard - now;
     return vsyncTime - now;
 }
 
@@ -52,6 +56,24 @@ TEST(SwitchRelbufInfo, ALatchFromTheFrameBeforeNeverPassesForTheNextVsync)
         EXPECT_EQ(coreAnimationBlockUs(t, t - kRenderWakeBeforeT, released), kRenderWakeBeforeT);
 }
 
+TEST(SwitchRelbufInfo, ANotificationHeardDuringTheWaitEndsItWhateverItsTime)
+{
+    const uint64_t t = kFrameEnd + 650;
+    const uint64_t now = t - kRenderWakeBeforeT;
+    EXPECT_EQ(coreAnimationBlockUs(t, now, 0, now + 100), 100u);
+    EXPECT_EQ(coreAnimationBlockUs(t, now, kFrameEnd - kPeriodUs, now + 100), 100u);
+    EXPECT_EQ(coreAnimationBlockUs(t, now, 0, t + 100), kRenderWakeBeforeT);
+}
+
+TEST(SwitchRelbufInfoSource, AnIdleBufferSwapIsNeverAcceptedSoNeverSentForAsOnTheJ181Pipe)
+{
+    const std::string display = SourceText("../NativeLegacyDisplay.cpp");
+    const CodeText validate = Block(display, "bool validateSwap(const OriginalLegacySwapRequest *request) override");
+    EXPECT_TRUE(validate.has("for (unsigned offset = swapOptions; offset <= swapOptions + 8; offset += 4)"));
+    EXPECT_TRUE(validate.has("options = options && word(offset) == 0;"));
+    EXPECT_TRUE(validate.has("!options ||"));
+}
+
 TEST(SwitchRelbufInfoSource, TheFamilyOwnsTypeSevenAndEachLatchFeedsItsSender)
 {
     const std::string display = SourceText("../NativeLegacyDisplay.cpp");
@@ -74,8 +96,8 @@ TEST(SwitchRelbufInfoSource, TheFamilyOwnsTypeSevenAndEachLatchFeedsItsSender)
     EXPECT_TRUE(notify.has("KDBG(SWITCH_KDBG_CODE(SWITCH_KDBG_RELBUF), swap, released,"));
     EXPECT_FALSE(notify.has("IOLock"));
 
-    const CodeText newClient =
-        Block(display, "IOReturn newUserClient(task_t task, void *security, UInt32 type, IOUserClient **client) override");
+    const CodeText newClient = Block(
+        display, "IOReturn newUserClient(task_t task, void *security, UInt32 type, IOUserClient **client) override");
     EXPECT_TRUE(newClient.before("#if !SWITCH_IPSW_KIND_24B119", "answerPowerRequests(*client);"));
 
     const CodeText retireThrough =

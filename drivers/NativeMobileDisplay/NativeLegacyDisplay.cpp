@@ -5376,8 +5376,8 @@ public:
 
 #if SWITCH_IPSW_KIND_24B119
     // Active scanout starts after DC A's vertical blanking: Presentation_time is FRAME_END plus this lead, inside
-    // QuartzCore's 1500 us future frame-info bound. Core Animation's vsync time T lands the same 650 us past the frame
-    // end (recorder captures, give or take 30 us).
+    // QuartzCore's 1500 us future frame-info bound. The 650 us was fitted from device logs, not read from QuartzCore;
+    // one recorder capture puts Core Animation's vsync time T at the same point, give or take 30 us.
     static constexpr uint64_t kPresentationLeadUs = 650;
     static inline uint64_t presentationLeadTicksCache = 0;
     static inline bool relbufSent = false;
