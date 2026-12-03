@@ -700,10 +700,14 @@ int computeReadiness(SwitchMetalCommandBuffer *cb, const SwitchMetalSegment &ran
 // TegraGM20BMetalComputeAdmission.mm: an admitted dispatch's textures and buffers, and the encoder's resources it may reach
 void kernelUses(SwitchMetalCommandBuffer *cb, size_t at, std::vector<gm20b::KernelUse> &uses);
 
-// TegraGM20BMetalFootprint.mm: the idle give-back's line, `relieved` the bytes malloc gave back, `passes` and `kept` what the
-// passes' copies and the kept surface imports held until then
+// TegraGM20BMetalFootprint.mm: the give-back's line, one per release (memory pressure, the going-clean warning, the
+// background), `why` its cause, `relieved` the bytes malloc gave back, `kept` what the kept surface imports held until
+// then
+#if SWITCH_METAL_DIAGNOSTICS
+void logGivenBack(const char *why, size_t relieved, const gm20b::Device::Trimmed &kept,
+                  const gm20b::Device::PurgeStats &purge);
+#endif
 #if SWITCH_METAL_STATS
-void logGivenBack(size_t relieved, const gm20b::Device::Trimmed &kept, const gm20b::Device::PurgeStats &purge);
 // The memory line, on the stall line's tick (its queue owns the line's state): what the device holds by kind beside the
 // process's footprint and its limit, whenever either moved since the last
 void gm20bMemoryTick();
