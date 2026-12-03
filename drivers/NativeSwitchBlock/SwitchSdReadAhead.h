@@ -101,11 +101,15 @@ struct SwitchSdReadAhead {
         awake = true;
     }
 
-    // The driver's buffer is gone and nothing of it is in flight.
-    void released()
+    // The driver's buffer is going and nothing of it is in flight. False, and nothing done, while a read still copies
+    // out of it: freeing the buffer then would pull it from under the copy.
+    bool released()
     {
+        if (pins)
+            return false;
         end();
         nextLba = 0;
+        return true;
     }
 };
 

@@ -501,11 +501,27 @@ TEST(SdReadAhead, AWriteStartsTheRunAgain)
     EXPECT_EQ(m.wrong + m.failed, 0u);
 }
 
+// The buffer's memory is freed after released(): not under a read that is still copying out of it.
+TEST(SdReadAhead, ABufferIsNotReleasedUnderACopy)
+{
+    Model m;
+    const uint64_t next = m.walkUntilBuffered(kFirst);
+    bool released = true;
+    m.duringCopy = [&] {
+        released = m.ahead.released();
+        EXPECT_EQ(m.ahead.state, SwitchSdAheadState::kValid);
+    };
+    EXPECT_EQ(m.read(next, kRead), SwitchSdAheadRead::kAnswered);
+    EXPECT_FALSE(released);
+    EXPECT_TRUE(m.ahead.released());
+    EXPECT_EQ(m.wrong + m.failed, 0u);
+}
+
 TEST(SdReadAhead, AReleasedBufferAnswersNothingAndTheRunStartsAgain)
 {
     Model m;
     const uint64_t next = m.walkUntilBuffered(kFirst);
-    m.ahead.released();
+    EXPECT_TRUE(m.ahead.released());
     for (unsigned i = 0; i < kSwitchSdAheadRun; ++i)
         EXPECT_EQ(m.read(next + i * kRead, kRead), SwitchSdAheadRead::kAlone);
     EXPECT_EQ(m.read(next + kSwitchSdAheadRun * kRead, kRead), SwitchSdAheadRead::kQueued);

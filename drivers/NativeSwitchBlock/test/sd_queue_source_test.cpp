@@ -270,7 +270,7 @@ TEST(SdQueueSource, TheDriverTellsTheReadAheadEveryEventThatEndsIt)
     EXPECT_TRUE(Search(body("void NativeSwitchBlock::verifyFilesCard("),
                        R"(__atomic_store_n\(&filesOnline, false, __ATOMIC_RELEASE\);\s*ahead\.end\(\);)"));
     EXPECT_TRUE(Search(body("void NativeSwitchBlock::releaseResources("),
-                       R"(ahead\.released\(\);\s*switch_dma_free\(&aheadMemory\);)"));
+                       R"(if \(!ahead\.released\(\)\)\s*panic\([^;]*\);\s*switch_dma_free\(&aheadMemory\);)"));
     EXPECT_EQ(Count(driver(), "ahead.state"), 0u);
     EXPECT_EQ(Count(driver(), "ahead.awake"), 0u);
 }

@@ -5266,7 +5266,8 @@ void NativeSwitchBlock::releaseResources()
         trim = {};
     }
     freeAdma();
-    ahead.released();
+    if (!ahead.released())
+        panic("SwitchSD: read-ahead buffer released while %u reads copy from it", ahead.pins);
     switch_dma_free(&aheadMemory);
     switch_dma_free(&sinkMemory);
     sinkPA = 0;
