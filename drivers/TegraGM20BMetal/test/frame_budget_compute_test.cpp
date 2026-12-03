@@ -57,7 +57,10 @@ constexpr Budget kBudget[kSteps] = {
     {"dispatch, the kernel before", 0.5, {4580, 4580, 4580}},
     {"begin a compute encoder", 1, {1360, 1360, 1360}},
     {"end a compute encoder", 1, {2450, 2400, 2400}},
-    {"new heap pyramid", 2, {13500, 13350, 13300}},
+    // Core Animation makes a variable blur's pyramid new at each draw of it (variable_blur_surface 0x1844159a0), so
+    // this is the recording thread's every frame. Its levels' store views are made with it, each of the chain's own
+    // header (fx::mipChainLevelView): laid out one by one they cost 2,400 instructions more.
+    {"new heap pyramid", 2, {10700, 10650, 10600}},
     {"hand a heap pyramid back", 1, {740, 710, 710}},
 };
 
@@ -209,6 +212,10 @@ struct Cost {
     Meter meter;
     uint64_t worker = UINT64_MAX;
     uint64_t callsRecording = 0, callsWorker = 0;
+    // the kernel calls by method of the submit worker, and of any thread but it, the recorder and the memory release's
+    // queue; and those other threads' calls in the round that made fewest
+    uint64_t workerCalls[kMethods] = {}, otherCalls[kMethods] = {};
+    uint64_t fewestOthers = UINT64_MAX;
     uint64_t workerLocks =
         UINT64_MAX;  // the locks the submit worker's encode took (encode_profile.h EncodeCount::Locks)
 };
@@ -267,9 +274,13 @@ Cost frame(Route route, uint64_t workerTid)
         const uint64_t worker1 = threadInstructions(workerTid);
         if (worker0 != UINT64_MAX && worker1 != UINT64_MAX)
             c.worker = worker1 - worker0 - std::min(worker1 - worker0, k.modelOthers.load());
+        c.fewestOthers = 0;
         for (size_t i = 0; i < kMethods; i++) {
+            c.workerCalls[i] = k.calls[CallerWorker][i];
+            c.otherCalls[i] = k.calls[CallerOther][i];
             c.callsRecording += k.calls[CallerRecorder][i];
-            c.callsWorker += k.calls[CallerWorker][i];
+            c.callsWorker += c.workerCalls[i];
+            c.fewestOthers += c.otherCalls[i];
         }
         c.workerLocks = workerLocks() - locks0;
     }
@@ -298,9 +309,30 @@ Cost fewest(Route route, uint64_t workerTid)
         best.worker = std::min(best.worker, c.worker);
         best.callsRecording = std::max(best.callsRecording, c.callsRecording);
         best.callsWorker = std::min(best.callsWorker, c.callsWorker);
+        best.fewestOthers = std::min(best.fewestOthers, c.fewestOthers);
+        for (size_t i = 0; i < kMethods; i++) {
+            best.workerCalls[i] = std::max(best.workerCalls[i], c.workerCalls[i]);
+            best.otherCalls[i] = std::max(best.otherCalls[i], c.otherCalls[i]);
+        }
         best.workerLocks = std::min(best.workerLocks, c.workerLocks);
     }
     return best;
+}
+
+// A route's kernel calls by caller and kind, as frame_budget_test.cpp's expectFrameCalls holds a frame's: the worker's
+// are its writer promise and its jobs in every round, and any other thread makes at most one chunk ahead in a round
+// (the setBytes pool's grow) and nothing in the round that made fewest. So no thread but the frame's two does any of
+// a dispatch's work a frame: a kernel made at each frame's dispatch on the compiler's queue would show here.
+void expectRouteCalls(const Cost &c, const char *route)
+{
+    for (size_t i = 0; i < kMethods; i++) {
+        if (i != TegraGM20BMethodSubmitJob && i != TegraGM20BMethodWriterPromise)
+            EXPECT_EQ(c.workerCalls[i], 0u) << route << ": the worker's method " << i;
+        const bool chunk = i == TegraGM20BMethodBoAlloc || i == TegraGM20BMethodMap || i == TegraGM20BMethodVmBind ||
+                           i == TegraGM20BMethodResourceSetCreate;
+        EXPECT_LE(c.otherCalls[i], chunk ? 1u : 0u) << route << ": another thread's method " << i;
+    }
+    EXPECT_EQ(c.fewestOthers, 0u) << route << ": another thread called the kernel in every round";
 }
 
 double perCall(const Meter &m, int s)
@@ -364,12 +396,13 @@ TEST(GM20BFrameBudgetCompute, APyramidsDispatchesUnderTheirCeilingsBesideItsRend
              double(kept.worker) / kUnits, double(kept.worker) / kUnits / kInstructionsPerUs,
              double(fresh.worker) / kUnits, double(fresh.worker) / kUnits / kInstructionsPerUs);
     put(line);
-    snprintf(line, sizeof line,
-             "compute budget: kernel calls a frame, recording thread and submit worker: render passes %llu and %llu, kept "
-             "pyramids %llu and %llu, heap pyramids %llu and %llu\n",
-             (unsigned long long)passes.callsRecording, (unsigned long long)passes.callsWorker,
-             (unsigned long long)kept.callsRecording, (unsigned long long)kept.callsWorker,
-             (unsigned long long)fresh.callsRecording, (unsigned long long)fresh.callsWorker);
+    snprintf(
+        line, sizeof line,
+        "compute budget: kernel calls a frame, recording thread and submit worker: render passes %llu and %llu, kept "
+        "pyramids %llu and %llu, heap pyramids %llu and %llu\n",
+        (unsigned long long)passes.callsRecording, (unsigned long long)passes.callsWorker,
+        (unsigned long long)kept.callsRecording, (unsigned long long)kept.callsWorker,
+        (unsigned long long)fresh.callsRecording, (unsigned long long)fresh.callsWorker);
     put(line);
     snprintf(line, sizeof line,
              "compute budget: the locks the submit worker's encode takes a frame at least: render passes %llu, kept "
@@ -389,6 +422,8 @@ TEST(GM20BFrameBudgetCompute, APyramidsDispatchesUnderTheirCeilingsBesideItsRend
     EXPECT_EQ(fresh.callsRecording, 0u);
     EXPECT_LE(kept.callsWorker, 3u);
     EXPECT_LE(fresh.callsWorker, 3u);
+    expectRouteCalls(kept, "kept pyramids");
+    expectRouteCalls(fresh, "heap pyramids");
     EXPECT_GT(kept.worker, 0u) << "the worker's instructions read as none";
     EXPECT_LE(double(kept.worker) / kUnits, kWorkerDispatch[kBuild]);
     EXPECT_LE(double(fresh.worker) / kUnits, kWorkerFreshDispatch[kBuild]);

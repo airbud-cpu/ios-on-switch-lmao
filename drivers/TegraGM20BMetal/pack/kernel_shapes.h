@@ -21,7 +21,7 @@ namespace probe {
 struct Shape {
     uint32_t threads[3] = {};
     uint32_t edge[3] = {};
-    bool regionMode = false;
+    uint8_t regionMode = gm20b::kComputeRegionNone;
     bool factsOnly = false;  // tg=0,0,0: populate PackComputeFacts without emitting a PackKernel
     std::string form;        // "f" or "d"
     uint64_t options = 0;
@@ -201,7 +201,8 @@ inline bool parse(const std::string &line, Shape &s, std::string &why)
                 why = "an invalid local size or edge";
                 return false;
             }
-            s.regionMode |= s.edge[i] != 0;
+            if (s.edge[i] != 0)
+                s.regionMode = gm20b::kComputeRegionSplit;
         }
     }
     std::string text;

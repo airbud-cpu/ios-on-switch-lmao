@@ -116,22 +116,27 @@ struct PyramidFormats {
     uint32_t sourceWindow = 0, viewWindow = 0;
 };
 
-// Kernel `i`'s record as Core Animation's variable blur dispatches a kernel over its pyramid of `levels` levels (24B119
-// create_variable_blur_mip_surface): `threads` a threadgroup, made for a `block` imageblock, reading texture 0 (of
-// `sourceLevels` levels: the base copy's source of one, the downsample's pyramid) and storing texture 1's levels, each
-// through a view of its own (pack.h kernelLevelView)
-inline gm20b::PackKernel pyramidRecord(uint32_t i, uint32_t maxThreads, const uint32_t threads[3],
-                                       const uint32_t block[2], uint32_t sourceLevels, uint32_t levels,
-                                       const PyramidFormats &f = {})
+// Kernel `i`'s key and record as Core Animation's variable blur dispatches a kernel over its pyramid of `levels` levels
+// (24B119 create_variable_blur_mip_surface): `threads` a threadgroup, made for a `block` imageblock, reading texture 0
+// (of `sourceLevels` levels: the base copy's source of one, the downsample's pyramid) and storing texture 1's levels,
+// each through a view of its own (pack.h kernelLevelView)
+inline std::string pyramidKey(uint32_t i, uint32_t maxThreads, const uint32_t threads[3], const uint32_t block[2],
+                              uint32_t sourceLevels, uint32_t levels, const PyramidFormats &f = {})
 {
     gm20b::AirHash air;
     air.fill(uint8_t(kKernelSeed + i));
     const gm20b::BoundTexture bound[2] = {{0, f.source, MTLTextureType2D, sourceLevels, 1, {2, 3, 4, 5}},
                                           {1, f.pyramid, MTLTextureType2D, levels, 1, {2, 3, 4, 5}}};
+    return gm20b::computeKey(air, "", maxThreads, false, threads, "", gm20b::computeTextures(bound, 2), "", false,
+                             gm20b::computeImageblock(block));
+}
+
+inline gm20b::PackKernel pyramidRecord(uint32_t i, uint32_t maxThreads, const uint32_t threads[3],
+                                       const uint32_t block[2], uint32_t sourceLevels, uint32_t levels,
+                                       const PyramidFormats &f = {})
+{
     gm20b::PackKernel k = {};
-    k.keyHash = gm20b::computeKeyHash(gm20b::computeKey(air, "", maxThreads, false, threads, "",
-                                                        gm20b::computeTextures(bound, 2), "", false,
-                                                        gm20b::computeImageblock(block)));
+    k.keyHash = gm20b::computeKeyHash(pyramidKey(i, maxThreads, threads, block, sourceLevels, levels, f));
     k.regionWord = -1;
     k.qmd[kThreadsWord] = threads[0] << 16;
     k.qmd[kThreadsWord + 1] = threads[1] | threads[2] << 16;

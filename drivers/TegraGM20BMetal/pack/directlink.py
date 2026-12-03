@@ -69,7 +69,7 @@ TIER_ALIGN, PREFETCH = 128 << 10, 0x1000
 
 U32_STRUCT = struct.Struct('<I')
 DFKY_STRUCT = struct.Struct('<QQQ')
-FACTS_STRUCT = struct.Struct('<3I')
+FACTS_STRUCT = struct.Struct('<4I')
 HEADER_STRUCT = struct.Struct('<8I')
 ENTRY_UNPACK = struct.Struct('<HBBBBBB').unpack_from
 PUSH_UNPACK = struct.Struct('<33I').unpack_from

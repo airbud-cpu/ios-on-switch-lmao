@@ -72,6 +72,23 @@ TEST_F(CAPassLog, OnSetsTheMemorylessOptionBeforeTheLogItWidensAndOffClearsThemI
     EXPECT_EQ(table.sets, (std::vector<std::pair<unsigned, bool>>{{2, false}, {5, false}}));
 }
 
+// 24B119 has the backdrop log (option 27): it is switched inside the pass log's two, and a build without it loses
+// only those lines
+TEST_F(CAPassLog, TheBackdropLogIsSwitchedWithThePassLogWhereTheBuildHasIt)
+{
+    table.names = k24B119;
+    table.names.insert(table.names.begin() + 1, "CA_PRINT_BACKDROPS");
+    ASSERT_TRUE(caPassLog(kCalls, true));
+    EXPECT_EQ(table.sets, (std::vector<std::pair<unsigned, bool>>{{6, true}, {1, true}, {3, true}}));
+    table.sets.clear();
+    ASSERT_TRUE(caPassLog(kCalls, false));
+    EXPECT_EQ(table.sets, (std::vector<std::pair<unsigned, bool>>{{3, false}, {1, false}, {6, false}}));
+    table.sets.clear();
+    table.names = {"CA_PRINT_BACKDROPS", "CA_PRINT_OFFSCREENS"};
+    EXPECT_FALSE(caPassLog(kCalls, true));
+    EXPECT_TRUE(table.sets.empty());
+}
+
 TEST_F(CAPassLog, ATableLackingEitherOptionSetsNothing)
 {
     table.names = {"CA_COLOR_FLUSH", "CA_PRINT_OFFSCREENS"};
@@ -106,6 +123,20 @@ TEST(CAPassLine, APassLineOpensWithItsRenderNumberAndItsKind)
     EXPECT_FALSE(caPassLine("SwitchMetal: ca-pass 0 12 [7][RENDER] s:framebuffer"));
     for (const char *cut : {"", "[", "[7", "[7]", "[7][", "[7][REN"})
         EXPECT_FALSE(caPassLine(cut)) << cut;
+}
+
+// capture_backdrop's lines as 24B119's format strings give them (tools/devicerun/ca_passes.py BACKDROP, ROUTE)
+TEST(CAPassLine, ABackdropsCaptureAndWhatBecameOfItByComputeAreKept)
+{
+    EXPECT_TRUE(caBackdropLine("backdrop 0xc27d17c00; update 1; group 0xc2a004000 \"glass\" size 1; [0 40; 1280 x "
+                               "496]:\n  copying to surface [0 10; 320 x 124] scale 0.25:\n"));
+    EXPECT_TRUE(caBackdropLine("  -> compute capture succeeded\n"));
+    EXPECT_TRUE(caBackdropLine("  -> compute capture failed, using render path\n"));
+    EXPECT_FALSE(caBackdropLine("backdrop 0xc27d17c00 rect [0 40; 1280 x 496]\n"));
+    EXPECT_FALSE(caBackdropLine("backdrop 0xc27d17c00 complete\n"));
+    EXPECT_FALSE(caBackdropLine("  applying 2 merged group filters (lst 0xc27d17c00)\n"));
+    EXPECT_FALSE(caBackdropLine("[7][RENDER] s:framebuffer\n"));
+    EXPECT_FALSE(caBackdropLine(""));
 }
 
 const char *endless(unsigned)

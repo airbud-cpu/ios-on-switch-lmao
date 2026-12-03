@@ -27,11 +27,18 @@ While a capture is open the driver adds lines of its own among them (ca_pass_log
 may store as it is made, with its format and level count, and each dispatch over one, with the formats of the texture
 it reads and of the pyramid it stores. The report prints them as two small tables: what Core Animation's compute
 variable blur was handed.
-
 It also adds a line at each raw submission of a command buffer: how many textures and buffers the process has made
 that no submission has named yet (they wait in the driver's fresh queue for their first contents), and how many of
 them this submission named. Any process with the driver can be asked (the notification's last part is its name), so
 the report says, by process, whether anything waited while it drew.
+
+A backdrop's capture is a pass with the reason backdrop-copy, whose line has the size of the surface the capture is
+drawn into and nothing of what it reads. The rectangle captured, the surface and the backdrop's scale are in another
+of QuartzCore's logs, CA_PRINT_BACKDROPS (CA::OGL::capture_backdrop: "backdrop 0x<id>; update ...; group ... size ...;
+[x y; w x h]:" then "copying to surface [x y; w x h] scale <s>:"). That scale is the one Core Animation chooses its
+capture's downsampling by: none at 0.5 or more, one step from 0.25, two below. Where a capture holds those lines the
+report tables them and counts the captures in each band; where it holds none it lists the capture passes by size and
+says the scale is not in the log.
 """
 
 import argparse
@@ -56,6 +63,15 @@ FACT_DISPATCH = re.compile(
     r'^\[switch\] dispatch (?P<kernel>\S+) source format (?P<source>\d+) levels (?P<source_levels>\d+) '
     r'into format (?P<format>\d+) levels (?P<levels>\d+)$'
 )
+BACKDROP = re.compile(
+    r'^backdrop 0x[0-9a-fA-F]+; update -?\d+; group \S+ "(?P<group>[^"]*)" size \d+; '
+    r'\[-?\d+ -?\d+; (?P<w>\d+) x (?P<h>\d+)\]:\s+'
+    r'copying to surface \[-?\d+ -?\d+; (?P<sw>\d+) x (?P<sh>\d+)\] scale (?P<scale>[-+.\deE]+):'
+)
+# What capture_backdrop says became of a capture it tried by compute
+ROUTE = re.compile(r'^\s*-> (?P<route>compute [^\n]*?)\s*$')
+# The backdrop's scale from which Core Animation's capture does not downsample, and from which it downsamples once
+BANDS = ((0.5, '0.5 or more'), (0.25, '0.25 to under 0.5'), (0.0, 'under 0.25'))
 HEAD = re.compile(r'^\[(?P<render>\d+)\]\[(?P<kind>RENDER|COMPUTE)(?P<coalesced> COALESCED)?\](?P<rest>.*)$', re.DOTALL)
 FLAGS = re.compile(r' \((?P<which>offscreen|group)-flags \[(?P<names>[^\]]*)\]\)')
 SIZE = re.compile(
@@ -159,6 +175,10 @@ class Capture:
     dispatches: Counter = field(default_factory=Counter)
     # by process, each raw submission's (waiting, named): what waited in the fresh queue and what it named of that
     fresh: dict[int, list[tuple[int, int]]] = field(default_factory=dict)
+    # QuartzCore's backdrop lines: (group, rectangle's size, surface's size, scale) of each capture, and what it says
+    # became of each it tried by compute
+    backdrops: Counter = field(default_factory=Counter)
+    routes: Counter = field(default_factory=Counter)
 
     @property
     def missing(self) -> int:
@@ -194,6 +214,14 @@ def parse(records: Iterable[dict]) -> Capture:
         if dispatch:
             key = (dispatch['kernel'], *(int(dispatch[k]) for k in ('source', 'source_levels', 'format', 'levels')))
             capture.dispatches[key] += 1
+            continue
+        backdrop, route = BACKDROP.match(kept['line']), ROUTE.match(kept['line'])
+        if backdrop:
+            sizes = tuple(int(backdrop[k]) for k in ('w', 'h', 'sw', 'sh'))
+            capture.backdrops[(backdrop['group'], *sizes, float(backdrop['scale']))] += 1
+            continue
+        if route:
+            capture.routes[route['route']] += 1
             continue
         one = parse_line(kept['line'])
         if one is None:
@@ -256,6 +284,33 @@ def fresh_table(capture: Capture) -> list[str]:
     return out
 
 
+def band(scale: float) -> str:
+    """Return the band of a backdrop's scale by what Core Animation's capture does at it."""
+    return next(name for floor, name in BANDS if scale >= floor)
+
+
+def backdrop_tables(capture: Capture) -> list[str]:
+    """Return what the capture says of its backdrop captures: each one's rectangle, surface and scale, or its lack."""
+    out = []
+    if capture.backdrops:
+        out.append("backdrop captures (QuartzCore's CA_PRINT_BACKDROPS lines, all frames):")
+        for (group, w, h, sw, sh, scale), n in sorted(capture.backdrops.items(), key=lambda kv: (-kv[1], kv[0])):
+            out.append(f'  {n:5d}  [{w} x {h}] copied to a surface of [{sw} x {sh}] at scale {scale:g}  "{group}"')
+        bands = Counter()
+        for (*_, scale), n in capture.backdrops.items():
+            bands[band(scale)] += n
+        out.append('backdrop captures by scale: ' + ', '.join(f'{name} {bands[name]}' for _, name in BANDS))
+        if capture.routes:
+            out.append('compute captures: ' + ', '.join(f'{r} {n}' for r, n in sorted(capture.routes.items())))
+        return out
+    sizes = Counter((p.width, p.height) for f in capture.frames for p in f.passes if 'backdrop-copy' in p.offscreen)
+    if sizes:
+        out.append(
+            f'backdrop captures: {sum(sizes.values())} backdrop-copy passes, by the surface each is drawn into; no '
+            "rectangle and no scale (the capture has none of CA_PRINT_BACKDROPS' lines):"
+        )
+        out += [f'  {n:5d}  [{w} x {h}]' for (w, h), n in sorted(sizes.items(), key=lambda kv: (-kv[1], kv[0]))]
+    return out
 def report(capture: Capture, each: bool) -> str:
     frames, unparsed = capture.frames, capture.unparsed
     out = [f'{len(frames)} frames, {sum(len(f.passes) for f in frames)} pass lines']
@@ -266,6 +321,7 @@ def report(capture: Capture, each: bool) -> str:
         out += [f'  {line}' for line in unparsed[:5]]
     out += pyramid_tables(capture)
     out += fresh_table(capture)
+    out += backdrop_tables(capture)
     if not frames:
         return '\n'.join(out)
     counted = [f.counted for f in frames]

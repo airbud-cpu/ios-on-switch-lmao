@@ -3,9 +3,12 @@
 // CA::OGL::MetalContext::create_variable_blur_mip_surface records it (facade_compute.h encodePyramid): one private
 // mipmapped texture made to be rendered, sampled and written through imageblock slices, read at slot 0 and stored a
 // level at a time through slot 1 in one encoder. The records name each level's view (pack.h kernelLevelView), which
-// device_level_views_test.cpp holds to the headers the dispatch binds.
+// device_level_views_test.cpp holds to the headers the dispatch binds. The device is a client process's (no
+// metal_prepare before its open): every process's Core Animation takes this path, not the render server's alone, whose
+// device frame_budget_compute_test.cpp builds the same pyramid on.
 #include "facade_compute.h"
 #include "reflection_blob_writer.h"
+#include "../gm20b_cache.h"
 #include "MetalABI.h"
 
 #include <gtest/gtest.h>
@@ -28,6 +31,9 @@ constexpr uint32_t kCodesWord0 = 0x60d49204, kHalfTwinWord0 = 0x58d49203;
 constexpr MTLPixelFormat kHalfFloat = MTLPixelFormatRGBA16Float;
 // RGB10A8_2P_XR10 and its sRGB twin: what an extended-range context's surfaces are where they keep their alpha
 constexpr uint32_t kExtendedRangeSources[] = {550, 551};
+// A pair the pack holds no kernel for, whose two kernels the device's compiler is held to have refused
+constexpr MTLPixelFormat kUnforeseen = MTLPixelFormatRGBA8Unorm;
+constexpr char kRefusal[] = "the translator's reason";
 
 id<MTLTexture> texture(uint32_t levels, MTLTextureUsage usage, MTLPixelFormat format = MTLPixelFormatBGRA8Unorm)
 {
@@ -92,6 +98,16 @@ protected:
                                       {kernelStateHash(kDown, maxThreads), true, readsOneStoresTheOther()}});
         gDevice = open(writePack(packKey(MTLPixelFormatBGRA8Unorm), kernels, facts, true, reflections));
         ASSERT_TRUE(gDevice != nil);
+        gm20b::RecordCache cache;
+        ASSERT_TRUE(cache.attach(dir(), 0, 1 << 20));
+        const PyramidFormats unforeseen = {kUnforeseen, kUnforeseen};
+        for (const std::string &key :
+             {pyramidKey(kCopy, maxThreads, kPyramidCopyThreads, kPyramidCopyBlock, 1, kLevels, unforeseen),
+              pyramidKey(kDown, maxThreads, kPyramidStepThreads, kPyramidStepBlock, kLevels, kLevels, unforeseen)}) {
+            gm20b::CacheKey refused;
+            refused.key = "kernel | " + key;
+            ASSERT_TRUE(cache.storeKernel(refused, nullptr, kRefusal));
+        }
         metal_complete_states(dir().c_str());
         const std::string bytes = kernelLibrary();
         dispatch_data_t data =
@@ -169,6 +185,46 @@ TEST_F(FacadePyramid, AnExtendedRangeContextsPyramidIsBuiltByItsKernelsOnTheRawP
         EXPECT_EQ(b.path, "gm20b");
         EXPECT_EQ(b.launched, kLevels - 1);
     }
+}
+
+// A pyramid over a pair of formats the pack holds no kernel for, whose kernels the compiler refused: each command
+// buffer that builds it fails, frame after frame while it is drawn, and each kernel is named once, with the reason and
+// its key, which holds each texture's format and level count. That line is how a device says which key the pack's lines
+// did not foresee.
+TEST_F(FacadePyramid, ARefusedKernelIsNamedOnceWithItsFormatsAndLevels)
+{
+    ASSERT_TRUE(gCopy != nil && gDown != nil);
+    id<MTLBuffer> uniforms = [gDevice newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    id<MTLTexture> source = texture(1, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, kUnforeseen);
+    id<MTLTexture> pyramid =
+        texture(kLevels, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | kBlockWritesUsage, kUnforeseen);
+    ASSERT_TRUE(source != nil && pyramid != nil);
+    testing::internal::CaptureStderr();
+    for (int frame = 0; frame < 3; frame++) {
+        const Built b = build(source, pyramid, uniforms);
+        EXPECT_EQ(b.status, MTLCommandBufferStatusError) << frame;
+        EXPECT_EQ(b.path, "error:compute.nokernel") << frame;
+    }
+    const std::string said = testing::internal::GetCapturedStderr();
+    fputs(said.c_str(), stderr);
+    const std::string format = std::to_string(unsigned(kUnforeseen)), levels = std::to_string(kLevels);
+    const std::string refused = "SwitchMetal: a kernel the pack lacks is refused at ";
+    const std::string copy = refused + "20,20,1 threads: " + kRefusal + " | " + kernelName(kCopy) + " ";
+    const std::string down = refused + "16,16,1 threads: " + kRefusal + " | " + kernelName(kDown) + " ";
+    size_t copies = 0, downs = 0;
+    for (size_t at = 0, end; (end = said.find('\n', at)) != std::string::npos; at = end + 1) {
+        const std::string line = said.substr(at, end - at);
+        if (!line.compare(0, copy.size(), copy)) {
+            copies++;
+            EXPECT_NE(line.find("tex=0:" + format + ":2:1:1:"), std::string::npos) << line;
+            EXPECT_NE(line.find(",1:" + format + ":2:" + levels + ":1:"), std::string::npos) << line;
+        } else if (!line.compare(0, down.size(), down)) {
+            downs++;
+            EXPECT_NE(line.find("tex=0:" + format + ":2:" + levels + ":1:"), std::string::npos) << line;
+        }
+    }
+    EXPECT_EQ(copies, 1u) << said;
+    EXPECT_LE(downs, 1u) << said;
 }
 
 }  // namespace

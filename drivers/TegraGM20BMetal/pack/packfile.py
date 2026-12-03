@@ -819,7 +819,9 @@ def pipeline_sections(
 def compute_facts_bytes(facts: list[dict]) -> bytes:
     """Give the PackComputeStates section: each compute state's answers, ascending by its key's hash."""
     return b''.join(
-        struct.pack('<QIIII', f['hash'], f['max_threads'], f['execution_width'], f['static_memory'], 0)
+        struct.pack(
+            '<QIIII', f['hash'], f['max_threads'], f['execution_width'], f['static_memory'], f.get('flags', 0)
+        )
         for f in sorted(facts, key=lambda f: f['hash'])
     )
 

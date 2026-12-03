@@ -89,7 +89,8 @@ struct RequestStage {
 // A kernel at one dispatch shape and its bindings (TegraGM20BMetalDirect.h KernelDispatch), and its descriptor's stage input
 struct KernelRequest {
     uint32_t maxThreads = 0;
-    bool multipleOfWidth = false, regionMode = false;
+    bool multipleOfWidth = false;
+    uint8_t regionMode = 0;
     uint32_t threads[3] = {};
     uint32_t memory[kRequestBindLimit] = {};
     uint32_t imageblock[2] = {};

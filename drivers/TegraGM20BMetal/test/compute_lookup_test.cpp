@@ -463,7 +463,60 @@ TEST(GM20BComputeLookup, RegionSpecializationDoesNotAliasUniformKernelAndReusesW
     EXPECT_EQ(made, 2u);
     gm20b::AirHash hash{};
     EXPECT_NE(gm20b::computeKey(hash, "", 0, false, uniform.threads.data(), "", "", ""),
-              gm20b::computeKey(hash, "", 0, false, region.threads.data(), "", "", "", true));
+              gm20b::computeKey(hash, "", 0, false, region.threads.data(), "", "", "", gm20b::kComputeRegionSplit));
+}
+
+TEST(GM20BComputeLookup, MaskedEdgeDispatchRunsOneWholeThreadgroupRegionAndKeysDistinctly)
+{
+    const auto masked = gm20b::computeDispatch({307, 195, 1}, {32, 32, 1}, true, 1024, true);
+    ASSERT_EQ(masked.reason, gm20b::ComputeDispatch::Ready);
+    EXPECT_TRUE(masked.multi);
+    EXPECT_TRUE(masked.masked);
+    EXPECT_EQ(masked.count, 1u);
+    EXPECT_EQ(masked.grid, (std::array<uint32_t, 3>{307, 195, 1}));
+    EXPECT_EQ(masked.nominal, (std::array<uint32_t, 3>{32, 32, 1}));
+    EXPECT_EQ(masked.groups, (std::array<uint64_t, 3>{10, 7, 1}));
+    EXPECT_EQ(masked.regions[0].local, (std::array<uint32_t, 3>{32, 32, 1}));
+    EXPECT_EQ(masked.regions[0].groups, (std::array<uint32_t, 3>{10, 7, 1}));
+    EXPECT_EQ(masked.regions[0].base, (std::array<uint32_t, 3>{0, 0, 0}));
+
+    uint32_t words[8] = {};
+    ASSERT_TRUE(gm20b::computeRegionWords(masked.regions[0].base, masked.grid, masked.nominal, words));
+    EXPECT_EQ(words[0], 0u);
+    EXPECT_EQ(words[1], 0u);
+    EXPECT_EQ(words[2], 0u);
+    EXPECT_EQ(words[4], 307u);
+    EXPECT_EQ(words[5], 195u);
+    EXPECT_EQ(words[6], 1u);
+
+    const auto exact = gm20b::computeDispatch({64, 32, 1}, {32, 32, 1}, true, 1024, true);
+    EXPECT_EQ(exact.reason, gm20b::ComputeDispatch::Ready);
+    EXPECT_FALSE(exact.multi);
+    EXPECT_FALSE(exact.masked);
+    EXPECT_EQ(exact.count, 1u);
+
+    const auto byGroups = gm20b::computeDispatch({10, 7, 1}, {32, 32, 1}, false, 1024, true);
+    EXPECT_FALSE(byGroups.multi);
+    EXPECT_FALSE(byGroups.masked);
+
+    const gm20b::AirHash hash{};
+    const uint32_t threads[3] = {32, 32, 1};
+    const std::string plain = gm20b::computeKey(hash, "", 1024, false, threads, "", "", "", gm20b::kComputeRegionNone);
+    const std::string split = gm20b::computeKey(hash, "", 1024, false, threads, "", "", "", gm20b::kComputeRegionSplit);
+    const std::string mask = gm20b::computeKey(hash, "", 1024, false, threads, "", "", "", gm20b::kComputeRegionMasked);
+    EXPECT_EQ(plain.find(" | region="), std::string::npos);
+    EXPECT_NE(split.find(" | region=1"), std::string::npos);
+    EXPECT_NE(mask.find(" | region=2"), std::string::npos);
+    EXPECT_NE(split, mask);
+
+    gm20b::ComputeSpecialization a, b, c;
+    a.threads = b.threads = c.threads = {32, 32, 1};
+    a.regionMode = gm20b::kComputeRegionNone;
+    b.regionMode = gm20b::kComputeRegionSplit;
+    c.regionMode = gm20b::kComputeRegionMasked;
+    EXPECT_FALSE(a == b);
+    EXPECT_FALSE(a == c);
+    EXPECT_FALSE(b == c);
 }
 
 TEST(GM20BComputeLookup, RegionSetCannotAdmitPartialCompilationOrEraseRefusal)

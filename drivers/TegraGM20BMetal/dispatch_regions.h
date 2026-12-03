@@ -20,10 +20,11 @@ struct ComputeDispatch {
     std::array<ComputeRegion, 8> regions{};
     uint8_t count = 0, axis = 0;
     bool multi = false;
+    bool masked = false;
 };
 
 inline ComputeDispatch computeDispatch(std::array<uint64_t, 3> grid, const std::array<uint32_t, 3> &threads,
-                                       bool perThread, uint32_t maxThreads = 1024)
+                                       bool perThread, uint32_t maxThreads = 1024, bool maskEdge = false)
 {
     ComputeDispatch out;
     out.nominal = threads;
@@ -58,6 +59,16 @@ inline ComputeDispatch computeDispatch(std::array<uint64_t, 3> grid, const std::
     }
     if (out.reason != ComputeDispatch::Ready || !out.grid[0] || !out.grid[1] || !out.grid[2])
         return out;
+    if (perThread && maskEdge && out.multi) {
+        out.masked = true;
+        out.regions[0] = {
+            threads,
+            {uint32_t(out.groups[0]), uint32_t(out.groups[1]), uint32_t(out.groups[2])},
+            {0, 0, 0},
+        };
+        out.count = 1;
+        return out;
+    }
     for (uint8_t mask = 0; mask < 8; ++mask) {
         ComputeRegion region;
         bool live = true;

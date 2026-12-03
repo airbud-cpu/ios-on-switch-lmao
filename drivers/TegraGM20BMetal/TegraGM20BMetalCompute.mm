@@ -301,8 +301,9 @@ static MTLTextureDescriptor *kernelDescriptor(SwitchMetalTexture *t, SwitchMetal
         return gm20bComputeFails(_cb, gm20b::ComputeFailure::Invalid, PredCompute, 0,
                                  "a dispatch with no compute pipeline state set");
     const std::array<uint32_t, 3> t = {uint32_t(threads.width), uint32_t(threads.height), uint32_t(threads.depth)};
+    const bool maskEdge = perThread && (_state->_facts.flags & gm20b::kComputeFactsMaskGrid) != 0;
     const auto dispatch =
-        gm20b::computeDispatch({grid.width, grid.height, grid.depth}, t, perThread, _state->_threadLimit);
+        gm20b::computeDispatch({grid.width, grid.height, grid.depth}, t, perThread, _state->_threadLimit, maskEdge);
     const auto &groups = dispatch.groups;
     // threads per threadgroup past the state's maxTotalThreadsPerThreadgroup (or 1024), or none on an axis: a dispatch
     // Metal's API validation stops, which the command buffer fails with
@@ -332,7 +333,8 @@ static MTLTextureDescriptor *kernelDescriptor(SwitchMetalTexture *t, SwitchMetal
     if (gm20bCAPassCapture() && _textures[1])
         gm20bCAPassDispatch(_state->_libraryName, _textures[0] ? _textures[0]->_descriptor : nil,
                             _textures[1]->_descriptor);
-    bool sameShape = _shape.count == dispatch.count && _shape.multi == dispatch.multi;
+    bool sameShape =
+        _shape.count == dispatch.count && _shape.multi == dispatch.multi && _shape.masked == dispatch.masked;
     for (uint8_t i = 0; sameShape && i < dispatch.count; ++i)
         sameShape = _shape.regions[i].local == dispatch.regions[i].local;
     if (!sameShape)
@@ -345,7 +347,9 @@ static MTLTextureDescriptor *kernelDescriptor(SwitchMetalTexture *t, SwitchMetal
             for (uint8_t region = 0; region < dispatch.count; ++region) {
                 auto specialization = _specialization;
                 specialization.threads = dispatch.regions[region].local;
-                specialization.regionMode = dispatch.multi;
+                specialization.regionMode = dispatch.masked  ? gm20b::kComputeRegionMasked
+                                            : dispatch.multi ? gm20b::kComputeRegionSplit
+                                                             : gm20b::kComputeRegionNone;
                 _kernel->jobs[region] = _state->_kernels.request(specialization, [&](auto pending) {
                     gm20b::Completion *completion = gRM->completion.get();
                     if (!completion) {
@@ -398,7 +402,7 @@ static MTLTextureDescriptor *kernelDescriptor(SwitchMetalTexture *t, SwitchMetal
         failCommandBuffer(_cb, @"a compute kernel the shader compiler refused", MTLCommandBufferErrorInternal,
                           PredComputeKernel);
     }
-    Cmd m = cmd(OpDispatch, 3, perThread);
+    Cmd m = cmd(OpDispatch, 3, uint16_t((perThread ? 1u : 0u) | (maskEdge ? 2u : 0u)));
     m.c = uint64_t(t[0]) | uint64_t(t[1]) << 16 | uint64_t(t[2]) << 32;
     m.x = _cb->_extra.size();
     for (uint64_t v : {uint64_t(grid.width), uint64_t(grid.height), uint64_t(grid.depth), groups[0], groups[1],

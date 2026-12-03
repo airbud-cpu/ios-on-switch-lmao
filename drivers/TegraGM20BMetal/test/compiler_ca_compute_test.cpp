@@ -3,12 +3,14 @@
 // and its backdrop capture's, each at the threadgroup and imageblock size its caller sets on this device) through the
 // system shader compiler's engine, the translator alone: which of them this device makes, and what refuses the rest. A
 // kernel's explicit imageblock is compiled for the encoder's size (setImageblockWidth:height:, compute_key.h's ib
-// field), which the translator places in the threadgroup's shared memory.
+// field), which the translator places in the threadgroup's shared memory. And HW Test's probe of those level stores,
+// whose kernel is the app's own.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "TegraGM20BCompilerABI.h"
 #include "compiler_requests.h"
 #include "../compiler/compiler_engine.h"
+#include "../compute_facts_entry.h"
 #include "../compute_key.h"
 #include "../compute_record.h"
 #include "../gm20b_cache.h"
@@ -26,20 +28,8 @@
 
 namespace {
 
-#if SWITCH_CA_COMPUTE_KERNELS
-
-// What refuses a kernel, by a part of the engine's reason; a kernel not named is made. The backdrop capture's kernel is
-// one function specialized by a layer state's function constants, as a fragment state is (QuartzCore names each
-// "Kbd..._<fragment spec>", get_compute_pipeline_descriptor 0x18449e208): the list names none of those states.
-const std::map<std::string, std::string> kRefused = {
-    {"backdrop_capture_compute_tile_lph", "NeedsInput(FunctionConstant"},
-};
-
-std::string functionOf(const std::string &line)
-{
-    const size_t at = line.find(" | k ") + 5;
-    return line.substr(at, line.find(' ', at) - at);
-}
+// HW Test's default library as a request names it; SWITCH_HWTEST is its functions compiled from source
+constexpr char kHWTest[] = "/Applications/SwitchHWTest.app/default.metallib";
 
 struct View {
     uint16_t offset;
@@ -66,7 +56,7 @@ std::vector<View> views(const gm20b::ComputeRecord &record, uint32_t slot)
 
 struct CACompute : testing::Test {
     std::string root = compiler_test::systemRoot(getenv("SWITCH_QUARTZCORE"));
-    compiler_test::Requests made{root, {}};
+    compiler_test::Requests made{root, {{kHWTest, getenv("SWITCH_HWTEST")}}};
     switch_compiler::Engine engine;
     switch_compiler::SystemLibraries system{root};
 
@@ -128,6 +118,49 @@ struct CACompute : testing::Test {
                             "tex=0:" + std::to_string(source) + ":2:1:1:02030405,1:" + std::to_string(destination) +
                                 ":2:1:1:02030405");
     }
+};
+
+// HW Test's probe of a store through a level's own view (gpu.gm20b.level_view_stores: HWTest.metal store_level, eight
+// by eight threads over a chain of seven levels, LevelViewStoresTest.swift), over each chain it stores, written by
+// shaders and as Core Animation's pyramid is. The translator makes each with a view of every level in the word a
+// storable chain has its headers in, so the probe's first run on a device is the GPU's answer, not a refused kernel's.
+TEST_F(CACompute, TheProbeOfALevelsOwnViewIsMadeOverEachChainItStores)
+{
+    constexpr uint32_t kLevels = 7;
+    for (const unsigned format : {80u, 81u, 115u})
+        for (const uint64_t usage :
+             {uint64_t(MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite), uint64_t(0x10005)}) {
+            SCOPED_TRACE("format " + std::to_string(format) + ", usage " + std::to_string(usage));
+            const std::string line = "D ok=1 tg=8,8,1 edge=0,0,0 threads=0 tex=0:" + std::to_string(format) +
+                                     ":2:" + std::to_string(kLevels) +
+                                     ":1:02030405 os=21H461,24B119 | form=f opt=0 | k store_level lib=" + kHWTest + "  | ";
+            std::string why;
+            gm20b::ComputeRecord record;
+            ASSERT_EQ(compile(line, why, nullptr, {}, &record, usage), TegraGM20BCompileMade) << why;
+            const std::vector<View> stored = views(record, 0);
+            ASSERT_EQ(stored.size(), kLevels);
+            for (uint32_t level = 0; level < kLevels; level++) {
+                EXPECT_EQ(stored[level].level, int(level));
+                EXPECT_TRUE(stored[level].writes) << level;
+                EXPECT_EQ(stored[level].window, gm20b::storeViewWord0(format)) << level;
+            }
+        }
+}
+
+#if SWITCH_CA_COMPUTE_KERNELS
+
+std::string functionOf(const std::string &line)
+{
+    const size_t at = line.find(" | k ") + 5;
+    return line.substr(at, line.find(' ', at) - at);
+}
+
+// What refuses a kernel, by a part of the engine's reason; a kernel not named is made. The backdrop capture's kernel is
+// one function specialized by a layer state's function constants, as a fragment state is (QuartzCore names each
+// "Kbd..._<fragment spec>", get_compute_pipeline_descriptor 0x18449e208): the list names none of those states, which
+// are SWITCH_CA_CAPTURE's.
+const std::map<std::string, std::string> kRefused = {
+    {"backdrop_capture_compute_tile_lph", "NeedsInput(FunctionConstant"},
 };
 
 TEST_F(CACompute, EachKernelIsMadeAtItsCallersImageblockSizeOrRefusedForItsNamedReason)
@@ -350,11 +383,140 @@ TEST_F(CACompute, ThePacksLinesOfTheseKernelsAreEachMade)
     EXPECT_EQ(packed, listed);
 }
 
-#else
-
-TEST(CACompute, TheKernelsAreQuartzCore24B119s)
+// The backdrop capture's kernel in every state a capture asks for under the layer states this device is known to draw
+// (pack/ca/cacapture.py: each from a layer state's name as QuartzCore clears the context's spec for a capture, with
+// every set of the capture's flags). A capture that downsamples (d) is made in every state. One that does not reaches
+// fragment helpers (fwidth, and in 14 of the 55 states discard_fragment) under the distance-field, keyframe and mask
+// texture functions and under the image functions that antialias an edge. Apple Metal itself rejects those exact same
+// 55 non-downsampling states (measured on M4 Max against 24B119 QuartzCore's metallib: 37 air.fwidth.f32, 14
+// air.fwidth.f32 + air.discard_fragment, 4 air.fwidth.v2f16) and forbids derivatives in compute kernels, so QuartzCore
+// falls back to its render path for them and ComputeDerivativeGroupLinear stays off. CA_DISABLE_BACKDROP_COMPUTE stays
+// on until a device boot verifies the capture states and surface formats QuartzCore actually asks for.
+TEST_F(CACompute, TheCapturesKernelIsMadeInEachStateOrRefusedForItsDerivatives)
 {
-    GTEST_SKIP() << "QuartzCore 21H461 has its own kernels, which this list does not name";
+    static const std::string kLabel = "label=com.apple.coreanimation.Kbd";
+    const std::vector<std::string> lines = compiler_test::corpusLines(getenv("SWITCH_CA_CAPTURE"));
+    ASSERT_GT(lines.size(), 2000u);
+    size_t made = 0, refused = 0;
+    for (const std::string &line : lines) {
+        const size_t at = line.find(kLabel);
+        ASSERT_NE(at, std::string::npos) << line;
+        const std::string state = line.substr(at + kLabel.size(), line.find(' ', at) - at - kLabel.size());
+        const bool downsamples = state.substr(0, state.find('_')).find('d') != std::string::npos;
+        std::string why;
+        const int32_t result = compile(line, why);
+        if (result == TegraGM20BCompileMade) {
+            made++;
+            continue;
+        }
+        refused++;
+        EXPECT_EQ(result, TegraGM20BCompileRefused) << state << ": " << why;
+        EXPECT_NE(why.find("feature: ComputeDerivatives"), std::string::npos) << state << ": " << why;
+        EXPECT_FALSE(downsamples) << state << ": " << why;
+    }
+    fprintf(stderr, "ca-capture: %zu kernels made, %zu refused for derivatives\n", made, refused);
+    EXPECT_GT(made, refused);
+}
+
+// The capture reads one surface and writes another, each of a format the context or the backdrop has: the kernel is
+// made over every pair, an extended-range source it samples and an extended-range destination it stores among them
+TEST_F(CACompute, TheCapturesKernelIsMadeOverEverySurfaceFormat)
+{
+    const std::vector<std::string> lines = compiler_test::corpusLines(getenv("SWITCH_CA_CAPTURE"));
+    size_t states = 0;
+    for (const char *state : {"Kbd_TimgA2Xh_Isrc", "Kbdd_Tm1aA2Xh_Icir_Icir", "Kbdsde_TimgA3Xhx_Ialp"}) {
+        const std::string label = std::string("label=com.apple.coreanimation.") + state + " ";
+        for (const std::string &line : lines) {
+            if (line.find(label) == std::string::npos)
+                continue;
+            states++;
+            for (unsigned source : {80u, 81u, 115u, 550u, 551u, 552u, 553u, 554u, 555u})
+                for (unsigned destination : {80u, 81u, 115u, 550u, 552u, 554u}) {
+                    std::string why;
+                    EXPECT_EQ(compile(over(line, source, destination), why), TegraGM20BCompileMade)
+                        << state << " from " << source << " into " << destination << ": " << why;
+                }
+        }
+    }
+    EXPECT_EQ(states, 3u);
+}
+
+TEST_F(CACompute, MaskedEdgeDispatchCompilesBlurAndBackdropCaptureKernelsOnce)
+{
+    auto verifyLine = [&](const std::string &line, const std::string &tag, bool expectMaskable) {
+        const std::vector<gm20b::CompileRequest> asked = made.of({line});
+        ASSERT_EQ(asked.size(), 1u) << tag;
+
+        gm20b::CompileRequest factsReq = asked[0];
+        factsReq.kind = gm20b::RequestKind::Facts;
+        factsReq.kernel.textures.clear();
+        factsReq.kernel.samplers.clear();
+        const size_t prefix = strlen("kernel | ");
+        const size_t tg = factsReq.key.find(" | tg=");
+        ASSERT_NE(tg, std::string::npos) << tag;
+        factsReq.key = gm20b::factsCacheKey(0, factsReq.key.substr(prefix, tg - prefix)).key;
+
+        switch_compiler::Prepared preparedFacts;
+        std::string why, entry;
+        ASSERT_TRUE(switch_compiler::prepare(gm20b::encodeRequest(factsReq), 0, system, preparedFacts, why))
+            << tag << ": " << why;
+        ASSERT_EQ(engine.compile(preparedFacts, entry, why), TegraGM20BCompileMade) << tag << ": " << why;
+        gm20b::PackComputeFacts facts = {};
+        ASSERT_EQ(gm20b::decodeFactsEntry(entry, preparedFacts.content, facts, why),
+                  gm20b::RecordCache::Found::Record)
+            << tag << ": " << why;
+        EXPECT_EQ((facts.flags & gm20b::kComputeFactsMaskGrid) != 0u, expectMaskable) << tag;
+
+        gm20b::CompileRequest maskedReq = asked[0];
+        maskedReq.kernel.regionMode = gm20b::kComputeRegionMasked;
+        const std::string split = " | region=1";
+        if (maskedReq.key.size() > split.size() &&
+            !maskedReq.key.compare(maskedReq.key.size() - split.size(), split.size(), split))
+            maskedReq.key.erase(maskedReq.key.size() - split.size());
+        maskedReq.key += " | region=2";
+
+        switch_compiler::Prepared preparedKernel;
+        entry.clear();
+        ASSERT_TRUE(switch_compiler::prepare(gm20b::encodeRequest(maskedReq), 0, system, preparedKernel, why))
+            << tag << ": " << why;
+        const int32_t outcome = engine.compile(preparedKernel, entry, why);
+        if (!expectMaskable) {
+            EXPECT_EQ(outcome, TegraGM20BCompileRefused) << tag << ": " << why;
+            return;
+        }
+        ASSERT_EQ(outcome, TegraGM20BCompileMade) << tag << ": " << why;
+        gm20b::ComputeRecord record;
+        ASSERT_EQ(gm20b::decodeKernelEntry(entry, preparedKernel.content, record, why),
+                  gm20b::RecordCache::Found::Record)
+            << tag << ": " << why;
+        EXPECT_GE(record.kernel.regionWord, 0) << tag;
+    };
+
+    size_t blurChecked = 0, unmaskableChecked = 0;
+    for (const std::string &line : compiler_test::corpusLines(getenv("SWITCH_CA_COMPUTE"))) {
+        const std::string fn = functionOf(line);
+        if (fn == "blur_copy_compute" || fn == "narrow_blur_11_compute") {
+            verifyLine(line, fn, true);
+            ++blurChecked;
+        } else if (fn == "variable_blur_copy_base_mip_compute") {
+            verifyLine(line, fn, false);
+            ++unmaskableChecked;
+        }
+    }
+    EXPECT_EQ(blurChecked, 2u);
+    EXPECT_EQ(unmaskableChecked, 1u);
+
+    size_t captureChecked = 0;
+    for (const char *state : {"Kbd_TimgA2Xh_Isrc", "Kbdd_Tm1aA2Xh_Icir_Icir"}) {
+        const std::string label = std::string("label=com.apple.coreanimation.") + state + " ";
+        for (const std::string &line : compiler_test::corpusLines(getenv("SWITCH_CA_CAPTURE"))) {
+            if (line.find(label) == std::string::npos)
+                continue;
+            verifyLine(line, state, true);
+            ++captureChecked;
+        }
+    }
+    EXPECT_EQ(captureChecked, 2u);
 }
 
 #endif

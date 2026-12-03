@@ -18,7 +18,7 @@ namespace gm20b {
 // A dispatch's shape and what it binds besides its buffers, as the direct compile of its kernel takes them
 class KernelDispatch {
 public:
-    KernelDispatch(const uint32_t threads[3], const std::map<uint32_t, uint32_t> &memory, bool regionMode = false);
+    KernelDispatch(const uint32_t threads[3], const std::map<uint32_t, uint32_t> &memory, uint8_t regionMode = 0);
     KernelDispatch(const KernelDispatch &) = delete;
     KernelDispatch &operator=(const KernelDispatch &) = delete;
 

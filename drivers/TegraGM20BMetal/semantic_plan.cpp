@@ -299,7 +299,8 @@ bool SwitchMetalCommandPlan::record(const Cmd &c, const uint64_t *extra, size_t 
         dispatch.kernel = c.obj2;
         dispatch.pending = c.obj;
         dispatch.encoderBegin = encoderBegin_;
-        dispatch.perThread = c.index;
+        dispatch.perThread = (c.index & 1u) != 0;
+        dispatch.maskEdge = (c.index & 2u) != 0;
         dispatch.threads = {uint32_t(c.c & 0xffff), uint32_t((c.c >> 16) & 0xffff), uint32_t(c.c >> 32)};
         std::copy_n(extra + c.x, 3, dispatch.grid.begin());
         std::copy_n(extra + c.x + 3, 3, dispatch.groups.begin());
@@ -311,7 +312,8 @@ bool SwitchMetalCommandPlan::record(const Cmd &c, const uint64_t *extra, size_t 
             dispatch.stageInBuffer = reinterpret_cast<void *>(uintptr_t(extra[c.x + 14]));
             dispatch.stageInOffset = extra[c.x + 15];
         }
-        dispatch.regions = gm20b::computeDispatch(dispatch.grid, dispatch.threads, dispatch.perThread);
+        dispatch.regions =
+            gm20b::computeDispatch(dispatch.grid, dispatch.threads, dispatch.perThread, 1024, dispatch.maskEdge);
         operation.uses = kernelStates.own(dispatch.state).uses;
         operation.payload = append(dispatches_, dispatch);
         break;
@@ -628,7 +630,7 @@ Cmd SwitchMetalCommandPlan::legacy(size_t at) const
     case OpDispatch: {
         const auto &dispatch = dispatches_[operation.payload];
         c.a = dispatch.surfaceSlots;
-        c.index = dispatch.perThread;
+        c.index = uint16_t((dispatch.perThread ? 1u : 0u) | (dispatch.maskEdge ? 2u : 0u));
         c.obj2 = const_cast<void *>(dispatch.kernel);
         c.x = operation.payload;
         break;

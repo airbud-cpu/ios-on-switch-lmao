@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 // DEVELOPMENT: how Core Animation's per-pass log (ca_pass_log.h) is asked for. From the Mac, for the compositor:
 // `idevicenotificationproxy -u <udid> post com.brunostjohn.switch.debug.ca-passes.backboardd`. QuartzCore then writes a
-// line for every pass it prepares for kCAPassLogMs; a log hook keeps those lines and, once the window has closed, they
-// are logged as "SwitchMetal: ca-pass" lines, which tools/devicerun/ca_passes.py reads from the pulled log archive.
+// line for every pass it prepares for kCAPassLogMs, and one for every backdrop it captures; a log hook keeps those lines
+// and, once the window has closed, they are logged as "SwitchMetal: ca-pass" lines, which tools/devicerun/ca_passes.py
+// reads from the pulled log archive.
 // Two things a reader of the capture must know: switching an option makes the render server redraw the whole display
 // once (CA::WindowServer::Server::debug_changed invalidates it), so the first frame is the switch's own; and the hook
 // and the lines cost the render thread time, so a frame's passes and reasons are true and its timings are not.
@@ -11,7 +12,8 @@
 // Beside it, com.brunostjohn.switch.debug.ca-compute-on.<process> and ...ca-compute-off.<process> switch Core
 // Animation's compute blur chain with Apple's own option (ca_pass_log.h caComputeBlur), to try it on a screen and
 // measure that screen both ways in one boot: the same redraw follows each switch. The kernel's environment holds the
-// chain off (kern_exec.c): a blur into an extended-range surface has no kernel here and fails its command buffer.
+// chain off (kern_exec.c): no device has seen its kernels store an extended-range surface, and the pack holds no
+// line for one.
 #import "TegraGM20BMetalInternal.h"
 
 #include <atomic>
@@ -81,7 +83,7 @@ void keep(LogMessage message)
     char *text = gCopyLogMessage(message);
     if (!text)
         return;
-    if (gm20b::caPassLine(text))
+    if (gm20b::caPassLine(text) || gm20b::caBackdropLine(text))
         keepLine(nowNs(), text);
     free(text);
 }

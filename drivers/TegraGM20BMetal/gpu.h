@@ -531,8 +531,10 @@ public:
     // words are its own, else one made on first use, kept as viewTic's and freed with t's header; 0: none
     uint32_t levelViewTic(const Texture &t, uint32_t level, uint32_t word0, bool srgb);
     // lock_ held, as a colour chain of `format` is made: each level's storage view's header (Chain::levelStoreTic), as
-    // many as the header pool has room for
-    void makeStoreViews(Texture::Chain &chain, uint32_t format);
+    // many as the header pool has room for, each made of `whole`, the chain's own header as just laid out (a view
+    // differs from it in three fields: laying each out again is what a pyramid new every frame cannot afford on the
+    // thread that records). The caller notes the header writes with its own.
+    void makeStoreViews(Texture::Chain &chain, uint32_t format, const uint32_t whole[8]);
     // The header a fetch from `part` (gm20b::attachmentTarget of level `level`, slice `slice` of `t`, maybe in a format view's
     // format; or one layer of a multisampled texture, its sample grid's header) reads: levelTic's for a 2D chain's level in
     // t's format, else attachmentHeader's, made on first use and freed with t's header. Color parts use the encode view

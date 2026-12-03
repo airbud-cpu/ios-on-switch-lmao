@@ -448,9 +448,9 @@ bool Device::createLaidOut(const TextureAsk &ask, Texture &t, const ArenaAt *at)
         fx::mipChainTic(chain->layout, chain->va, f->tic0, f->srgb, 0, ask.levels, w);
         // the texture's header: the chain's (visible at the next header invalidate)
         memcpy(tic_.cpu + 32 * t.tic, w, 32);
-        noteTicWrite();
         if (ask.storeViews)
-            makeStoreViews(*chain, ask.format);
+            makeStoreViews(*chain, ask.format, w);
+        noteTicWrite();
         t.chain = chain;
         SWITCH_METAL_DIAGNOSTIC(stats.chains++);
         SWITCH_METAL_DIAGNOSTIC(stats.chainBytes += chain->layout.bytes);
