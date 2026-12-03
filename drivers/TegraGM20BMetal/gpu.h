@@ -489,8 +489,9 @@ public:
                      uint32_t levels = 1, const ArenaAt *at = nullptr, uint32_t compressKind = 0);
     // A mipmapped 2D texture of `levels` levels: level 0 of its block-linear chain (Texture::chain), its header the chain's.
     // False: not one the driver keeps (not a render target format, extended range, no memory).
+    // `storeViews`: a kernel may store it (TextureAsk::storeViews).
     bool createMipTexture(uint32_t width, uint32_t height, uint32_t format, uint32_t levels, Texture &t,
-                          const ArenaAt *at = nullptr, uint32_t compressKind = 0);
+                          const ArenaAt *at = nullptr, uint32_t compressKind = 0, bool storeViews = false);
     // A block-compressed 2D texture (or 2D array, `type`) of `levels` levels and `layers` layers in block-linear memory
     // of its own: NIL's image (fx::blockChainLayout), which the copy engine and the CPU (in its view of kind-0xFE
     // memory) address; a 3D one (fx::kTexThreeD) `depth` planes of blocks (fx::volumeLayout's)
@@ -528,6 +529,9 @@ public:
     // alone at a kernel's slot, in the texture's format or another of its texel size: view.h): levelTic's where the
     // words are its own, else one made on first use, kept as viewTic's and freed with t's header; 0: none
     uint32_t levelViewTic(const Texture &t, uint32_t level, uint32_t word0, bool srgb);
+    // lock_ held, as a colour chain of `format` is made: each level's storage view's header (Chain::levelStoreTic), as
+    // many as the header pool has room for
+    void makeStoreViews(Texture::Chain &chain, uint32_t format);
     // The header a fetch from `part` (gm20b::attachmentTarget of level `level`, slice `slice` of `t`, maybe in a format view's
     // format; or one layer of a multisampled texture, its sample grid's header) reads: levelTic's for a 2D chain's level in
     // t's format, else attachmentHeader's, made on first use and freed with t's header. Color parts use the encode view

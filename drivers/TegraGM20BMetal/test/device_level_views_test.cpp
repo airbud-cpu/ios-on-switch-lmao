@@ -228,6 +228,65 @@ TEST_F(DeviceLevelViews, AOneLevelTexturesLevelZeroIsItsOwnHeader)
     EXPECT_EQ(set[1] & kTic, plain.tic);
 }
 
+// A chain a kernel may store has each level's storage view's header from its creation (Device::makeStoreViews), in the
+// word 0 the translator's views name: a dispatch binds it and makes none, so the submit worker takes no lock for it
+TEST_F(DeviceLevelViews, AStorableChainsViewsAreMadeWithItAndADispatchMakesNone)
+{
+    struct Case {
+        uint32_t format, window;
+    };
+
+    // as the records of Core Animation's pyramid kernels name them (compiler_ca_compute_test.cpp): BGRA8's own word,
+    // an sRGB chain's with no sRGB conversion, RGBA16Float's unsigned integer twin
+    const Case cases[] = {{kBGRA8, gm20b::formatInfo(kBGRA8)->tic0},
+                          {kBGRA8Srgb, gm20b::formatInfo(kBGRA8Srgb)->tic0},
+                          {kRGBA16Float, gm20b::formatInfo(kRGBA16Uint)->tic0}};
+    for (const Case &c : cases) {
+        SCOPED_TRACE(c.format);
+        gm20b::Texture storable;
+        ASSERT_TRUE(dev.createMipTexture(kSide, kSide, c.format, kLevels, storable, nullptr, 0, true));
+        ASSERT_NE(storable.chain, nullptr);
+        EXPECT_EQ(storable.chain->storeWord0, c.window);
+        static gm20b::ComputeRecord records[3];
+        gm20b::ComputeRecord &r = records[&c - cases];
+        r = pyramidKernel(kLevels, c.window);
+        const uint32_t before = dev.headersLeft();
+        std::string why;
+        const std::vector<uint32_t> set = words(r, storable, storable, why);
+        ASSERT_EQ(set.size(), 1 + kLevels) << why;
+        EXPECT_EQ(dev.headersLeft(), before) << "the dispatch made a header";
+        for (uint32_t level = 0; level < kLevels; level++) {
+            EXPECT_EQ(set[1 + level] & kTic, storable.chain->levelStoreTic[level]) << level;
+            const std::array<uint32_t, 8> w = header(set[1 + level]);
+            EXPECT_EQ(w[0], c.window) << level;
+            EXPECT_EQ(firstLevel(w), level);
+            EXPECT_EQ(lastLevel(w), level);
+            EXPECT_FALSE(convertsSrgb(w)) << level;
+            EXPECT_EQ(w[1], header(storable.tic)[1]) << "the chain's memory";
+        }
+        // word for word the header the same view takes on a chain with none made (the dispatch's own, at its bind)
+        gm20b::Texture lazy;
+        ASSERT_TRUE(dev.createMipTexture(kSide, kSide, c.format, kLevels, lazy));
+        EXPECT_EQ(lazy.chain->storeWord0, 0u);
+        const std::vector<uint32_t> late = words(r, lazy, lazy, why);
+        ASSERT_EQ(late.size(), 1 + kLevels) << why;
+        for (uint32_t level = 0; level < kLevels; level++) {
+            std::array<uint32_t, 8> stored = header(set[1 + level]), bound = header(late[1 + level]);
+            // ADDRESS_BITS31TO9 and ADDRESS_BITS47TO32 (words 1 and 2): each chain's own memory
+            stored[1] = bound[1] = 0;
+            stored[2] &= ~0xffffu;
+            bound[2] &= ~0xffffu;
+            EXPECT_EQ(stored, bound) << level;
+        }
+        dev.destroyTexture(lazy);
+        const uint32_t made = storable.chain->levelStoreTic[kLevels - 1];
+        const uint32_t left = dev.headersLeft();
+        dev.destroyTexture(storable);
+        EXPECT_EQ(dev.headersLeft(), left + 1 + kLevels) << "freed with the texture's own";
+        EXPECT_EQ(gm20b::DeviceHarness::header(dev, made), gm20b::DeviceHarness::header(dev, 0));
+    }
+}
+
 // The pyramid as Core Animation builds it in one serial encoder: the base copy into level 0, then each level from the
 // one above, which the kernel samples through the pyramid's own header. Each dispatch reads what the last one stored, so
 // each after the first waits for it.

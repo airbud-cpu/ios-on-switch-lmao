@@ -10,6 +10,7 @@
 #import "TegraGM20BMetalDecoded.h"
 
 #include "decoded.h"
+#include "kernel_texture.h"
 #include "srgb_pair.h"
 #include "xr.h"
 #include "ycbcr.h"
@@ -172,6 +173,7 @@ static bool textureAskFromShape(gm20b::shapes::TextureShape s, bool blockLinear,
     if (gm20b::shapes::chainShape(s)) {
         ask.kind = gm20b::TextureAsk::Mips;
         ask.levels = uint32_t(s.levels);
+        ask.storeViews = gm20b::kernelMayStore(s.usage);
     } else if (gm20b::shapes::blockShape(s)) {
         ask.kind = gm20b::TextureAsk::Block;
         ask.levels = uint32_t(std::max<uint64_t>(s.levels, 1));

@@ -12,6 +12,7 @@
 #include "../compute_key.h"
 #include "../compute_record.h"
 #include "../gm20b_cache.h"
+#include "../level_view.h"
 #include "../pack.h"
 
 #include <gtest/gtest.h>
@@ -223,6 +224,8 @@ TEST_F(CACompute, TheVariableBlursLevelViewsEachNameTheirLevel)
                 for (uint32_t level = 0; level < levels; level++) {
                     EXPECT_EQ(stored[level].level, int(level));
                     EXPECT_TRUE(stored[level].writes) << level;
+                    // the header a storable chain has from its creation (level_view.h): no dispatch makes one
+                    EXPECT_EQ(stored[level].window, gm20b::storeViewWord0(format)) << level;
                 }
                 for (const View &sampled : views(record, 0)) {
                     EXPECT_EQ(sampled.level, -1);
@@ -269,6 +272,7 @@ TEST_F(CACompute, TheBaseCopyIsMadeFromEverySurfaceFormatIntoEveryPyramidFormat)
                     for (uint32_t level = 0; level < levels; level++) {
                         EXPECT_EQ(stored[level].level, int(level));
                         EXPECT_TRUE(stored[level].writes) << level;
+                        EXPECT_EQ(stored[level].window, gm20b::storeViewWord0(pyramid)) << level;
                     }
                     ++made;
                 }

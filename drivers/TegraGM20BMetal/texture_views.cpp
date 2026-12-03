@@ -7,6 +7,7 @@
 #include "multisample.h"
 #include "srgb_pair.h"
 #include "target.h"
+#include "level_view.h"
 #include "view.h"
 #include "xr.h"
 
@@ -483,11 +484,42 @@ uint32_t Device::levelTic(const Texture &t, uint32_t level, bool codes)
     return tic;
 }
 
+void Device::makeStoreViews(Texture::Chain &chain, uint32_t format)
+{
+    const uint32_t word0 = storeViewWord0(format);
+    if (!word0)
+        return;
+    chain.storeWord0 = word0;
+    // level 0's header is a view of one level of a 2D image (MAX_MIP_LEVEL 0); each later level's is the chain's with
+    // RES_VIEW_MIN_MIP_LEVEL and RES_VIEW_MAX_MIP_LEVEL (word 7 bits 3:0 and 7:4) its own, so one of them is laid out
+    // and the rest take its words
+    uint32_t later[8] = {};
+    for (uint32_t level = 0; level < chain.layout.levels; level++) {
+        const uint32_t tic = allocTic();
+        if (!tic)
+            break;
+        uint32_t w[8];
+        if (level < 2) {
+            fx::mipChainTic(chain.layout, chain.va, word0, false, level, 1, w, fx::kTexTwoD);
+            if (level)
+                memcpy(later, w, sizeof later);
+        } else {
+            memcpy(w, later, sizeof w);
+            w[7] = (w[7] & ~0xffu) | level | level << 4;
+        }
+        memcpy(tic_.cpu + 32 * tic, w, 32);
+        chain.levelStoreTic[level] = tic;
+    }
+    noteTicWrite();
+}
+
 uint32_t Device::levelViewTic(const Texture &t, uint32_t level, uint32_t word0, bool srgb)
 {
     const FormatInfo *f = t.zeta ? nullptr : formatInfo(t.format);
     if (!t.tic || !t.chain || !f || level >= t.chain->layout.levels)
         return 0;
+    if (!srgb && word0 == t.chain->storeWord0 && t.chain->levelStoreTic[level])
+        return t.chain->levelStoreTic[level];
     if (word0 == f->tic0 && (srgb == f->srgb || !srgb))
         return levelTic(t, level, f->srgb && !srgb);
     // above viewTic's key bits (word 0, a sample grid, an array view) and arrayViewTic's bit 49

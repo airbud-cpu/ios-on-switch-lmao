@@ -449,6 +449,8 @@ bool Device::createLaidOut(const TextureAsk &ask, Texture &t, const ArenaAt *at)
         // the texture's header: the chain's (visible at the next header invalidate)
         memcpy(tic_.cpu + 32 * t.tic, w, 32);
         noteTicWrite();
+        if (ask.storeViews)
+            makeStoreViews(*chain, ask.format);
         t.chain = chain;
         SWITCH_METAL_DIAGNOSTIC(stats.chains++);
         SWITCH_METAL_DIAGNOSTIC(stats.chainBytes += chain->layout.bytes);
@@ -539,7 +541,7 @@ void Device::destroyTexture(Texture &t)
         freeOwnedZeta(t.va, deferred);
     }
     if (t.chain) {
-        for (const uint32_t *tics : {t.chain->levelTic, t.chain->levelCodesTic})
+        for (const uint32_t *tics : {t.chain->levelTic, t.chain->levelCodesTic, t.chain->levelStoreTic})
             for (uint32_t level = 0; level < fx::kMaxLevels; level++)
                 if (tics[level])
                     freeTic(tics[level]);
