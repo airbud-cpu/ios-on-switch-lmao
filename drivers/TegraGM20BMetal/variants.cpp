@@ -308,6 +308,34 @@ bool Device::placePackWindowProgram(uint32_t index, PlacedProgram &out)
     return true;
 }
 
+// A tier-0 record in its slot with no lock taken, its stride twin first; nullptr: it takes the device lock to place
+Pipeline *Device::placeTier0LockFree(uint32_t recIndex, bool caTransform)
+{
+    if (Pipeline *placed = tier0Pipelines_.slots[recIndex].load(std::memory_order_acquire))
+        return placed;
+    const PackPipeline &pp = pack_.section<PackPipeline>(PackPipelines)[recIndex];
+    if (pp.strideTwin &&
+        (pp.strideTwin - 1 >= tier0Pipelines_.count || !placeTier0LockFree(pp.strideTwin - 1, caTransform)))
+        return nullptr;
+    std::unique_ptr<Pipeline> built = tryBuildTier0LockFree(pp, recIndex, caTransform);
+    return built ? publishTier0(recIndex, std::move(built)) : nullptr;
+}
+
+uint32_t Device::placeServerStates(const std::atomic<bool> &stop)
+{
+    ensurePackWindow();
+    // without the window a placement imports its programs' pages, which only a state that is drawn should pay
+    if (!packWindowBytes_)
+        return 0;
+    const PackPipeline *records = pack_.section<PackPipeline>(PackPipelines);
+    uint32_t placed = 0;
+    for (uint32_t i = 0; i < tier0Pipelines_.count && !stop.load(std::memory_order_relaxed); i++)
+        if ((records[i].flags & PipelineQuartzCore) && !tier0Pipelines_.slots[i].load(std::memory_order_acquire) &&
+            placeTier0LockFree(i, (records[i].flags & PipelineCaTransform) != 0))
+            placed++;
+    return placed;
+}
+
 // lock_ held: pack program `index` placed in the heap; false: the heap is full
 bool Device::placePackProgram(uint32_t index, PlacedProgram &out)
 {

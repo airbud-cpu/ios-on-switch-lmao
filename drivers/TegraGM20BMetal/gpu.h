@@ -231,6 +231,14 @@ public:
     // The same of a tier-0 state, placed as a tier-0 hit is (no lock, no page read), or nullptr: its record is not in tier
     // 0, takes the device lock to place, or has a storage form's twin (variantPipeline places those)
     Pipeline *variantPipelineLockFree(const PackRun &run, const std::string &name, bool caTransform);
+    // The render server's own launch-set states (PipelineQuartzCore: every form and variant record) placed as a tier-0
+    // hit places them, before Core Animation asks: its first use of one is then a hand-back, not a build on the render
+    // thread inside a frame. No lock is taken: a record that needs the device lock is left to its first use, and one
+    // asked for meanwhile is placed by whichever thread gets there. `stop` ends it between two records. How many it
+    // placed.
+    uint32_t placeServerStates(const std::atomic<bool> &stop);
+    // Until an open that works off the opening thread has ended that work, the render server's placing ahead included
+    void waitOpenWork() const;
     // A state the runtime made a record of (record.h), drawn from then on as the pack's are; null: its programs find no room
     // in the heap or its samplers none in the header pool (`why`)
     Pipeline *addRecord(const RuntimeRecord &r, bool caTransform, std::string &why, bool *retry = nullptr);
@@ -1836,6 +1844,20 @@ private:
 
     void waitPackWindow() const;
     void runAsyncPackWindow();
+    // The render server's placeServerStates on a utility thread once its pack window is in; the destructor stops it
+    void startServerStates();
+    Pipeline *placeTier0LockFree(uint32_t recIndex, bool caTransform);
+    std::atomic<bool> serverStatesStop_{false}, serverStatesDone_{true};
+
+    // serverStatesDone_ goes false before packInitDone_ goes true, so the two never read true between them
+    bool openWorkEnded() const
+    {
+        return packInitDone_.load(std::memory_order_acquire) && serverStatesDone_.load(std::memory_order_acquire);
+    }
+
+    // The last thing a piece of the open's work does. It wakes the destructor while it holds lock_: woken after, the
+    // destructor could read both flags set and free the device before the wake had run.
+    void endOpenWork(std::atomic<bool> &done);
 
     void ensurePackWindow() const
     {
