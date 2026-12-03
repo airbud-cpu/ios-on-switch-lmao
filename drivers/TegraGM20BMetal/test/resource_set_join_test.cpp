@@ -150,12 +150,15 @@ protected:
         ASSERT_TRUE(set.add(kernel, root, kRead, true));
     }
 
-    bool job()
+    // A job that recorded uses of `recorded` (handle, access)
+    bool job(const std::vector<std::pair<uint64_t, uint32_t>> &recorded = {})
     {
         gm20b::KernelJob j;
         j.channel = channel;
         uint32_t seqno = 0;
         named = {};
+        for (const auto &[handle, access] : recorded)
+            named.addAccess(handle, access);
         return gm20b::submitInSet(kernel, set, view, true, j, seqno, nullptr, &named);
     }
 
@@ -184,8 +187,9 @@ protected:
 };
 
 // What the kernel requires of a job submitted while another thread's registration is in the kernel: a BO added then is
-// in no set the job names, so the job names it as a use; the owner's last round then takes it in
-TEST_F(ResourceSetJoin, AnAddDuringAnothersRegistrationWaitsForNoOneAndEveryJobNamesIt)
+// in no set the job names, so the job names it as a use: one jobs write without recording a use (`always`) every job,
+// another the jobs that recorded it. The owner's last round then takes them in.
+TEST_F(ResourceSetJoin, AnAddDuringAnothersRegistrationWaitsForNoOneAndItsJobsNameIt)
 {
     CreateGate gate;
     Background owner([&] {
@@ -193,22 +197,32 @@ TEST_F(ResourceSetJoin, AnAddDuringAnothersRegistrationWaitsForNoOneAndEveryJobN
     });
     ASSERT_TRUE(gate.holds(1));
     Background joiner([&] {
-        EXPECT_TRUE(set.add(kernel, b, kWrite));
+        EXPECT_TRUE(set.add(kernel, b, kWrite, true));
+        EXPECT_TRUE(set.add(kernel, c, kRead));
     });
     ASSERT_TRUE(joiner.finishes()) << "an add waited for another thread's registration";
     EXPECT_FALSE(member(b.handle));
+    EXPECT_FALSE(member(c.handle));
     EXPECT_TRUE(everyJobsUse(b.handle));
+    EXPECT_FALSE(everyJobsUse(c.handle)) << "a BO no job writes unrecorded is every job's use";
+    EXPECT_TRUE(view.joining) << "jobs do not name the set while what joined is outside it";
     ASSERT_TRUE(job());
     EXPECT_TRUE(jobUses(b.handle, kWrite)) << "a job submitted during the registration does not name what joined it";
+    EXPECT_FALSE(jobUses(c.handle, kRead | kWrite));
+    ASSERT_TRUE(job({{c.handle, kRead}}));
+    EXPECT_TRUE(jobUses(c.handle, kRead));
     gate.releaseOne();
     ASSERT_TRUE(gate.holds(2)) << "the owner took no last round for what joined";
     gate.releaseOne();
     ASSERT_TRUE(owner.finishes());
     EXPECT_TRUE(member(a.handle));
     EXPECT_TRUE(member(b.handle)) << "the owner's last round did not take in what joined";
+    EXPECT_TRUE(member(c.handle));
     EXPECT_FALSE(everyJobsUse(b.handle));
-    ASSERT_TRUE(job());
+    EXPECT_FALSE(view.joining);
+    ASSERT_TRUE(job({{c.handle, kRead}}));
     EXPECT_FALSE(jobUses(b.handle, kWrite | kRead));
+    EXPECT_FALSE(jobUses(c.handle, kWrite | kRead));
 }
 
 // What joins during the owner's last round waits for the next registration, as every job's use: the owner makes two
@@ -229,7 +243,7 @@ TEST_F(ResourceSetJoin, AStreamOfArrivalsCannotHoldTheOwner)
     ASSERT_TRUE(gate.holds(2));
     {
         Background joiner([&] {
-            set.add(kernel, c, kRead);
+            set.add(kernel, c, kRead, true);
         });
         ASSERT_TRUE(joiner.finishes());
     }

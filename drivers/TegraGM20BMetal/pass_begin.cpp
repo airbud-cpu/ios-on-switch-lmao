@@ -38,7 +38,7 @@ bool Device::makeZcullSlot(Bo &bo, uint64_t bytes)
     if (!k_.allocControl(bytes, bo, ControlUse::ZcullStorage))
         return false;
     // a slot the jobs would write unnamed is no slot
-    if (!set_.add(k_, bo, TegraGM20BSurfaceWrite)) {
+    if (!set_.add(k_, bo, TegraGM20BSurfaceWrite, true)) {
         k_.free(bo);
         bo = {};
         return false;

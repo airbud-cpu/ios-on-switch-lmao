@@ -143,6 +143,10 @@ class DeviceSetRegistrationComp : public private_comp::DevicePrivateComp {};
 
 TEST_F(DeviceSetRegistrationComp, TheRenderThreadDoesNotWaitForTheCompressedMemorysRegistration)
 {
+    // its plain memory's chunk made first, so the compressed-memory thread's registration is the only one
+    gm20b::Texture warm;
+    ASSERT_TRUE(dev.createMipTexture(128, 128, private_comp::kBGRA8, 3, warm, nullptr, 0));
+    settle();
     arm("gm20b.comp");
     gm20b::Texture asking;
     ASSERT_TRUE(dev.createMipTexture(128, 128, private_comp::kBGRA8, 3, asking, nullptr, gm20b::kCompKindC32));
@@ -158,4 +162,5 @@ TEST_F(DeviceSetRegistrationComp, TheRenderThreadDoesNotWaitForTheCompressedMemo
     kernel_model::arriving.store(nullptr, std::memory_order_release);
     dev.destroyTexture(target);
     dev.destroyTexture(asking);
+    dev.destroyTexture(warm);
 }

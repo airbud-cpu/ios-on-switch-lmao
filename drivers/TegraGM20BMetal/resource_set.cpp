@@ -137,9 +137,10 @@ private:
     Kernel &k_;
 };
 
-// Candidates of another owner's registration, until its last round: every job names them (view's outside), as the
-// kernel's set does not hold them yet and some (a zcull slot, the draw-time marks) are written by jobs that record no
-// use
+// Candidates of another owner's registration, until its last round: in no kernel set yet, so a job that records a use of
+// one names it (a job names the set meanwhile, view.joining); an `always` one, which jobs write without recording a use
+// (a zcull slot, the draw-time marks), every job names (view's outside). Each is made before its caller hands it out,
+// an always one at a command buffer's begin, before its first job, so no admitted command buffer's uses grow
 void ResourceSet::joinLocked(const Candidate *first, const Candidate *last, bool always)
 {
     for (const Candidate *c = first; c != last; ++c) {
@@ -177,9 +178,11 @@ void ResourceSet::foldLocked(std::unique_lock<gm20b::Mutex> &l, Kernel &k)
         joined_.erase(at);
         if (std::any_of(members_.begin(), members_.end(), same))
             continue;
-        // not taken in (refused, or no set made): still every job's use, as add() told its caller it would be named
-        excluded_.erase(std::remove_if(excluded_.begin(), excluded_.end(), same), excluded_.end());
-        insertMemberInto(outside_, m);
+        // not taken in (refused, or no set made): an always one stays every job's use, as add() told its caller
+        if (m.always) {
+            excluded_.erase(std::remove_if(excluded_.begin(), excluded_.end(), same), excluded_.end());
+            insertMemberInto(outside_, m);
+        }
     }
     version_.fetch_add(1, std::memory_order_release);
 }
@@ -462,6 +465,12 @@ bool ResourceSet::add(Kernel &k, std::initializer_list<Candidate> candidates, bo
 {
     std::unique_lock<gm20b::UnfairMutex> own(syncLock_, std::try_to_lock);
     std::unique_lock<gm20b::Mutex> l(lock_);
+    if (!own.owns_lock() && !set_) {
+        // no set for a job to name: what joined would be an unnamed job's use when the registration makes it a member
+        l.unlock();
+        own.lock();
+        l.lock();
+    }
     if (!own.owns_lock()) {
         joinLocked(candidates.begin(), candidates.end(), always);
         l.unlock();
@@ -691,7 +700,10 @@ void ResourceSet::view(SetView &v) const
     v.removals = removals_;
     v.members = members_;
     v.outside = outside_;
-    v.outside.insert(v.outside.end(), joined_.begin(), joined_.end());
+    for (const SetMember &m : joined_)
+        if (m.always)
+            v.outside.push_back(m);
+    v.joining = !joined_.empty();
     v.version = version_.load(std::memory_order_relaxed);
 }
 
@@ -808,6 +820,7 @@ bool submitInSet(Kernel &k, ResourceSet &set, SetView &view, bool named, KernelJ
             job.uses = uses->uses().data();
             job.useCount = uint32_t(uses->uses().size());
         }
+        attemptNamed = attemptNamed || (view.joining && view.set);
         job.set = attemptNamed ? view.set : 0;
         job.generation = job.set ? view.generation : 0;
         job.hostWritten = attemptHostWritten;

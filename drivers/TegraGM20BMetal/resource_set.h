@@ -43,6 +43,9 @@ struct SetView {
     uint32_t removals = 0;           // members gone so far (freed, or taken out by the kernel)
     std::vector<SetMember> members;  // by va
     std::vector<SetMember> outside;  // `always` BOs the kernel keeps out of the set: a use of every job
+    // BOs joined another owner's registration are among `outside`: a job names the set then, so that registration's
+    // replace answers it NotReady (renewed) rather than refusing a use of what just became a member
+    bool joining = false;
     // Why submitInSet's job was not submitted, when it was the set: its generation had ended and the kernel refused to
     // make it again (the member and the reason). Empty otherwise; each submitInSet sets it.
     std::string refused;
