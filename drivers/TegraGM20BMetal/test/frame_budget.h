@@ -3,6 +3,7 @@
 // process, the kernel model's own instructions taken off the thread that called it, and the kernel calls of a frame by
 // method and by who made them.
 #pragma once
+#include <dispatch/dispatch.h>
 #include "facade_harness.h"
 
 #include <libproc.h>
@@ -133,27 +134,30 @@ inline uint64_t threadInstructions(uint64_t tid)
 
 constexpr size_t kMethods = 48;
 
-// Kernel calls since reset() by method, split by whether `recorder` made them, and the instructions the model spent
-// answering each thread's (kernel_model::arriving and returning): the model stands for the kernel, so its own work is
-// taken off the thread that called it
+// Who made a kernel call: the recording thread (`recorder`), the submit worker, the memory release's queue (which the
+// host's own memory pressure runs, not the frame), or any other thread
+enum Caller : uint8_t {
+    CallerRecorder,
+    CallerWorker,
+    CallerRelease,
+    CallerOther,
+    kCallers
+};
+
+// Kernel calls since reset() by caller and method, and the instructions the model spent answering each thread's
+// (kernel_model::arriving and returning): the model stands for the kernel, so its own work is taken off the thread that
+// called it
 struct KernelCalls {
     std::atomic<pthread_t> recorder{nullptr};
-    std::array<std::atomic<uint64_t>, kMethods> mine{}, others{};
+    std::array<std::array<std::atomic<uint64_t>, kMethods>, kCallers> calls{};
     std::atomic<uint64_t> modelMine{0}, modelOthers{0};
 
     void reset()
     {
-        for (size_t i = 0; i < kMethods; i++)
-            mine[i] = others[i] = 0;
+        for (auto &caller : calls)
+            for (auto &n : caller)
+                n = 0;
         modelMine = modelOthers = 0;
-    }
-
-    uint64_t total(bool recording) const
-    {
-        uint64_t n = 0;
-        for (size_t i = 0; i < kMethods; i++)
-            n += (recording ? mine : others)[i];
-        return n;
     }
 };
 
@@ -165,12 +169,25 @@ inline KernelCalls &kernelCalls()
 
 inline thread_local uint64_t gArrivedAt = 0;
 
+// Per call, not per thread: a dispatch pool's thread runs the release's queue at one time and another queue at another.
+// After the arrival's stamp, so the model's answer takes its cost.
+inline Caller caller(const KernelCalls &c)
+{
+    if (pthread_equal(pthread_self(), c.recorder.load(std::memory_order_relaxed)))
+        return CallerRecorder;
+    const char *queue = dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL);
+    if (queue && !strcmp(queue, "com.brunostjohn.switch.gpu-memory"))
+        return CallerRelease;
+    char name[64] = "";
+    pthread_getname_np(pthread_self(), name, sizeof name);
+    return strcmp(name, "com.brunostjohn.switch.gm20b.submit") ? CallerOther : CallerWorker;
+}
+
 inline int arrived(uint32_t method, const void *)
 {
-    KernelCalls &c = kernelCalls();
-    const bool recording = pthread_equal(pthread_self(), c.recorder.load(std::memory_order_relaxed));
-    (recording ? c.mine : c.others)[std::min<size_t>(method, kMethods - 1)].fetch_add(1, std::memory_order_relaxed);
     gArrivedAt = instructions();
+    KernelCalls &c = kernelCalls();
+    c.calls[caller(c)][std::min<size_t>(method, kMethods - 1)].fetch_add(1, std::memory_order_relaxed);
     return KERN_SUCCESS;
 }
 
