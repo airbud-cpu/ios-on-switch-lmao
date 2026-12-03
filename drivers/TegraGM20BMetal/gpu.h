@@ -2401,9 +2401,6 @@ private:
     // the pool's growth ahead of need (lock_): free bytes of its shared chunks, a chunk being made by the grower thread
     uint64_t poolFree_ = 0;
     bool growing_ = false, stopping_ = false, closing_ = false;
-    // the chunks' releases (trim), and the one the shared chunk being grown was asked for after
-    ReleaseEpoch chunkReleases_;
-    ReleaseEpoch::Stamp growAsked_ = 0;
     uint32_t offLockChunkOps_ = 0;
     gm20b::CondVar grow_, grown_, chunkReady_;
     std::thread grower_;
@@ -2688,6 +2685,10 @@ private:
     bool zbcHeld(const TegraGM20BAbiZbc &e);
     // compThread_ asks the kernel for the ZBC entries wanted, `l` dropped around each call
     void zbcMake(std::unique_lock<gm20b::Mutex> &l);
+    // The chunks' releases (trim), and the one the shared chunk being grown was asked for after (lock_). Last, so no
+    // member the frame path reads moves.
+    ReleaseEpoch chunkReleases_;
+    ReleaseEpoch::Stamp growAsked_ = 0;
 };
 
 // NV topology for an MTLPrimitiveType (point, line, lineStrip, triangle, triangleStrip)
