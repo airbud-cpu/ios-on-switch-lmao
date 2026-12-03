@@ -733,6 +733,16 @@ class Stage3DecodeAndSymbolTest(unittest.TestCase):
         row = '0x180405240:\t__TEXT.__text\t_customRR_retain\t/usr/lib/libobjc.A.dylib'
         self.assertEqual(symbols.ipsw_symbol(row), 'S\t180405240\tlibobjc.A.dylib\t_customRR_retain\n')
         self.assertIsNone(symbols.ipsw_symbol('0x180500000:\t__DATA.__data\t_x\t/usr/lib/libobjc.A.dylib'))
+        objc = [symbols.ImageRange(0x180404000, 0x180452000, 'libobjc.A.dylib')]
+        export = '0x18040526c:      (external|__TEXT.__text)              _objc_retain'
+        self.assertEqual(symbols.ipsw_symbol(export, objc), 'S\t18040526c\tlibobjc.A.dylib\t_objc_retain\n')
+        self.assertIsNone(symbols.ipsw_symbol(export))
+        self.assertIsNone(symbols.ipsw_symbol('0x18040526c:      (regular)                   _objc_retain', objc))
+        platform = [symbols.ImageRange(0x18C81C000, 0x18C825000, 'libsystem_platform.dylib')]
+        reexport = '0x18c81cfa0: (__platform_memmove re-exported from libsystem_platform.dylib)          _memmove'
+        self.assertEqual(symbols.ipsw_symbol(reexport, platform), 'S\t18c81cfa0\tlibsystem_platform.dylib\t_memmove\n')
+        self.assertIsNone(symbols.ipsw_symbol('0x000000000:      (external|undefined)        _swift_retain', objc))
+        self.assertIsNone(symbols.ipsw_symbol('0x1e1f81fd0:      (external|__TEXT.__text)    _elsewhere', objc))
         self.assertEqual(
             symbols._parse_ipsw_entry({'load_address': 0x180404000, 'name': '/usr/lib/libobjc.A.dylib'}),
             (0x180404000, 0, 'libobjc.A.dylib'),

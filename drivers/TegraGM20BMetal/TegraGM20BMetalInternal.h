@@ -643,6 +643,15 @@ void gm20bBytesDone(SwitchMetalCommandBuffer *cb);
 // had no memory for it). One taken that leaves none kept has the next made off the recording thread.
 constexpr uint32_t kRMBytesChunk = 64 << 10;  // a Core Animation frame's setBytes (~55 KB of 256-byte copies)
 bool gm20bTakeBytesChunk(uint64_t length, gm20b::Buffer &chunk);
+enum class SwitchMetalGrowStage : uint8_t {
+    Begins,
+    Made,  // its chunk made, not yet in the pool
+    Ends,
+};
+#if SWITCH_METAL_DIAGNOSTICS
+// A test's look at the setBytes pool's grow ahead, on the grow's thread at each stage
+extern std::atomic<void (*)(SwitchMetalGrowStage)> gm20bBytesGrowProbe;
+#endif
 // TegraGM20BMetalEncoder.mm: render, blit and compute encoders built on the storage of those before (object_pool.h), from
 // before the device's first command buffer
 void gm20bPoolEncoders();

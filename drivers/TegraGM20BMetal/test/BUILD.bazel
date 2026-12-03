@@ -1312,6 +1312,30 @@ host_test(
     cxx_std = "c++17",
 )
 
+# made_ahead.h's release epoch: a product made ahead and a release, in either order and racing (made_ahead_test.cpp),
+# plain and thread-sanitized
+[host_test(
+    name = "made_ahead" + suffix + "_test",
+    srcs = [
+        "made_ahead_test.cpp",
+        "//drivers/TegraGM20BMetal:made_ahead.h",
+    ],
+    copts = tsan,
+    cxx_std = "c++17",
+    env = {"TSAN_OPTIONS": "halt_on_error=1"},
+    linkopts = tsan,
+    sanitize = False,
+) for suffix, tsan in [
+    (
+        "",
+        [],
+    ),
+    (
+        "_tsan",
+        ["-fsanitize=thread"],
+    ),
+]]
+
 host_test(
     name = "take_pool_test",
     srcs = [
@@ -5454,14 +5478,29 @@ host_library(
 )
 
 # What opening the device, a first state, six icons and the release a daemon's going-clean warning runs cost a small
-# process (facade_small_process_test.cpp)
-facade_test(
-    name = "facade_small_process_test",
+# process, and work made ahead racing that release (facade_small_process_test.cpp), plain and thread-sanitized
+[facade_test(
+    name = "facade_small_process" + suffix + "_test",
     srcs = [
         "facade_small_process_test.cpp",
         "footprint_breakdown.h",
     ],
-)
+    copts = tsan,
+    env = {"TSAN_OPTIONS": "halt_on_error=1:report_signal_unsafe=0"},
+    linkopts = tsan,
+    plugin = plugin,
+) for suffix, plugin, tsan in [
+    (
+        "",
+        "_host",
+        [],
+    ),
+    (
+        "_tsan",
+        "_tsan",
+        ["-fsanitize=thread"],
+    ),
+]]
 
 facade_test(
     name = "facade_lazy_test",

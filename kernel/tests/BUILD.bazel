@@ -61,6 +61,8 @@
 #                            automatic one); the dump header read back; the status line HW Test reads
 #   xnu_focal_test           kernel/switch/include/switch/focal.h: one place per focal app, one leaving the role
 #                            leaving the others watched
+#   xnu_el2_pmu_handoff_source_test  both trees' secondary start and C7 resume hand EL1 every PMU event counter
+#                            (MDCR_EL2.HPMN = PMCR_EL0.N), as bl31 hands the primary core over
 #   xnu_recorder_hooks_source_test  every source in kernel/switch and both trees' bsd and osfmk that names
 #                            SWITCH_RECORDER is in objects.bzl's _RECORDER_OBJECTS, and every listed one names it
 #   xnu_kprof_role_test      kernel/switch/include/switch/kprof_role.h: main-thread vs worker user-sample bucketing,
@@ -242,6 +244,15 @@ host_test(
         "//kernel/xnu-10063.141.1/osfmk:kern/switch_kprof.c",
         "//kernel/xnu-12377.121.6/bsd:kern/kern_exec.c",
         "//kernel/xnu-12377.121.6/osfmk:kern/switch_kprof.c",
+    ],
+)
+
+host_test(
+    name = "xnu_el2_pmu_handoff_source_test",
+    srcs = ["xnu_el2_pmu_handoff_source_test.cpp"],
+    data = [
+        "//kernel/xnu-10063.141.1/osfmk:arm64/start.s",
+        "//kernel/xnu-12377.121.6/osfmk:arm64/start.s",
     ],
 )
 

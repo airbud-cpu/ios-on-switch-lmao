@@ -46,6 +46,7 @@
 #include "view.h"
 #include "depth_bias.h"
 #include "sampler_map.h"
+#include "made_ahead.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -2289,6 +2290,7 @@ private:
     struct TiledWant {
         std::vector<Chunk> *chunks;
         uint32_t kind;
+        ReleaseEpoch::Stamp asked;
     };
 
     std::vector<TiledWant> tiledWanted_;
@@ -2415,6 +2417,7 @@ private:
     uint32_t clientStalls_ = 0;
     bool newChunk(uint64_t size, bool dedicated, std::unique_lock<gm20b::Mutex> &l, uint32_t &index);
     void growLoop();
+    void giveBackGrown(std::vector<Chunk> &chunks, uint32_t index, bool shared, std::unique_lock<gm20b::Mutex> &l);
     void startGrower();
     void clientStalled();
     uint64_t growChunk(const std::vector<Chunk> &chunks, uint64_t cap, uint64_t align) const;
@@ -2692,6 +2695,10 @@ private:
     bool zbcHeld(const TegraGM20BAbiZbc &e);
     // compThread_ asks the kernel for the ZBC entries wanted, `l` dropped around each call
     void zbcMake(std::unique_lock<gm20b::Mutex> &l);
+    // The chunks' releases (trim), and the one the shared chunk being grown was asked for after (lock_). Last, so no
+    // member the frame path reads moves.
+    ReleaseEpoch chunkReleases_;
+    ReleaseEpoch::Stamp growAsked_ = 0;
 };
 
 // NV topology for an MTLPrimitiveType (point, line, lineStrip, triangle, triangleStrip)

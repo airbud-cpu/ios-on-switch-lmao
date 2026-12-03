@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstdint>
 #include <thread>
 
 #include "../SwitchAsyncPresent.h"
+#include "../SwitchDirectSlotOwner.h"
 #include "bazel/testing/source_text.h"
 
 using switch_display::AsyncPresentPipeline;
 using switch_display::AsyncPresentStage;
+using switch_display::DirectSlotOwner;
 using switch_display::SpscQueue;
 using switch_ios::test::Block;
 using switch_ios::test::CodeText;
@@ -146,7 +149,7 @@ TEST(AsyncPresentDisplaySource, WarmFastPathAndFailureCancelHoldInvariants)
 {
     const std::string asyncSrc = SourceText("../SwitchAsyncPresentDisplay.h");
     const CodeText warm = Block(asyncSrc, "bool tryWarmDirectPresent(");
-    EXPECT_TRUE(warm.has("slotWorkerPending"));
+    EXPECT_TRUE(warm.has("directSlotsLent()"));
     EXPECT_TRUE(warm.has("warmDirectSlot("));
     EXPECT_TRUE(
         warm.has("offerDirect(request, surface, memory, stride, allocation, width, height, tiled, kickAt, false, "
@@ -171,9 +174,167 @@ TEST(AsyncPresentDisplaySource, WarmFastPathAndFailureCancelHoldInvariants)
     EXPECT_TRUE(stale.has("handleAsyncOfferFailed("));
     const CodeText idleRelease = Block(asyncSrc, "void scheduleIdleDirectReadRelease()");
     EXPECT_TRUE(idleRelease.before("publishDirectSlotPins();", "releaseIdleDirectReadsWorker();"));
-    EXPECT_TRUE(idleRelease.has("slotWorkerPending"));
+    EXPECT_TRUE(idleRelease.has("slotOwner.releaseNow()"));
+}
+
+// The direct slots have one owner at a time (SwitchDirectSlotOwner.h): the worker only inside a prepare the gate posted
+// and has not drained, the gate otherwise. The worker never releases idle reads; the gate's releases wait for the drain
+// that hands the slots back and run after it pins what it drained; the kick's synchronous offer never runs while a
+// cancelled prepare still holds them.
+TEST(AsyncPresentDisplaySource, TheDirectSlotsHaveOneOwnerAtATime)
+{
+    const std::string asyncSrc = SourceText("../SwitchAsyncPresentDisplay.h");
     const CodeText workerRun = Block(asyncSrc, "void presentWorkerRun()");
-    EXPECT_TRUE(workerRun.before("work.kind == AsyncPresentWork::kOffer", "releaseIdleDirectReadsWorker();"));
+    EXPECT_FALSE(workerRun.has("releaseIdleDirectReadsWorker"));
+    EXPECT_FALSE(workerRun.has("slotOwner"));
+    EXPECT_FALSE(asyncSrc.find("kReleaseIdle") != std::string::npos);
+    const CodeText queue = Block(asyncSrc, "bool queueAsyncPrepare(");
+    EXPECT_TRUE(queue.before("slotOwner.canPost()", "slotOwner.posted();"));
+    EXPECT_TRUE(queue.before("slotOwner.posted();", "toWorker.push(work)"));
+    const CodeText drain = Block(asyncSrc, "void drainPresentResults()");
+    EXPECT_TRUE(drain.before("slotOwner.drained()", "pipeline.markPrepared("));
+    EXPECT_TRUE(drain.before("asyncPresent->hasPreparedResult = true;", "releaseIdleDirectReadsWorker();"));
+    const CodeText stale = Block(asyncSrc, "void drainStaleResults()");
+    EXPECT_TRUE(stale.before("slotOwner.drained()", "releaseIdleDirectReadsWorker();"));
+    EXPECT_TRUE(stale.before("publishDirectSlotPins();", "releaseIdleDirectReadsWorker();"));
+    size_t releases = 0;
+    for (size_t at = asyncSrc.find("releaseIdleDirectReadsWorker();"); at != std::string::npos;
+         at = asyncSrc.find("releaseIdleDirectReadsWorker();", at + 1))
+        ++releases;
+    EXPECT_EQ(releases, 3u) << "a release of idle reads outside the three gate functions that own the slots";
+    const CodeText kick = Block(SourceText("../NativeLegacyDisplay.cpp"), "void kickOnce()");
+    EXPECT_TRUE(kick.before("queueAsyncPrepare(request, surface, memory, sourceStride", "directSlotsLent()"));
+    EXPECT_TRUE(kick.before("directSlotsLent()", "directFirstPa(memory)"));
+    EXPECT_TRUE(kick.before("directSlotsLent()", "offerDirect(request, surface, memory, sourceStride"));
+}
+
+TEST(DirectSlotOwner, AReleaseWantedWhileAPrepareIsOutRunsAtTheDrainThatHandsTheSlotsBack)
+{
+    DirectSlotOwner owner;
+    EXPECT_TRUE(owner.gateOwns());
+    EXPECT_TRUE(owner.releaseNow());
+    owner.posted();
+    owner.posted();
+    EXPECT_FALSE(owner.gateOwns());
+    EXPECT_FALSE(owner.releaseNow());
+    EXPECT_FALSE(owner.drained()) << "one prepare is still out";
+    EXPECT_FALSE(owner.gateOwns());
+    EXPECT_TRUE(owner.drained());
+    EXPECT_TRUE(owner.gateOwns());
+    EXPECT_FALSE(owner.drained()) << "a drain past the last prepare out";
+    owner.posted();
+    EXPECT_FALSE(owner.drained()) << "no release was wanted";
+    owner.posted();
+    owner.unposted();
+    EXPECT_TRUE(owner.gateOwns());
+    owner.posted();
+    EXPECT_FALSE(owner.releaseNow());
+    owner.reset();
+    EXPECT_TRUE(owner.gateOwns());
+    owner.posted();
+    EXPECT_FALSE(owner.drained()) << "the reset dropped the wanted release with the worker";
+    for (uint32_t i = 0; i < DirectSlotOwner::kMostOut; ++i) {
+        EXPECT_TRUE(owner.canPost());
+        owner.posted();
+    }
+    EXPECT_FALSE(owner.canPost()) << "more prepares out than the result queue holds";
+}
+
+// A model of the gate and the present worker around the direct slots, on two threads, with the display's rule (the
+// call sites themselves are held by TheDirectSlotsHaveOneOwnerAtATime). The gate posts prepares, drains their results,
+// wants releases and runs its own offer; the worker's prepare replaces a slot's read. The slots are plain data, so the
+// thread sanitizer build reports any overlap, and every build checks that no lease leaks or is released twice.
+TEST(DirectSlotOwner, TheGateAndTheWorkerNeverTouchTheSlotsAtOnce)
+{
+    struct Slots {
+        std::atomic<int> inside{0};
+        uint64_t read = 0;
+        int64_t live = 0;
+
+        void enter()
+        {
+            EXPECT_EQ(inside.fetch_add(1), 0) << "the gate and the worker touched the slots at once";
+        }
+
+        void leave()
+        {
+            inside.fetch_sub(1);
+        }
+
+        void replace(uint64_t lease)
+        {
+            enter();
+            if (read)
+                --live;
+            read = lease;
+            ++live;
+            leave();
+        }
+
+        void releaseIdle()
+        {
+            enter();
+            if (read) {
+                --live;
+                read = 0;
+            }
+            leave();
+        }
+    } slots;
+
+    DirectSlotOwner owner;
+    SpscQueue<uint64_t, 8> toWorker, fromWorker;
+    std::atomic<bool> stop{false};
+    std::thread worker([&] {
+        uint64_t lease = 0;
+        while (!stop.load(std::memory_order_acquire) || !toWorker.empty()) {
+            if (!toWorker.pop(lease)) {
+                std::this_thread::yield();
+                continue;
+            }
+            slots.replace(lease);
+            while (!fromWorker.push(lease))
+                std::this_thread::yield();
+        }
+    });
+    uint64_t next = 1, drained = 0, posted = 0;
+    const auto drain = [&] {
+        uint64_t lease = 0;
+        while (fromWorker.pop(lease)) {
+            ++drained;
+            if (owner.drained())
+                slots.releaseIdle();
+        }
+    };
+    for (int step = 0; step < 20000; ++step) {
+        drain();
+        switch (step % 4) {
+        case 0:
+            if (posted - drained < 4) {
+                owner.posted();
+                if (toWorker.push(next++))
+                    ++posted;
+                else
+                    owner.unposted();
+            }
+            break;
+        case 1:
+        case 3:
+            if (owner.releaseNow())
+                slots.releaseIdle();
+            break;
+        default:
+            if (owner.gateOwns())
+                slots.replace(next++);
+            break;
+        }
+    }
+    stop.store(true, std::memory_order_release);
+    worker.join();
+    drain();
+    EXPECT_EQ(drained, posted);
+    EXPECT_TRUE(owner.gateOwns());
+    EXPECT_EQ(slots.live, slots.read ? 1 : 0) << "a lease leaked or was released twice";
 }
 
 }  // namespace

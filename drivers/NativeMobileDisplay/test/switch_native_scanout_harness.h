@@ -62,11 +62,6 @@ public:
     uint64_t pa = 0x90000000ULL, length = 0, segmentStep = 4096;
     int64_t hole = -1;
 
-    const void *metaCast(const char *) const
-    {
-        return this;
-    }
-
     uint64_t getLength() const
     {
         return length;
@@ -106,6 +101,11 @@ public:
         return nullptr;
     }
 };
+
+inline bool switch_is_memory_descriptor(const IOMemoryDescriptor *memory)
+{
+    return memory != nullptr;
+}
 
 #define OSSafeReleaseNULL(object) \
     do {                          \

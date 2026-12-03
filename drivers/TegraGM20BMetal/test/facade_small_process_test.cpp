@@ -13,7 +13,10 @@
 #include <malloc/malloc.h>
 #include <gtest/gtest.h>
 #include <array>
+#include <chrono>
+#include <condition_variable>
 #include <fstream>
+#include <mutex>
 
 namespace {
 
@@ -98,10 +101,10 @@ std::string line(const Stage &base, const Stage &s)
              "KiB in %2u, imports %5llu KiB in %2u; plugin malloc %+6lld KiB; threads %+d; kernel calls %u "
              "(channels %u); dirty grew:",
              s.name.c_str(), (unsigned long long)(s.mapped >> 10), (unsigned long long)(s.kept >> 10),
-             (unsigned long long)(s.control >> 10), s.controlCount, (unsigned long long)(s.chunks >> 10),
-             s.chunkCount, (unsigned long long)(s.imports >> 10), s.importCount,
-             (long long)(int64_t(s.mallocBytes) - int64_t(base.mallocBytes)) / 1024,
-             int(s.threads) - int(base.threads), s.calls, s.channels);
+             (unsigned long long)(s.control >> 10), s.controlCount, (unsigned long long)(s.chunks >> 10), s.chunkCount,
+             (unsigned long long)(s.imports >> 10), s.importCount,
+             (long long)(int64_t(s.mallocBytes) - int64_t(base.mallocBytes)) / 1024, int(s.threads) - int(base.threads),
+             s.calls, s.channels);
     char held[240];
     snprintf(held, sizeof held,
              "; held: chunks %llu KiB in %u (pinned %llu, reuse %llu), write-combined %llu KiB, heaps %llu KiB; "
@@ -141,10 +144,8 @@ IOSurfaceRef iconSurface()
 id<MTLCommandBuffer> drawIcon(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLRenderPipelineState> state,
                               id<MTLBuffer> readback, IOSurfaceRef surface = nullptr)
 {
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:kFormat
-                                                                                  width:kIcon
-                                                                                 height:kIcon
-                                                                              mipmapped:NO];
+    MTLTextureDescriptor *td =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:kFormat width:kIcon height:kIcon mipmapped:NO];
     td.storageMode = surface ? MTLStorageModeShared : MTLStorageModePrivate;
     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     id<MTLTexture> target =
@@ -162,14 +163,14 @@ id<MTLCommandBuffer> drawIcon(id<MTLDevice> device, id<MTLCommandQueue> queue, i
     [e endEncoding];
     id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
     [b copyFromTexture:target
-                 sourceSlice:0
-                 sourceLevel:0
-                sourceOrigin:MTLOriginMake(0, 0, 0)
-                  sourceSize:MTLSizeMake(kIcon, kIcon, 1)
-                    toBuffer:readback
-           destinationOffset:0
-      destinationBytesPerRow:kIcon * 4
-    destinationBytesPerImage:kIcon * kIcon * 4];
+                     sourceSlice:0
+                     sourceLevel:0
+                    sourceOrigin:MTLOriginMake(0, 0, 0)
+                      sourceSize:MTLSizeMake(kIcon, kIcon, 1)
+                        toBuffer:readback
+               destinationOffset:0
+          destinationBytesPerRow:kIcon * 4
+        destinationBytesPerImage:kIcon * kIcon * 4];
     [b endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
@@ -261,10 +262,8 @@ void lastTextureOverALetGoSurface()
 {
     id<MTLDevice> device = open(writePack(packKey(kFormat)));
     ASSERT_NE(device, nil);
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:kFormat
-                                                                                  width:kIcon
-                                                                                 height:kIcon
-                                                                              mipmapped:NO];
+    MTLTextureDescriptor *td =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:kFormat width:kIcon height:kIcon mipmapped:NO];
     td.storageMode = MTLStorageModeShared;
     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     const size_t importsBefore = kernel_model::model.imports.size();
@@ -281,7 +280,99 @@ void lastTextureOverALetGoSurface()
     EXPECT_EQ(kernel_model::model.imports.size(), importsBefore) << "the surface's pages are still imported";
 }
 
+// The setBytes pool's grow ahead, held at one of its stages until the release has returned: the order a busy system can
+// give them, since nothing orders the grow (a global queue) against the release
+struct Overtaking {
+    std::mutex lock;
+    std::condition_variable changed;
+    SwitchMetalGrowStage holdAt = SwitchMetalGrowStage::Begins;
+    bool released = false;
+    int begun = 0, held = 0, ended = 0;
+};
+
+Overtaking &overtaking()
+{
+    static Overtaking *o = new Overtaking;
+    return *o;
+}
+
+constexpr auto kBound = std::chrono::seconds(10);
+
+void holdTheGrowUntilTheRelease(SwitchMetalGrowStage stage)
+{
+    Overtaking &o = overtaking();
+    std::unique_lock<std::mutex> l(o.lock);
+    o.begun += stage == SwitchMetalGrowStage::Begins;
+    o.ended += stage == SwitchMetalGrowStage::Ends;
+    o.changed.notify_all();
+    if (stage != o.holdAt || o.released)
+        return;
+    o.held++;
+    o.changed.notify_all();
+    o.changed.wait_for(l, kBound, [&] {
+        return o.released;
+    });
+}
+
+// The setBytes pool's grow ahead, which the icons' completions ask for, held at `holdAt` while the release the
+// going-clean warning runs goes by: nothing the grow made stays after it
+void releaseNotOvertaken(SwitchMetalGrowStage holdAt)
+{
+    const std::string metallib = writeMetallib();
+    id<MTLDevice> device = open(writePack(packKey(kFormat)));
+    ASSERT_NE(device, nil);
+    NSError *error = nil;
+    id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@(metallib.c_str())] error:&error];
+    id<MTLRenderPipelineState> state =
+        library ? [device newRenderPipelineStateWithDescriptor:descriptor(library, kFormat) error:&error] : nil;
+    ASSERT_NE(state, nil);
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    Overtaking &o = overtaking();
+    o.holdAt = holdAt;
+    gm20bBytesGrowProbe.store(holdTheGrowUntilTheRelease, std::memory_order_release);
+    @autoreleasepool {
+        id<MTLBuffer> readback = [device newBufferWithLength:kIcon * kIcon * 4 options:MTLResourceStorageModeShared];
+        for (int i = 0; i < 6; i++)
+            EXPECT_EQ(drawIcon(device, queue, state, readback).status, MTLCommandBufferStatusCompleted);
+    }
+    {
+        std::unique_lock<std::mutex> l(o.lock);
+        ASSERT_TRUE(o.changed.wait_for(l, kBound, [&] {
+            return o.held > 0;
+        })) << "no grow of the setBytes pool reached the stage held: the icons asked for none";
+    }
+    gRawRelease.release(GpuMemoryRelease::Pressure::Critical);
+    {
+        std::unique_lock<std::mutex> l(o.lock);
+        o.released = true;
+        o.changed.notify_all();
+        ASSERT_TRUE(o.changed.wait_for(l, kBound, [&] {
+            return o.ended == o.begun;
+        })) << "the held grow did not end";
+    }
+    gm20bBytesGrowProbe.store(nullptr, std::memory_order_release);
+    gm20b::Device::Held held;
+    ASSERT_TRUE(gRM->raw->held(held, true));
+    EXPECT_EQ(held.writeCombined, 0u) << "a setBytes chunk made around the release stays";
+    EXPECT_LE(gRM->raw->controlMappedBytes() + held.writeCombined, 960u << 10)
+        << "the rings and tables alone stay mapped after the release";
+}
+
 }  // namespace
+
+TEST(GM20BFacadeSmallProcess, AGrowAskedBeforeAReleaseAndBegunAfterItMakesNothing)
+{
+    switch_ios::test::ExpectPassesInFreshProcess([] {
+        releaseNotOvertaken(SwitchMetalGrowStage::Begins);
+    });
+}
+
+TEST(GM20BFacadeSmallProcess, AChunkMadeAsAReleaseRunsIsGivenBackAfterIt)
+{
+    switch_ios::test::ExpectPassesInFreshProcess([] {
+        releaseNotOvertaken(SwitchMetalGrowStage::Made);
+    });
+}
 
 TEST(GM20BFacadeSmallProcess, TheLastTextureOverALetGoSurfaceTakesItsImportWithIt)
 {
@@ -290,6 +381,8 @@ TEST(GM20BFacadeSmallProcess, TheLastTextureOverALetGoSurfaceTakesItsImportWithI
 
 TEST(GM20BFacadeSmallProcess, WhatOpeningDrawingAndGivingBackCosts)
 {
-    switch_ios::test::ExpectPassesInFreshProcess([] { measure(); });
+    switch_ios::test::ExpectPassesInFreshProcess([] {
+        measure();
+    });
     show();
 }

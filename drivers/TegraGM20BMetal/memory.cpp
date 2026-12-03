@@ -165,14 +165,16 @@ void Device::growLoop()
         }
         uint32_t c;
         if (growing_) {
-            bool resident = false;
+            bool resident = false, made = false;
             const uint64_t size = growChunk(chunks_, sizes_.chunk, pageSize());
-            while (!stopping_ && !closing_ &&
+            while (!chunkReleases_.outlived(growAsked_) && !stopping_ && !closing_ &&
                    tryUnparkChunk(l, ChunkVec::Pool, 0, size, false, 0, TegraGM20BSurfaceRead, c, resident, size) &&
                    !resident) {
             }
-            if (!resident && !stopping_ && !closing_)
-                newChunk(size, false, l, c);  // failing, the render thread's next allocation tries itself
+            if (!resident && !chunkReleases_.outlived(growAsked_) && !stopping_ && !closing_)
+                made = newChunk(size, false, l, c);  // failing, the render thread's next allocation tries itself
+            if ((resident || made) && chunkReleases_.outlived(growAsked_))
+                giveBackGrown(chunks_, c, true, l);
             growing_ = false;
         } else {
             // the want stays listed while it is made, so an allocation that finds no room waits for it
@@ -180,18 +182,36 @@ void Device::growLoop()
             const ChunkVec vec = w.chunks == &blChunks_ ? ChunkVec::Bl : ChunkVec::Zeta;
             const uint32_t zetaIndex = vec == ChunkVec::Zeta ? uint32_t(w.chunks - zChunks_) : 0;
             const uint64_t want = chunkSize(*w.chunks, sizes_.blChunk, 0, kBlAlign);
-            bool resident = false;
+            bool resident = false, made = false;
             while (
-                !stopping_ && !closing_ &&
+                !chunkReleases_.outlived(w.asked) && !stopping_ && !closing_ &&
                 tryUnparkChunk(l, vec, zetaIndex, want, false, kBlAlign, TegraGM20BSurfaceWrite, c, resident, want) &&
                 !resident) {
             }
-            if (!resident && !stopping_ && !closing_)
-                newTiledChunk(*w.chunks, w.kind, want, false, l, c);
+            if (!resident && !chunkReleases_.outlived(w.asked) && !stopping_ && !closing_)
+                made = newTiledChunk(*w.chunks, w.kind, want, false, l, c);
+            if ((resident || made) && chunkReleases_.outlived(w.asked))
+                giveBackGrown(*w.chunks, c, false, l);
             tiledWanted_.erase(tiledWanted_.begin());
         }
         grown_.notify_all();
     }
+}
+
+// lock_ held through `l`: the chunk the grower just made or unparked, given back as the release that ran while it was
+// being made gave back the idle ones (it is idle: nothing allocates from it before the grower lets go of lock_)
+void Device::giveBackGrown(std::vector<Chunk> &chunks, uint32_t index, bool shared, std::unique_lock<gm20b::Mutex> &l)
+{
+    Chunk &ch = chunks[index];
+    if (ch.park != ChunkPark::Live || !ch.memory || ch.used)
+        return;
+    if (shared)
+        poolFree_ -= ch.bytes;
+    DeferredFrees deferred(*this);
+    freeChunk(ch, deferred);
+    l.unlock();
+    deferred.flush();
+    l.lock();
 }
 
 bool Device::poolAlloc(std::unique_lock<gm20b::Mutex> &l, uint64_t bytes, Span &s, bool *dirty)
@@ -263,6 +283,7 @@ bool Device::poolAlloc(std::unique_lock<gm20b::Mutex> &l, uint64_t bytes, Span &
                 if (poolFree_ < watermark && !growing_ && grower_.joinable() &&
                     growAheadRoom(next)) {  // the next chunk, off this thread
                     growing_ = true;
+                    growAsked_ = chunkReleases_.asked();
                     grow_.notify_one();
                 }
                 return true;
@@ -381,6 +402,7 @@ Device::Trimmed Device::trim(bool dropKept)
     {
         DeferredFrees deferred(*this);
         std::lock_guard<gm20b::Mutex> l(lock_);
+        chunkReleases_.releasing();
         retireScrubs(&deferred);
         if (dropKept)
             trimmed = dropKeptImports(deferred);
@@ -753,7 +775,7 @@ bool Device::tiledAlloc(std::unique_lock<gm20b::Mutex> &l, std::vector<Chunk> &c
                 const uint64_t watermark = growWatermark(chunks, sizes_.blChunk, kBlAlign);
                 if (grower_.joinable() && !tiledWanted(chunks) && tiledFreeBytes(chunks) < watermark &&
                     growAheadRoom(next)) {
-                    tiledWanted_.push_back({&chunks, kind});  // the next chunk, off this thread
+                    tiledWanted_.push_back({&chunks, kind, chunkReleases_.asked()});  // the next chunk, off this thread
                     grow_.notify_one();
                 }
                 return true;

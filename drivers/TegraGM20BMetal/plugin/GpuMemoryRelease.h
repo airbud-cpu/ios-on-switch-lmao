@@ -46,7 +46,7 @@ public:
         if (!queue_ || background_.exchange(true, std::memory_order_acq_rel))
             return;
         dispatch_sync_f(queue_, this, [](void *self) {
-            static_cast<GpuMemoryRelease *>(self)->release(Pressure::Background);
+            static_cast<GpuMemoryRelease *>(self)->run(Pressure::Background);
         });
     }
 
@@ -55,7 +55,29 @@ public:
         background_.store(false, std::memory_order_release);
     }
 
+    // On the release's queue, as memory pressure runs it: one release at a time
     void release(Pressure pressure = Pressure::Explicit)
+    {
+        if (!queue_) {
+            run(pressure);
+            return;
+        }
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+        dispatch_assert_queue_not(queue_);
+#endif
+
+        struct Ask {
+            GpuMemoryRelease *self;
+            Pressure pressure;
+        } ask = {this, pressure};
+
+        dispatch_sync_f(queue_, &ask, [](void *a) {
+            static_cast<Ask *>(a)->self->run(static_cast<Ask *>(a)->pressure);
+        });
+    }
+
+private:
+    void run(Pressure pressure)
     {
         if (releasePressure_)
             releasePressure_(context_, pressure);
@@ -63,7 +85,6 @@ public:
             release_(context_);
     }
 
-private:
     void startSource()
     {
         queue_ =
@@ -79,7 +100,7 @@ private:
                 const uintptr_t data = dispatch_source_get_data(pressure_);
                 const Pressure level =
                     (data & (DISPATCH_MEMORYPRESSURE_CRITICAL | kProcLimit)) ? Pressure::Critical : Pressure::Mild;
-                release(level);
+                run(level);
             });
             dispatch_activate(pressure_);
         }

@@ -211,7 +211,11 @@ enum class Route {
 struct Cost {
     Meter meter;
     uint64_t worker = UINT64_MAX;
-    uint64_t callsRecording = 0, callsOthers = 0;
+    uint64_t callsRecording = 0, callsWorker = 0;
+    // the kernel calls by method of the submit worker, and of any thread but it, the recorder and the memory release's
+    // queue; and those other threads' calls in the round that made fewest
+    uint64_t workerCalls[kMethods] = {}, otherCalls[kMethods] = {};
+    uint64_t fewestOthers = UINT64_MAX;
     uint64_t workerLocks =
         UINT64_MAX;  // the locks the submit worker's encode took (encode_profile.h EncodeCount::Locks)
 };
@@ -270,8 +274,14 @@ Cost frame(Route route, uint64_t workerTid)
         const uint64_t worker1 = threadInstructions(workerTid);
         if (worker0 != UINT64_MAX && worker1 != UINT64_MAX)
             c.worker = worker1 - worker0 - std::min(worker1 - worker0, k.modelOthers.load());
-        c.callsRecording = k.total(true);
-        c.callsOthers = k.total(false);
+        c.fewestOthers = 0;
+        for (size_t i = 0; i < kMethods; i++) {
+            c.workerCalls[i] = k.calls[CallerWorker][i];
+            c.otherCalls[i] = k.calls[CallerOther][i];
+            c.callsRecording += k.calls[CallerRecorder][i];
+            c.callsWorker += c.workerCalls[i];
+            c.fewestOthers += c.otherCalls[i];
+        }
         c.workerLocks = workerLocks() - locks0;
     }
     return c;
@@ -286,6 +296,7 @@ Cost fewest(Route route, uint64_t workerTid)
     for (uint64_t &s : best.meter.spent)
         s = UINT64_MAX;
     best.meter.passes = UINT64_MAX;
+    best.callsWorker = UINT64_MAX;
     for (int round = 0; round < kWarm + kRounds; round++) {
         const Cost c = frame(route, workerTid);
         if (round < kWarm)
@@ -297,10 +308,31 @@ Cost fewest(Route route, uint64_t workerTid)
         best.meter.passes = std::min(best.meter.passes, c.meter.passes);
         best.worker = std::min(best.worker, c.worker);
         best.callsRecording = std::max(best.callsRecording, c.callsRecording);
-        best.callsOthers = std::max(best.callsOthers, c.callsOthers);
+        best.callsWorker = std::min(best.callsWorker, c.callsWorker);
+        best.fewestOthers = std::min(best.fewestOthers, c.fewestOthers);
+        for (size_t i = 0; i < kMethods; i++) {
+            best.workerCalls[i] = std::max(best.workerCalls[i], c.workerCalls[i]);
+            best.otherCalls[i] = std::max(best.otherCalls[i], c.otherCalls[i]);
+        }
         best.workerLocks = std::min(best.workerLocks, c.workerLocks);
     }
     return best;
+}
+
+// A route's kernel calls by caller and kind, as frame_budget_test.cpp's expectFrameCalls holds a frame's: the worker's
+// are its writer promise and its jobs in every round, and any other thread makes at most one chunk ahead in a round
+// (the setBytes pool's grow) and nothing in the round that made fewest. So no thread but the frame's two does any of
+// a dispatch's work a frame: a kernel made at each frame's dispatch on the compiler's queue would show here.
+void expectRouteCalls(const Cost &c, const char *route)
+{
+    for (size_t i = 0; i < kMethods; i++) {
+        if (i != TegraGM20BMethodSubmitJob && i != TegraGM20BMethodWriterPromise)
+            EXPECT_EQ(c.workerCalls[i], 0u) << route << ": the worker's method " << i;
+        const bool chunk = i == TegraGM20BMethodBoAlloc || i == TegraGM20BMethodMap || i == TegraGM20BMethodVmBind ||
+                           i == TegraGM20BMethodResourceSetCreate;
+        EXPECT_LE(c.otherCalls[i], chunk ? 1u : 0u) << route << ": another thread's method " << i;
+    }
+    EXPECT_EQ(c.fewestOthers, 0u) << route << ": another thread called the kernel in every round";
 }
 
 double perCall(const Meter &m, int s)
@@ -364,12 +396,13 @@ TEST(GM20BFrameBudgetCompute, APyramidsDispatchesUnderTheirCeilingsBesideItsRend
              double(kept.worker) / kUnits, double(kept.worker) / kUnits / kInstructionsPerUs,
              double(fresh.worker) / kUnits, double(fresh.worker) / kUnits / kInstructionsPerUs);
     put(line);
-    snprintf(line, sizeof line,
-             "compute budget: kernel calls a frame, recording thread and others: render passes %llu and %llu, kept "
-             "pyramids %llu and %llu, heap pyramids %llu and %llu\n",
-             (unsigned long long)passes.callsRecording, (unsigned long long)passes.callsOthers,
-             (unsigned long long)kept.callsRecording, (unsigned long long)kept.callsOthers,
-             (unsigned long long)fresh.callsRecording, (unsigned long long)fresh.callsOthers);
+    snprintf(
+        line, sizeof line,
+        "compute budget: kernel calls a frame, recording thread and submit worker: render passes %llu and %llu, kept "
+        "pyramids %llu and %llu, heap pyramids %llu and %llu\n",
+        (unsigned long long)passes.callsRecording, (unsigned long long)passes.callsWorker,
+        (unsigned long long)kept.callsRecording, (unsigned long long)kept.callsWorker,
+        (unsigned long long)fresh.callsRecording, (unsigned long long)fresh.callsWorker);
     put(line);
     snprintf(line, sizeof line,
              "compute budget: the locks the submit worker's encode takes a frame at least: render passes %llu, kept "
@@ -382,12 +415,15 @@ TEST(GM20BFrameBudgetCompute, APyramidsDispatchesUnderTheirCeilingsBesideItsRend
     // its level's header at its bind)
     EXPECT_EQ(kept.workerLocks, 0u);
     EXPECT_EQ(fresh.workerLocks, 0u);
-    // the recording thread only enqueues: no call of a dispatch reaches the kernel from it, and the worker makes what a
-    // frame of render passes makes, one promise and two jobs
+    // the recording thread only enqueues: no call of a dispatch reaches the kernel from it in any round, and the worker
+    // makes what a frame of render passes makes, one promise and two jobs, in the round that made fewest (a worker left
+    // behind by a busy host cuts the frame into more jobs)
     EXPECT_EQ(kept.callsRecording, 0u);
     EXPECT_EQ(fresh.callsRecording, 0u);
-    EXPECT_LE(kept.callsOthers, 3u);
-    EXPECT_LE(fresh.callsOthers, 3u);
+    EXPECT_LE(kept.callsWorker, 3u);
+    EXPECT_LE(fresh.callsWorker, 3u);
+    expectRouteCalls(kept, "kept pyramids");
+    expectRouteCalls(fresh, "heap pyramids");
     EXPECT_GT(kept.worker, 0u) << "the worker's instructions read as none";
     EXPECT_LE(double(kept.worker) / kUnits, kWorkerDispatch[kBuild]);
     EXPECT_LE(double(fresh.worker) / kUnits, kWorkerFreshDispatch[kBuild]);

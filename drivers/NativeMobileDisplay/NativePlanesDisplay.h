@@ -47,7 +47,7 @@ static native_planes::Surface planeSurfaceOf(OSObject *surface)
     f.allocation = native_legacy_surface_allocation(surface);
     const IOMemoryDescriptor *memory = native_legacy_surface_descriptor(surface);
     // NOLINTNEXTLINE(clang-analyzer-osx.cocoa.RetainCount): the surface's own descriptor, not retained for us
-    f.descriptorBytes = memory && memory->metaCast("IOMemoryDescriptor") ? memory->getLength() : 0;
+    f.descriptorBytes = memory && switch_is_memory_descriptor(memory) ? memory->getLength() : 0;
     const auto narrow = [](uint64_t v) {
         return v > 0xffffffffULL ? 0xffffffffu : static_cast<uint32_t>(v);
     };
@@ -106,7 +106,7 @@ static const tgm_layout *surfaceLayout(OSObject *surface, tgm_layout &block,
         return pa && tegra_gm20b_surface_layout(pa & ~0xfffULL, &block) == 1 ? &block : nullptr;
     }
     IOMemoryDescriptor *memory = native_legacy_surface_descriptor(surface);
-    if (!memory || !memory->metaCast("IOMemoryDescriptor") || memory->prepare(kIODirectionOut) != kIOReturnSuccess)
+    if (!memory || !switch_is_memory_descriptor(memory) || memory->prepare(kIODirectionOut) != kIOReturnSuccess)
         return nullptr;
     IOByteCount length = 0;
     const addr64_t pa = memory->getPhysicalSegment(0, &length, kIOMemoryMapperNone);

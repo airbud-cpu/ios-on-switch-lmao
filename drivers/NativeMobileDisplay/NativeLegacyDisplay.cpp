@@ -53,6 +53,7 @@
 #include "SwitchDisplayMemoryTiming.h"
 #include "SwitchDisplayRetirement.h"
 #include "SwitchAsyncPresent.h"
+#include "SwitchDirectSlotOwner.h"
 #include "SwitchScanReturn.h"
 #include "SwitchScanoutBuffer.h"
 #include "SwitchUnderflowAccounting.h"
@@ -70,6 +71,8 @@
 #include "SwitchSBIM.h"
 #include "SwitchSwapZeroLayer.h"
 #include "SwitchTimedPresent.h"
+#include "SwitchSwapStage.h"
+#include "SwitchKindCheck.h"
 #if SWITCH_IPSW_KIND_24B119
 #include "SwitchRelbufInfo.h"
 #endif
@@ -781,6 +784,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
 
     static IOReturn swapSubmitFilter(IOMobileFramebufferLegacy *fb, void *swap, IOUserClient *client, uint32_t *out)
     {
+        [[maybe_unused]] const SwitchSwapStage stage(switch_swap_stage::kSubmit);
         const auto original = reinterpret_cast<SwapSubmitFn>(originalLegacyVtable[kSwapSubmitSlot]);
         if (!swap)
             return original(fb, swap, client, out);
@@ -4105,6 +4109,7 @@ public:
     {
         if (primary)
             kickUnmaskFrameEnd();
+        [[maybe_unused]] const SwitchSwapStage stage(switch_swap_stage::kKick);
         armVsync();
         if (kicking) {
             rekick = true;
@@ -4309,7 +4314,7 @@ public:
             finishTransfer(request);
             return;
         }
-        if (!surface->metaCast("IOSurface"))
+        if (!switch_is_iosurface(surface))
             return;
         planeShownUi = surface;
         IOMemoryDescriptor *memory = native_legacy_surface_descriptor(surface);
@@ -4320,7 +4325,7 @@ public:
         getDisplayDimensions(&width, &height);
         const uint64_t sourceStride = native_legacy_surface_stride(surface);
         const uint64_t allocation = native_legacy_surface_allocation(surface);
-        if (!memory || !memory->metaCast("IOMemoryDescriptor") ||
+        if (!memory || !switch_is_memory_descriptor(memory) ||
             !native_legacy_surface_bounds(width, height, sourceStride, allocation, memory->getLength()) ||
             native_legacy_surface_width(surface) < width || native_legacy_surface_height(surface) < height ||
             !nativeBgra(native_legacy_surface_format(surface), native_legacy_surface_planes(surface)) ||
@@ -4354,6 +4359,11 @@ public:
             queueAsyncPrepare(request, surface, memory, sourceStride, allocation, width, height, directAvailable,
                               gpuCopy, gpuBypass, kickAt, true))
             return;
+        // Only a prepare cancelled since it was posted can still be out here. Its result's drain kicks again.
+        if (directSlotsLent()) {
+            deferHead(request, "a cancelled prepare still holds the direct slots");
+            return;
+        }
         const addr64_t firstPa = directFirstPa(memory);
         const int blockLog2 = surfaceBlockLog2Pa(firstPa);
         const bool tiled = blockLog2 >= 0;
@@ -5458,7 +5468,7 @@ public:
     {
         if (!SWITCH_PORTRAIT_NATIVE)
             return false;
-        if (!surface || !surface->metaCast("IOSurface"))
+        if (!surface || !switch_is_iosurface(surface))
             return false;
         const uint64_t stride = native_legacy_surface_stride(surface);
         const uint64_t allocation = native_legacy_surface_allocation(surface);
@@ -5509,6 +5519,7 @@ public:
                      uint64_t stride, uint64_t allocation, uint32_t width, uint32_t height, bool tiled, uint64_t kickAt,
                      bool allowMap = true, bool *mapNeeded = nullptr)
     {
+        [[maybe_unused]] const SwitchSwapStage stage(switch_swap_stage::kOfferDirect);
         if (!gpuCopy || !gpuDoneSource)
             return false;
         int snapError = 0;
@@ -5707,6 +5718,7 @@ public:
 
     bool validateSwap(const OriginalLegacySwapRequest *request) override
     {
+        [[maybe_unused]] const SwitchSwapStage stage(switch_swap_stage::kValidate);
         // Qualified original request fields are packed; use memcpy for each access. r18-planes: every swap Core Animation
         // can build from the limits this display publishes is accepted (NativePlanes.h: a refused swap is sent again every
         // frame, the r6h freezes): the UI as one full-frame, untransformed BGRA surface with real original backing memory
@@ -5743,7 +5755,7 @@ public:
             for (unsigned i = 0; i < native_planes::kLayers; ++i) {
                 if (!(updated & (1u << i)) || !surfaces[i])
                     continue;
-                if (!surfaces[i]->metaCast("IOSurface"))
+                if (!switch_is_iosurface(surfaces[i]))
                     objects = false;
                 if (!surface)
                     surface = surfaces[i];

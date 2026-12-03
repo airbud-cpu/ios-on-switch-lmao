@@ -123,6 +123,7 @@ bool armCompletionFlip(int entry)
 
 int offerWithCompletionFlip(const TegraScanoutCopy &copy, int entry)
 {
+    [[maybe_unused]] const SwitchSwapStage stage(switch_swap_stage::kCompletionFlip);
     const bool armed = armCompletionFlip(entry);
     const int offered = tegra_gm20b_scanout_copy(&copy);
     if (offered && armed)
