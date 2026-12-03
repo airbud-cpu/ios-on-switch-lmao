@@ -28,6 +28,7 @@ def wake_idle(ms: float, tid: int, took_us: float, idle: int, pri: int = 54) -> 
         event(ms - 1, ktrace.MACH_IDLE | START, (), idle, 1),
         event(ms, ktrace.MACH_MAKE_RUNNABLE, (tid,), APP, 0),
         event(at, ktrace.INTERRUPT | START, (), idle, 1),
+        event(at + 0.003, ktrace.INTERRUPT | END, (), idle, 1),
         event(at + 0.004, ktrace.MACH_IDLE | END, (), idle, 1),
         switch(at + 0.006, idle, tid, 1, pri=pri),
     ]
@@ -45,7 +46,24 @@ class WakesTest(unittest.TestCase):
         self.assertTrue(all(w.idle_for > 0 and w.cpu == 1 and w.waker_cpu == 0 for w in found))
         text = '\n'.join(wakes.idle_lines(r.events, found, r.events[0].ts, r.events[-1].ts))
         self.assertIn('wakes sent to an idle core: 2', text)
-        self.assertIn('1 of them 25 us or more (p50 45 us): a core back from power-down', text)
+        self.assertIn('1 of them 25 us or more (p50 45 us), 0 with the core inside an interrupt handler', text)
+
+    def test_a_slow_wake_onto_a_core_inside_an_interrupt_handler_is_counted_apart(self) -> None:
+        r = ring(
+            [
+                event(9, ktrace.MACH_IDLE | START, (), IDLE1, 1),
+                event(9.99, ktrace.INTERRUPT | START, (), IDLE1, 1),
+                event(10, ktrace.MACH_MAKE_RUNNABLE, (RENDER,), APP, 0),
+                event(10.03, ktrace.INTERRUPT | END, (), IDLE1, 1),
+                event(10.04, ktrace.INTERRUPT | START, (), IDLE1, 1),
+                event(10.044, ktrace.MACH_IDLE | END, (), IDLE1, 1),
+                switch(10.046, IDLE1, RENDER, 1),
+            ]
+        )
+        (found,) = wakes.wakes(r.events, r.events[0].ts, r.events[-1].ts)
+        self.assertTrue(found.in_handler)
+        text = '\n'.join(wakes.idle_lines(r.events, [found], r.events[0].ts, r.events[-1].ts))
+        self.assertIn('1 of them 25 us or more (p50 40 us), 1 with the core inside an interrupt handler', text)
 
     def test_a_wake_onto_a_busy_core_is_not_an_idle_one(self) -> None:
         r = ring(

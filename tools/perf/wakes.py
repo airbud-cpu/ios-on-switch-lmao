@@ -2,8 +2,9 @@
 
 A wake is a thread made runnable and the context switch that put it on a core. The time between them is the scheduler's
 and the core's: a wake onto an idle core pays that core's exit from its idle state, one onto a busy core waits for a
-preemption. A core back from power-down (C7) shows as an interrupt taken tens of microseconds after the wake that sent
-it, where one in WFI takes it in under ten; a recorder kernel also writes each power-down's end (IDLE_EXIT).
+preemption. A core in WFI takes the wake's interrupt in under ten microseconds. One that takes 25 or more was either
+inside an interrupt handler already, which the ring shows, or coming back from power-down (C7), which only a recorder
+kernel's own event says outright (IDLE_EXIT); without it the second reading is an inference.
 """
 
 from __future__ import annotations
@@ -49,6 +50,7 @@ class Wake:
     waker_cpu: int
     idle_for: int  # how long the core had been idle when the thread was made runnable, -1: it was busy
     interrupt: int  # when that core next took an interrupt, 0: not before the switch
+    in_handler: bool = False  # that core was inside an interrupt handler when the thread was made runnable
 
 
 @dataclass
@@ -90,11 +92,14 @@ def wakes(events: list[ktrace.Event], lo: int, hi: int) -> list[Wake]:
     spans = idle_spans(events)
     starts = {cpu: [a for a, _ in s] for cpu, s in spans.items()}
     interrupts: dict[int, list[int]] = defaultdict(list)
+    ended: dict[int, list[int]] = defaultdict(list)
     pending: dict[int, tuple[int, int]] = {}
     out = []
     for e in events:
         if e.id == ktrace.INTERRUPT and e.func == ktrace.FUNC_START:
             interrupts[e.cpu].append(e.ts)
+        elif e.id == ktrace.INTERRUPT and e.func == ktrace.FUNC_END:
+            ended[e.cpu].append(e.ts)
         elif e.id == ktrace.MACH_MAKE_RUNNABLE and lo <= e.ts <= hi:
             pending.setdefault(e.args[0], (e.ts, e.cpu))
         elif e.id in ktrace.SWITCHES and e.args[1] in pending:
@@ -106,7 +111,9 @@ def wakes(events: list[ktrace.Event], lo: int, hi: int) -> list[Wake]:
         k = bisect.bisect_left(taken, made)
         interrupt = taken[k] if k < len(taken) and taken[k] <= on else 0
         idle_for = _idle_for(spans.get(cpu, []), starts.get(cpu, []), made)
-        done.append(Wake(tid, made, on, cpu, waker_cpu, idle_for, interrupt))
+        began = taken[k - 1] if k else 0
+        in_handler = bool(began) and bisect.bisect_right(ended[cpu], made) == bisect.bisect_right(ended[cpu], began)
+        done.append(Wake(tid, made, on, cpu, waker_cpu, idle_for, interrupt, in_handler))
     return done
 
 
@@ -193,14 +200,21 @@ def idle_lines(events: list[ktrace.Event], found: list[Wake], lo: int, hi: int) 
     """Return what a wake onto an idle core cost: the interrupt's delay, and each power-down's end if recorded."""
     remote = [w for w in found if w.idle_for >= 0 and w.interrupt and w.cpu != w.waker_cpu]
     taken = [us(w.interrupt - w.made) for w in remote]
-    slow = sorted(us(w.interrupt - w.made) for w in remote if w.interrupt - w.made >= SLOW_IPI)
+    late = [w for w in remote if w.interrupt - w.made >= SLOW_IPI]
+    slow = sorted(us(w.interrupt - w.made) for w in late)
+    handling = sum(w.in_handler for w in late)
     out = []
     if taken:
         out.append(
             f'wakes sent to an idle core: {len(taken)}; it took the interrupt p50 {centile(taken, 0.5):.0f}, '
             f'p99 {centile(taken, 0.99):.0f}, max {max(taken):.0f} us after; {len(slow)} of them '
             f'{us(SLOW_IPI):.0f} us or more'
-            + (f' (p50 {centile(slow, 0.5):.0f} us): a core back from power-down' if slow else '')
+            + (
+                f' (p50 {centile(slow, 0.5):.0f} us), {handling} with the core inside an interrupt handler; '
+                'the rest read as a core back from power-down'
+                if slow
+                else ''
+            )
         )
     exits = [e for e in events if e.id == ktrace.IDLE_EXIT and lo <= e.ts <= hi]
     for kind, (name, cost) in enumerate(IDLE_ENDS):

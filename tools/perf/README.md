@@ -102,9 +102,10 @@ captures in memory and written, and the refusals by cause.
 A dossier covers scheduling too. For the render server's frame threads and the busiest foreground thread it gives the
 priority, the time on a core, and how long each wake waited for a core: onto an idle core, onto a busy one, or after a
 preemption, with the thread that preempted it. It also gives how often the thread came back on a different core. For
-idle cores it reports how long each took to answer a wake. A core in WFI takes the interrupt in under ten microseconds
-and one back from power-down takes tens. A recorder kernel writes one event when a power-down ends, saying whether an
-interrupt, its wake timer or the firmware returning at once ended it.
+idle cores it reports how long each took to answer a wake. A core in WFI takes the interrupt in under ten microseconds.
+Wakes that took 25 or more are counted apart, with how many found the core already inside an interrupt handler; the
+rest read as a core back from power-down, which is an inference. A recorder kernel settles it: it writes one event when
+a power-down ends, saying whether an interrupt, its wake timer or the firmware returning at once ended it.
 
 A dossier also lists the frames swapped around the trigger. Each frame has the compositor's GPU jobs (kick, and start
 and end on the GPU), then its vsync, present, the present's completion, flip, latch and the time it went on screen, and
