@@ -1517,6 +1517,7 @@ vm_page_free_queue_enter_list(vm_page_list_t list, vmp_release_options_t opts)
 			mem->vmp_realtime = false;
 			VM_COUNTER_DEC(&vm_page_realtime_count);
 		}
+		SWITCH_VM_PAGE_HOT_CLEAR(mem);
 
 #if XNU_VM_HAS_LOPAGE
 		if ((class == VM_MEMORY_CLASS_REGULAR ||
@@ -5406,6 +5407,7 @@ reactivate_secluded_page:
 		/* it's been used but we do need to grab a page... */
 	}
 
+	SWITCH_VM_PAGE_HOT_CLEAR(mem);
 	vm_page_unlock_queues();
 
 	/* finish what vm_page_free() would have done... */
@@ -6333,6 +6335,7 @@ vm_page_free_prepare_queues(
 	if (__improbable(mem->vmp_switch_prefetched)) {
 		mem->vmp_switch_prefetched = FALSE;
 	}
+	SWITCH_VM_PAGE_HOT_CLEAR(mem);
 
 	if (VM_PAGE_WIRED(mem)) {
 		assert(mem->vmp_wire_count > 0);
@@ -8197,6 +8200,8 @@ vm_page_relocate(
 		m1->vmp_realtime = false;
 		m2->vmp_switch_prefetched = m1->vmp_switch_prefetched;
 		m1->vmp_switch_prefetched = FALSE;
+		m2->vmp_switch_hot = m1->vmp_switch_hot;
+		m1->vmp_switch_hot = FALSE;
 
 		/*
 		 * If m1 had really been reusable,
@@ -9201,6 +9206,9 @@ vm_page_do_delayed_work(
 			} else if (dwp->dw_mask & DW_vm_page_speculate) {
 				if (__improbable(dwp->dw_mask & DW_vm_page_switch_prefetched)) {
 					m->vmp_switch_prefetched = TRUE;
+					if (switch_vm_resident_replay_marks() && !VM_PAGE_OBJECT(m)->internal) {
+						SWITCH_VM_PAGE_HOT_SET_LOCKED(m);
+					}
 				}
 				vm_page_speculate(m, TRUE);
 			} else if (dwp->dw_mask & DW_enqueue_cleaned) {

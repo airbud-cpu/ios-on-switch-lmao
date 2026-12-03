@@ -194,6 +194,7 @@ extern int  vsnprintf(char *, size_t, const char *, va_list);
 
 #define SWITCH_KPROF_ROLE_ON 1
 #include <switch/kprof_role.h>
+#include <switch/resident.h>
 
 #define KPROF_PERIOD_NS   4000000ull        /* one sample per 4 ms of CPU work */
 #define KPROF_WINDOW_NS   10000000000ull    /* one summary every 10 s */
@@ -1177,6 +1178,14 @@ kprof_hint_line(void)
 	kprof_flush();
 }
 
+/* kernel/switch/vm/resident.c: the resident set and what the scan gave up of it and of the shared cache. */
+static void
+kprof_resident_line(void)
+{
+	kprof_len = switch_vm_resident_line(kprof_line, sizeof(kprof_line));
+	kprof_flush();
+}
+
 /* The busiest processes' user-mode hot spots, two processes per line. */
 #if SWITCH_KPROF_ROLE_ON
 static void
@@ -1905,6 +1914,7 @@ kprof_summary(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 
 	kprof_decmpfs_line();
 	kprof_hint_line();
+	kprof_resident_line();
 	kprof_waits_line();
 	kprof_image_line();
 	kprof_faults_lines(window);

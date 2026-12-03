@@ -134,6 +134,23 @@ uint64_t switch_vm_prefetch_begin(uint64_t list_vm_pages, void *replay_thread)
     return __atomic_load_n(&g_pace.lead_bound, __ATOMIC_RELAXED);
 }
 
+bool switch_vm_prefetch_begin_user(void *replay_thread)
+{
+    switch_pace_rearm_replay(&g_pace);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_shutdown_requested, __ATOMIC_ACQUIRE) != 0u) {
+        uint32_t first = 0u;
+        (void)switch_pace_stop_replay(&g_pace, SWITCH_PREFETCH_STOP_SHUTDOWN, &first);
+        return false;
+    }
+    if (switch_vm_pressure_headroom_pages() == 0u) {
+        return false;
+    }
+    switch_pace_init_user(&g_pace, SWITCH_PREFETCH_INFLIGHT_LIMIT);
+    __atomic_store_n(&g_replay_thread, (thread_t)replay_thread, __ATOMIC_RELEASE);
+    return true;
+}
+
 void switch_vm_prefetch_end_replay(void)
 {
     /* Keep pacing counters active until switch_vm_prefetch_finish() at Boot Complete so first-use and reclaim
@@ -262,6 +279,27 @@ bool switch_vm_prefetch_wait_save_delay(uint32_t min_delay_s, uint32_t max_delay
         quiet_streak = delta <= 256u ? quiet_streak + 1u : 0u;
     }
     return __atomic_load_n(&g_shutdown_requested, __ATOMIC_ACQUIRE) == 0u;
+}
+
+bool switch_vm_prefetch_wait_window(uint32_t seconds)
+{
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(seconds, NSEC_PER_SEC, &deadline);
+    for (;;) {
+        if (__atomic_load_n(&g_shutdown_requested, __ATOMIC_ACQUIRE) != 0u) {
+            return false;
+        }
+        if (mach_absolute_time() >= deadline) {
+            return true;
+        }
+        /* g_pace.waiting stays 0, as in switch_vm_prefetch_wait_until: page use must not wake a ten-minute wait. */
+        assert_wait_deadline((event_t)&g_pace_event, THREAD_UNINT, deadline);
+        if (__atomic_load_n(&g_shutdown_requested, __ATOMIC_ACQUIRE) != 0u) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+            return false;
+        }
+        thread_block(THREAD_CONTINUE_NULL);
+    }
 }
 
 uint32_t switch_vm_prefetch_wait_stop(void)
