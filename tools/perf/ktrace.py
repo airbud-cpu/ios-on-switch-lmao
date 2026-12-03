@@ -73,6 +73,20 @@ SD_CLASSES = ('high', 'default', 'low', 'background')
 ENGINES = {1: 'GM20B', 2: 'copy engine', 3: 'VIC', 4: 'NVDEC', 5: 'display', 6: 'NVENC', 7: 'promise', 8: 'NVJPG'}
 CLOCK = code(6, 18, 0x3E2)  # kernel/switch/include/switch/recorder_clock.h: clock, value, the value before
 CLOCKS = ('CPU', 'GPU', 'memory', 'SFI')
+SFI_DEFER = code(
+    1, 0xA2, 4
+)  # osfmk/kern/sfi.c sfi_ast: the thread, on itself, parked to its class's on-timer; its class
+# osfmk/mach/sfi_class.h, by the name kernel/switch/include/switch/sfi_overlay.h's holds give each
+SFI_CLASSES = {
+    0x01: 'background',
+    0x02: 'App Nap',
+    0x04: 'managed',
+    0x06: 'default',
+    0x09: 'utility',
+    0x0B: 'default',
+    0x10: 'maintenance',
+    0x11: 'runaway',
+}
 # kernel/switch/idle/idle.c: a core's power-down ended. How (0 an interrupt, 1 its wake timer, 2 the firmware returned
 # at once), the idle period so far, the timer's lead, and its cost (1: back this long after the timer; 2: the request)
 IDLE_EXIT = code(6, 18, 0x3E3)

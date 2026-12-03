@@ -764,6 +764,20 @@ memorystatus_proc_flags_unsafe(void * v, boolean_t *is_dirty, boolean_t *is_dirt
 	}
 }
 
+/*
+ * Switch: sfi_thread_classify (<switch/sfi_overlay.h>), on every dispatch while a wait window is open and with no lock,
+ * as memorystatus_proc_flags_unsafe above: whether RunningBoard manages the process. A stale answer costs one SFI
+ * window.
+ */
+bool switch_memorystatus_managed_unsafe(void *v);
+bool
+switch_memorystatus_managed_unsafe(void *v)
+{
+	proc_t p = (proc_t)v;
+
+	return p != PROC_NULL && (p->p_memstat_state & P_MEMSTAT_MANAGED) != 0;
+}
+
 boolean_t
 memorystatus_bg_pressure_eligible(proc_t p)
 {

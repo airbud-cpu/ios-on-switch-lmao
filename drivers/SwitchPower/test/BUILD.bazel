@@ -315,7 +315,6 @@ PERF_GOVERNOR_SRCS = [
     "//drivers/SwitchPower:SwitchCpuLoad.h",
     "//drivers/SwitchPower:SwitchEMC.h",
     "//drivers/SwitchPower:SwitchGovernor.h",
-    "//drivers/SwitchPower:SwitchInteractiveSfi.h",
     "//drivers/SwitchPower:SwitchPerfGovernor.cpp",
     "//drivers/SwitchPower:SwitchPerfGovernor.h",
     "//drivers/SwitchPower:SwitchPerfGovernorLimits.cpp",
@@ -323,7 +322,9 @@ PERF_GOVERNOR_SRCS = [
     "//drivers/SwitchPower:SwitchPerfGovernorLine.h",
     "//drivers/SwitchPower:SwitchPerfGovernorState.h",
     "//drivers/SwitchPower:SwitchPower.h",
+    "//drivers/SwitchPower:SwitchWaitWindows.h",
     "//drivers/TegraDFLL:TegraDFLL.h",
+    "//kernel/switch:include/switch/wait_windows.h",
     "//drivers/TegraGM20B:TegraGM20BGpu.h",
 ]
 
@@ -438,10 +439,11 @@ host_test(
 )
 
 host_test(
-    name = "switch_interactive_sfi_test",
+    name = "switch_wait_windows_test",
     srcs = [
-        "switch_interactive_sfi_test.cpp",
-        "//drivers/SwitchPower:SwitchInteractiveSfi.h",
+        "switch_wait_windows_test.cpp",
+        "//drivers/SwitchPower:SwitchWaitWindows.h",
+        "//kernel/switch:include/switch/wait_windows.h",
     ],
 )
 

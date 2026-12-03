@@ -25,6 +25,9 @@
 //     boot runs both at their full clocks. After it the governor's own rule holds the top while the post-boot load
 //     saturates the CPU (11-05 r8a: 100 % residency at the ceiling with 0 down-steps from the floor's end at 60 s to
 //     158 s, busy mean 86-100 %), and lowers it once that load ends.
+//   * Wait windows (SwitchWaitWindows.h): the same hints say when the user is waiting on the screen (SpringBoard's
+//     start to boot done, a foreground role, a touch), and while the cores are contended the tick hands XNU's SFI
+//     overlay the mask of those windows, which holds other tasks' default-and-below work back for part of every 26 ms.
 //   * The interaction rung (when the table has one: NVIDIA's speedo-0 maximum, 1963.5 MHz, SwitchThermal.cpp): run in
 //     place of the sustained top while a boost holds and a contact went down, moved or lifted within kRungTouchUs
 //     (SwitchTouch's parsed reports, switch_perf_contact), so a hint with no finger doing anything behind it (a frame
@@ -64,12 +67,13 @@
 #include "../TegraGM20B/TegraGM20BGpu.h"         // tegra_gm20b_perf_hint, tegra_gm20b_idle_tick: the GPU's idle clock
 
 extern "C" void switch_gpu_mode_notify(int game_mode, int lpm);
-extern "C" void switch_sfi_set_interactive(bool active);
+extern "C" void switch_sfi_set_windows(uint32_t windows);
 
 #if SWITCH_RECORDER
 #include "../../kernel/switch/include/switch/recorder_clock.h"
 
-// XNU kernel/switch/recorder (--//kernel:recorder): the CPU clock, SFI and SwitchEMC.cpp's memory clock.
+// XNU kernel/switch/recorder (--//kernel:recorder): the CPU clock, the wait windows SFI holds for and SwitchEMC.cpp's
+// memory clock.
 extern "C" __attribute__((weak)) void switch_recorder_clock(unsigned int, uint64_t)
 {}
 #endif
@@ -92,11 +96,14 @@ constexpr uint32_t kBoostFrameUs = 1000000;   // after a frame that took two ref
 constexpr uint32_t kBoostLaunchUs = 1500000;  // after an exec
 constexpr uint32_t kRungTouchUs = 3000000;   // SwitchFrameMiss::kCoastUs: a fling's deceleration after the finger lifts
 constexpr uint64_t kLogWindowUs = 10000000;  // the periodic line, as kprof's window
-constexpr uint32_t kSfiEnterBusyPermille = 1600;
-constexpr uint32_t kSfiQuietBusyPermille = 800;
-constexpr uint32_t kSfiEnterWindows = 2;
-constexpr uint32_t kSfiMinHoldUs = 500000;
-constexpr uint32_t kSfiQuietHoldUs = 600000;
+// The wait windows (SwitchWaitWindows.h). A launch has no first-frame signal in the kernel: its window runs from the
+// foreground role to quiet cores, at most kWaitLaunchUs (a first open measured 3.2 s on a loaded boot).
+constexpr uint32_t kWaitEnterBusyPermille = 1600;
+constexpr uint32_t kWaitQuietBusyPermille = 800;
+constexpr uint32_t kWaitEnterWindows = 2;
+constexpr uint32_t kWaitMinHoldUs = 500000;
+constexpr uint32_t kWaitQuietHoldUs = 600000;
+constexpr uint32_t kWaitLaunchUs = 3000000;
 constexpr uint32_t kThreadGroupFlagGameMode = 0x800u;
 constexpr unsigned kMaxGameGroups = 16;
 
@@ -118,7 +125,7 @@ uint64_t absUs(uint64_t us)
 struct Tick {
     uint32_t generation;  // gGeneration this state was made for
     switch_gov gov;
-    switch_interactive_sfi sfi;
+    switch_wait_windows wait;
     uint64_t prevTotal[switchperf::kCpus], prevNow;
 #if SWITCH_STATS_POWER
     uint64_t prevEfficiency[switchperf::kCpus];
@@ -184,7 +191,7 @@ void restartTick(const switchperf::Config &config, uint32_t generation, uint64_t
 {
     gTick.generation = generation;
     switch_gov_init(&gTick.gov, config.khz, config.top + 1, config.start, config.tunables, now);
-    switch_interactive_sfi_init(&gTick.sfi, config.sfiTunables);
+    switch_wait_windows_init(&gTick.wait, config.waitTunables);
     for (unsigned c = 0; c < switchperf::kCpus; ++c) {
         gTick.prevTotal[c] = switch_cpu_load_busy(&switchperf::gLoad[c], now);
 #if SWITCH_STATS_POWER
@@ -280,13 +287,19 @@ bool step(const switchperf::Config &config, uint64_t now, bool *boot, uint64_t *
     const bool game = __atomic_load_n(&switchperf::gGameGroupCount, __ATOMIC_RELAXED) != 0;
     const bool modeMoved = game != gTick.gameMode;
     gTick.gameMode = game;
-    const bool sfi = switch_interactive_sfi_step(&gTick.sfi, now, *boot, until, game, shares.all);
-    __atomic_store_n(&switchperf::gSfiWanted, sfi, __ATOMIC_RELEASE);
-    const bool sfiMoved = sfi != __atomic_load_n(&switchperf::gSfiApplied, __ATOMIC_RELAXED);
+    const switch_wait_open open = {
+        .boot = *boot && __atomic_load_n(&switchperf::gShellStarted, __ATOMIC_RELAXED),
+        .launch_until = switchperf::launchWaitUntil(),
+        .touch_until = switchperf::touchUntil(),
+        .game_mode = game,
+    };
+    const uint32_t wait = switch_wait_windows_step(&gTick.wait, now, &open, shares.all);
+    __atomic_store_n(&switchperf::gWaitWanted, wait, __ATOMIC_RELEASE);
+    const bool waitMoved = wait != __atomic_load_n(&switchperf::gWaitApplied, __ATOMIC_RELAXED);
     const bool rung = switchperf::rungNow(config, limits, until, now);
     const unsigned owner = rung ? config.rung : gTick.gov.cur;
 #if SWITCH_STATS_POWER
-    switchperf::lineWindow(&gTick.stats, shares, config.tunables.up_permille, sfi, rung);
+    switchperf::lineWindow(&gTick.stats, shares, config.tunables.up_permille, wait != 0, rung);
     if (now >= gTick.logDue) {
         gTick.logDue = now + config.logWindow;
         switchperf::linePublish(&gTick.stats, &gTick.gov, now);
@@ -296,7 +309,7 @@ bool step(const switchperf::Config &config, uint64_t now, bool *boot, uint64_t *
     // gBootUntil stays set past its end until the owner's take() (closeBootWindow) zeroes it: each tick until then
     // wakes the owner, whose clock may never move otherwise.
     const bool bootEnded = bootUntil != 0 && !*boot;
-    return bootEnded || modeMoved || sfiMoved || owner != __atomic_load_n(&switchperf::gApplied, __ATOMIC_RELAXED);
+    return bootEnded || modeMoved || waitMoved || owner != __atomic_load_n(&switchperf::gApplied, __ATOMIC_RELAXED);
 }
 
 // XNU's perfcontrol deadline: the window's tick (interrupts masked; context-switch, quantum or idle-wake context).
@@ -368,11 +381,13 @@ switch_cpu_load gLoad[kCpus];
 switch_cpu_load gLoadEfficiency[kCpus];
 #endif
 Boost gTouch, gFrame, gLaunch[kCpus];
+uint64_t gLaunchWaitUntil[kCpus];
+bool gShellStarted;
 alignas(64) uint32_t gApplied;
 uint32_t gAppliedKhz;
 alignas(64) uint32_t gDecided;
-bool gSfiWanted;
-bool gSfiApplied;
+uint32_t gWaitWanted;
+uint32_t gWaitApplied;
 uint32_t gGameGroupCount;
 uint64_t gContactFloor;
 #if SWITCH_STATS_POWER
@@ -387,6 +402,24 @@ uint64_t boostUntil()
         until = frame;
     for (const Boost &slot : gLaunch) {
         const uint64_t launch = __atomic_load_n(&slot.until, __ATOMIC_RELAXED);
+        if (launch > until)
+            until = launch;
+    }
+    return until;
+}
+
+uint64_t touchUntil()
+{
+    const uint64_t touch = __atomic_load_n(&gTouch.until, __ATOMIC_RELAXED);
+    const uint64_t frame = __atomic_load_n(&gFrame.until, __ATOMIC_RELAXED);
+    return frame > touch ? frame : touch;
+}
+
+uint64_t launchWaitUntil()
+{
+    uint64_t until = 0;
+    for (const uint64_t &slot : gLaunchWaitUntil) {
+        const uint64_t launch = __atomic_load_n(&slot, __ATOMIC_RELAXED);
         if (launch > until)
             until = launch;
     }
@@ -479,13 +512,14 @@ bool switchperf::start(const uint32_t *khz, const uint32_t *mv, unsigned count, 
     if (!next.cpus)
         next.cpus = 1;
     next.tunables = {kCpuUpPermille, kCpuTargetPermille, absUs(kCpuDownHoldUs)};
-    next.sfiTunables = {kSfiEnterBusyPermille, kSfiQuietBusyPermille, kSfiEnterWindows, absUs(kSfiMinHoldUs),
-                        absUs(kSfiQuietHoldUs)};
+    next.waitTunables = {kWaitEnterBusyPermille, kWaitQuietBusyPermille, kWaitEnterWindows, absUs(kWaitMinHoldUs),
+                         absUs(kWaitQuietHoldUs)};
     next.window = absUs(kCpuWindowUs);
     next.logWindow = absUs(kLogWindowUs);
     next.touchHold = absUs(kBoostTouchUs);
     next.frameHold = absUs(kBoostFrameUs);
     next.launchHold = absUs(kBoostLaunchUs);
+    next.launchWait = absUs(kWaitLaunchUs);
     next.rungTouch = absUs(kRungTouchUs);
     __atomic_store_n(&gCtx, ctx, __ATOMIC_RELEASE);
     __atomic_store_n(&gSignal, signal, __ATOMIC_RELEASE);
@@ -494,8 +528,10 @@ bool switchperf::start(const uint32_t *khz, const uint32_t *mv, unsigned count, 
 #if SWITCH_RECORDER
     switch_recorder_clock(SWITCH_RECORDER_CLOCK_CPU, next.khz[next.start]);
 #endif
-    __atomic_store_n(&gSfiWanted, false, __ATOMIC_RELEASE);
-    __atomic_store_n(&gSfiApplied, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWaitWanted, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWaitApplied, 0u, __ATOMIC_RELEASE);
+    for (uint64_t &slot : gLaunchWaitUntil)
+        __atomic_store_n(&slot, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&gContactFloor, now, __ATOMIC_RELAXED);
     __atomic_store_n(&gGeneration, generation, __ATOMIC_RELEASE);
     for (uint64_t &slot : gGameGroups)
@@ -524,8 +560,8 @@ void switchperf::stop()
         IOLockLock(lock);
     __atomic_store_n(&gRunning, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gAppliedKhz, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gSfiWanted, false, __ATOMIC_RELEASE);
-    __atomic_store_n(&gSfiApplied, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWaitWanted, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWaitApplied, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gSignal, static_cast<Signal>(nullptr), __ATOMIC_RELEASE);
     __atomic_store_n(&gCtx, static_cast<void *>(nullptr), __ATOMIC_RELEASE);
     for (uint64_t &slot : gGameGroups)
@@ -533,7 +569,7 @@ void switchperf::stop()
     __atomic_store_n(&gGameGroupCount, 0u, __ATOMIC_RELEASE);
     if (lock)
         IOLockUnlock(lock);
-    switch_sfi_set_interactive(false);
+    switch_sfi_set_windows(0);
 #if SWITCH_RECORDER
     switch_recorder_clock(SWITCH_RECORDER_CLOCK_SFI, 0);
 #endif
@@ -568,12 +604,12 @@ unsigned switchperf::take(char *line, size_t len)
         switch_emc_power_mode(lpm, game);
         switch_thermal_dock_changed();
     }
-    const bool sfi = __atomic_load_n(&gSfiWanted, __ATOMIC_ACQUIRE) && running();
-    if (sfi != __atomic_load_n(&gSfiApplied, __ATOMIC_RELAXED)) {
-        __atomic_store_n(&gSfiApplied, sfi, __ATOMIC_RELEASE);
-        switch_sfi_set_interactive(sfi);
+    const uint32_t wait = running() ? __atomic_load_n(&gWaitWanted, __ATOMIC_ACQUIRE) : 0u;
+    if (wait != __atomic_load_n(&gWaitApplied, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&gWaitApplied, wait, __ATOMIC_RELEASE);
+        switch_sfi_set_windows(wait);
 #if SWITCH_RECORDER
-        switch_recorder_clock(SWITCH_RECORDER_CLOCK_SFI, sfi ? 1 : 0);
+        switch_recorder_clock(SWITCH_RECORDER_CLOCK_SFI, wait ? wait | SWITCH_WAIT_RECORDED : 0);
 #endif
     }
 #if SWITCH_STATS_POWER
@@ -626,6 +662,10 @@ uint64_t switchperf::rungEnds()
 
 extern "C" void switch_perf_hint(unsigned int hint)
 {
+    if (hint == SWITCH_PERF_HINT_SHELL) {
+        __atomic_store_n(&switchperf::gShellStarted, true, __ATOMIC_RELAXED);
+        return;
+    }
     // The GPU back at its full clock if it idles low; a foreground role is a launch to it.
     tegra_gm20b_perf_hint(hint == SWITCH_PERF_HINT_FOREGROUND ? SWITCH_PERF_HINT_LAUNCH : hint);
     switch_emc_hint(hint);
@@ -653,6 +693,8 @@ extern "C" void switch_perf_hint(unsigned int hint)
     } else if (cpu < switchperf::kCpus) {
         switchperf::Boost &slot = switchperf::gLaunch[cpu];
         boost(in, &slot, now + (shorten ? in.launchHold >> 1 : in.launchHold), now, cpu);
+        if (hint == SWITCH_PERF_HINT_FOREGROUND)
+            __atomic_store_n(&switchperf::gLaunchWaitUntil[cpu], now + in.launchWait, __ATOMIC_RELAXED);
 #if SWITCH_STATS_POWER
         if (hint == SWITCH_PERF_HINT_FOREGROUND)
             __atomic_store_n(&slot.foreground, slot.foreground + 1, __ATOMIC_RELAXED);
