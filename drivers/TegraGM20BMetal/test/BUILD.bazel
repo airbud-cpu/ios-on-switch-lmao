@@ -2151,6 +2151,7 @@ host_test(
         "//drivers/TegraGM20BMetal:comp.cpp",
         "//drivers/TegraGM20BMetal:comp.h",
         "//drivers/TegraGM20BMetal:comp_pool.h",
+        "//drivers/TegraGM20BMetal:pass_backings.cpp",
         "//drivers/TegraGM20BMetal:private_comp.cpp",
     ],
     defines = ['GM200_C=\\"$(rootpath //drivers/TegraGM20B:nouveau/nvkm/subdev/mmu/gm200.c)\\"'],

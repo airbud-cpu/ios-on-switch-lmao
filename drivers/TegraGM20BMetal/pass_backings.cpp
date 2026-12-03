@@ -97,7 +97,8 @@ Device::Backing *Device::plainBacking(std::unique_lock<gm20b::Mutex> &l, const T
                 if (b->plain && b->plain != mem && b->plain->holds(tag, memory, layered))
                     b->retired = true;
             backingsChanged();
-            compRearmIdle(compDeadline());
+            // the memory's own idle time too: its backing is made after this, so nothing else may be due yet
+            compRearmIdle(compSooner(compDeadline(), compClock() + kCompIdleNs));
         }
     }
     t.va = mem->span.va;
@@ -284,7 +285,8 @@ Texture *Device::copyScratch(std::unique_lock<gm20b::Mutex> &l, DeferredFrees &d
                 if (b->plain && b->plain != mem && b->plain->holds(tag, kPlainPool, false))
                     b->retired = true;
             backingsChanged();
-            compRearmIdle(compDeadline());
+            // the memory's own idle time too: its backing is made after this, so nothing else may be due yet
+            compRearmIdle(compSooner(compDeadline(), compClock() + kCompIdleNs));
         }
     }
     for (Backing *b : backings_) {
