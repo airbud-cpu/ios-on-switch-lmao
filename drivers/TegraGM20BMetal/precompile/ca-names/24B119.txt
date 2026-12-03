@@ -396,6 +396,7 @@ PBGRAXmw_TcimBdsoA3Xhf_Ialp
 PBGRAXmw_TcimBdsoA3Xhfs_Ialp
 PBGRAXmw_TcimBpldA3Xhf_Isrc
 PBGRAXmw_TcimBpldA3Xhf_IsrgCcl
+PBGRAXmw_TcimBpldA3Xhf_Isup
 PBGRAXmw_TcimBvcmA3S1Xhfu_Ialp
 PBGRAXmw_TcimBvcmA3Xhf_Ialp
 PBGRAXmw_TcimBvcmA3Xhf_IalpCtl
