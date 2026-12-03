@@ -388,7 +388,8 @@ constexpr int kWarm = 8, kRounds = 24;
 constexpr double kWorkerLightFrame[kBuilds] = {820000, 720000, 690000},
                  kWorkerGlassPass[kBuilds] = {32500, 28500, 28500};
 
-// The cheapest of the measured rounds, each step and thread on its own: a busy host only ever adds
+// The cheapest of the measured rounds, each step and thread on its own: a busy host only ever adds. Kernel calls are a
+// count, not a cost: the most of each kind any measured round made, so one round's call is never hidden by another's.
 Cost fewest(const Shape &shape, uint64_t workerTid, uint64_t housekeepingTid)
 {
     Cost best;
@@ -405,8 +406,8 @@ Cost fewest(const Shape &shape, uint64_t workerTid, uint64_t housekeepingTid)
         best.worker = std::min(best.worker, c.worker);
         best.housekeeping = round == kWarm ? c.housekeeping : std::max(best.housekeeping, c.housekeeping);
         for (size_t i = 0; i < kMethods; i++) {
-            best.callsRecording[i] = c.callsRecording[i];
-            best.callsOthers[i] = c.callsOthers[i];
+            best.callsRecording[i] = std::max(best.callsRecording[i], c.callsRecording[i]);
+            best.callsOthers[i] = std::max(best.callsOthers[i], c.callsOthers[i]);
         }
     }
     return best;
@@ -439,8 +440,8 @@ uint64_t sum(const uint64_t calls[kMethods])
 
 // One process's rounds are one sample of the host, and a busy host has read a step a tenth over in all of them ("end a
 // pass" 4,121 against 3,800): each test is the cheapest of `kProcesses` fresh processes, each of which leaves what it
-// measured in a file named by the test's process, field by field as a busy host only ever adds. A kernel call of another
-// thread that fell inside one process's frames (a pool's grow ahead) is not one a steady frame makes.
+// measured in a file named by the test's process, each cost field by field as a busy host only ever adds, and each
+// count the most any process made.
 constexpr int kProcesses = 5;
 
 std::string samplesPath(const char *test, pid_t parent)
@@ -486,10 +487,25 @@ void keepCheaper(Cost &best, const Cost &c)
         best.meter.spent[s] = std::min(best.meter.spent[s], c.meter.spent[s]);
     best.worker = std::min(best.worker, c.worker);
     best.housekeeping = std::min(best.housekeeping, c.housekeeping);
-    if (sum(c.callsOthers) < sum(best.callsOthers))
-        std::copy(std::begin(c.callsOthers), std::end(c.callsOthers), std::begin(best.callsOthers));
-    if (sum(c.callsRecording) < sum(best.callsRecording))
-        std::copy(std::begin(c.callsRecording), std::end(c.callsRecording), std::begin(best.callsRecording));
+    for (size_t i = 0; i < kMethods; i++) {
+        best.callsRecording[i] = std::max(best.callsRecording[i], c.callsRecording[i]);
+        best.callsOthers[i] = std::max(best.callsOthers[i], c.callsOthers[i]);
+    }
+}
+
+// A frame's kernel calls, each accounted by kind, in the process and round that made the most: none from the recording
+// thread, which only enqueues; from the others the worker's one writer promise and its jobs, two, and a third where it
+// split the committed range it had encoded ahead at the commit's turn (a glass frame: 1 run in 5 on a busy host), and
+// nothing else
+void expectFrameCalls(const Cost &c, const char *frame)
+{
+    EXPECT_EQ(sum(c.callsRecording), 0u) << frame
+                                         << ": the recording thread called the kernel: " << callList(c.callsRecording);
+    EXPECT_LE(c.callsOthers[TegraGM20BMethodWriterPromise], 1u) << frame;
+    EXPECT_LE(c.callsOthers[TegraGM20BMethodSubmitJob], 3u) << frame;
+    for (size_t i = 0; i < kMethods; i++)
+        if (i != TegraGM20BMethodWriterPromise && i != TegraGM20BMethodSubmitJob)
+            EXPECT_EQ(c.callsOthers[i], 0u) << frame << ": method " << i << " in a frame";
 }
 
 struct FrameCosts {
@@ -593,11 +609,8 @@ TEST(GM20BFrameBudget, EachStepOfAFrameUnderItsCeiling)
              "frame budget: the housekeeping thread's most instructions in a frame: light %llu, glass %llu\n",
              (unsigned long long)light.housekeeping, (unsigned long long)glass.housekeeping);
     put(line);
-    // the recording thread only enqueues: a frame makes no kernel call from it, and the worker one promise and two jobs
-    EXPECT_EQ(sum(light.callsRecording), 0u);
-    EXPECT_EQ(sum(glass.callsRecording), 0u);
-    EXPECT_LE(sum(light.callsOthers), 3u);
-    EXPECT_LE(sum(glass.callsOthers), 3u);
+    expectFrameCalls(light, "a light frame");
+    expectFrameCalls(glass, "a glass frame");
     EXPECT_GT(light.worker, 0u) << "the worker's instructions read as none";
     EXPECT_LE(double(light.worker), kWorkerLightFrame[kBuild]);
     EXPECT_LE(double(glass.worker) / 117, kWorkerGlassPass[kBuild]);
