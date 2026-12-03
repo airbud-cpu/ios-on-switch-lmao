@@ -61,6 +61,7 @@ static struct {
     bool owns_ring;  /* the ring is the one kdebug_startup started for the recorder, never taken since */
     bool taken_logged;
     uint32_t triggers[SWITCH_RECORDER_REASONS], refused[SWITCH_RECORDER_REFUSALS_KINDS], taken; /* atomic */
+    uint64_t clocks[SWITCH_RECORDER_CLOCKS];                                                   /* atomic */
     uint64_t expect_tid, expect_until;
     /* Under the trigger lock. */
     struct switch_recorder_asks asks;
@@ -253,9 +254,31 @@ void switch_recorder_late_frame(uint64_t interval_us)
     (void)switch_recorder_trigger(SWITCH_RECORDER_LATE_FRAME, 0, interval_us);
 }
 
+void switch_recorder_slow_pacing(uint64_t presents_slow)
+{
+    (void)switch_recorder_trigger(SWITCH_RECORDER_SLOW_PACING, 0, presents_slow);
+}
+
 void switch_recorder_mark(void)
 {
     (void)switch_recorder_trigger(SWITCH_RECORDER_MARK, 0, 0);
+}
+
+/* Any context, the drivers' clock changes: one exchange, and a tracepoint when the value moved. */
+void switch_recorder_clock(unsigned int clock, uint64_t value)
+{
+    if (clock >= SWITCH_RECORDER_CLOCKS) {
+        return;
+    }
+    const uint64_t before = os_atomic_xchg(&switch_recorder.clocks[clock], value, relaxed);
+    if (before != value) {
+        KDBG(SWITCH_RECORDER_KDBG(SWITCH_RECORDER_KDBG_CLOCK), clock, value, before);
+    }
+}
+
+uint64_t switch_recorder_clock_now(unsigned int clock)
+{
+    return clock < SWITCH_RECORDER_CLOCKS ? os_atomic_load(&switch_recorder.clocks[clock], relaxed) : 0;
 }
 
 uint64_t switch_recorder_expected(void)

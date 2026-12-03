@@ -57,6 +57,14 @@
 extern "C" void switch_gpu_mode_notify(int game_mode, int lpm);
 extern "C" void switch_sfi_set_interactive(bool active);
 
+#if SWITCH_RECORDER
+#include "../../kernel/switch/include/switch/recorder_clock.h"
+
+// XNU kernel/switch/recorder (--//kernel:recorder): the CPU clock, SFI and SwitchEMC.cpp's memory clock.
+extern "C" __attribute__((weak)) void switch_recorder_clock(unsigned int, uint64_t)
+{}
+#endif
+
 namespace {
 // Tunables, in microseconds (test/switch_governor_test.cpp reads these lines).
 constexpr uint32_t kCpuWindowUs = 8000;       // two windows per 60 Hz frame
@@ -439,6 +447,9 @@ bool switchperf::start(const uint32_t *khz, const uint32_t *mv, unsigned count, 
     __atomic_store_n(&gSignal, signal, __ATOMIC_RELEASE);
     __atomic_store_n(&gApplied, next.start, __ATOMIC_RELEASE);
     __atomic_store_n(&gAppliedKhz, next.khz[next.start], __ATOMIC_RELEASE);
+#if SWITCH_RECORDER
+    switch_recorder_clock(SWITCH_RECORDER_CLOCK_CPU, next.khz[next.start]);
+#endif
     __atomic_store_n(&gSfiWanted, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gSfiApplied, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gGeneration, generation, __ATOMIC_RELEASE);
@@ -476,6 +487,9 @@ void switchperf::stop()
     if (lock)
         IOLockUnlock(lock);
     switch_sfi_set_interactive(false);
+#if SWITCH_RECORDER
+    switch_recorder_clock(SWITCH_RECORDER_CLOCK_SFI, 0);
+#endif
     switch_emc_retick();
 }
 
@@ -511,8 +525,8 @@ unsigned switchperf::take(char *line, size_t len)
     if (sfi != __atomic_load_n(&gSfiApplied, __ATOMIC_RELAXED)) {
         __atomic_store_n(&gSfiApplied, sfi, __ATOMIC_RELEASE);
         switch_sfi_set_interactive(sfi);
-#if DEVELOPMENT || DEBUG
-        os_log(OS_LOG_DEFAULT, "SwitchPerf: interactive SFI %s", sfi ? "on" : "off");
+#if SWITCH_RECORDER
+        switch_recorder_clock(SWITCH_RECORDER_CLOCK_SFI, sfi ? 1 : 0);
 #endif
     }
 #if SWITCH_STATS_POWER
@@ -541,6 +555,9 @@ void switchperf::applied(unsigned index)
         return;
     __atomic_store_n(&gApplied, index, __ATOMIC_RELEASE);
     __atomic_store_n(&gAppliedKhz, in.khz[index], __ATOMIC_RELEASE);
+#if SWITCH_RECORDER
+    switch_recorder_clock(SWITCH_RECORDER_CLOCK_CPU, in.khz[index]);
+#endif
 }
 
 extern "C" void switch_perf_hint(unsigned int hint)

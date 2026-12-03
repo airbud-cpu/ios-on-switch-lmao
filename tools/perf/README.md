@@ -9,7 +9,8 @@ It reads a debug boot's lines and Apple's own signposts. Pass and fail verdicts 
 bazel run //tools/perf -- pull "$HOME/Library/Application Support/switch-ios/sessions"   # Switch plugged in
 bazel run //tools/perf -- report "$PWD/boot.logarchive" --crashes "$PWD/crash" --out "$PWD/report.txt"
 bazel run //tools/perf -- report "$PWD/boot.logarchive" --crashes "$PWD/crash" --dsc "$PWD/dsc.tsv"
-bazel run //tools/perf -- symbols --build 24B119 --dsc /path/to/dyld_shared_cache_arm64e --kernel /path/to/kernel.macho
+bazel run //tools/perf -- symbols --build 24B119 --dsc /path/to/dyld_shared_cache_arm64e
+bazel run //tools/perf -- symbols --kernel /path/to/kernel.macho
 ```
 
 `pull` makes a dated folder holding `boot.logarchive`, `crash/` and `report.txt`. `bazel run` changes into the runfiles
@@ -33,6 +34,11 @@ for a server rather than recording.
 
 A cycle line means the late presents of a window keep to a timer's period, so something periodic is behind them.
 
+The stalled-frames section reads Apple's FrameUpdate, UpdateSequence and Commit signposts, which fire only for stalled
+frames and slow commits. For each burst of stalled frames, and each press, mark, launch and test, it gives the
+compositor's wait before render, render span, GPU span and passes beside each app's update cycles and commits. The pass
+count is args2's bits 32 to 47. It tracks pass_cost, but which Core Animation count it is has not been confirmed.
+
 The host1x section gives each channel's share of host1x's clocked time spent waiting on a syncpoint, from the channel's
 own stall counter. A channel runs its jobs in order, so one wait sits inside the time of every job queued behind it
 while the counter counts it once. The share is never subtracted from an engine's job time.
@@ -41,12 +47,24 @@ while the counter counts it once. The share is never subtracted from an engine's
 
 Shared-cache addresses in dumps, stackshots, `SwitchKprof` and `SwitchUnnest` are unslid, so one table per IPSW build
 names them without keeping a shared cache on disk. `symbols` writes `dsc.tsv` (image ranges) and
-`dsc-functions.tsv.gz` (every code symbol) with `ipsw dyld`, and `kernel.tsv` or per-binary `.tsv` tables with `nm`,
-into `~/Library/Application Support/switch-ios/symbols/<build>/`. The first lookup that needs the function table
+`dsc-functions.tsv.gz` (every code symbol) with `ipsw dyld`, and per-binary `.tsv` tables with `nm`, into
+`~/Library/Application Support/switch-ios/symbols/<build>/`. The first lookup that needs the function table
 writes an index beside it (`dsc-functions.idx`; 130 MiB and 11 s for 24B119), and later lookups use the index instead
 of loading the table. `report` loads that directory when it knows the build (from `.ips` reports or `--build`), or
 reads `--dsc` (a `.tsv` table, a symbol directory, or a raw `dyld_shared_cache` binary), `--kernel`, and `--symbols`.
 Without tables, an address prints as `dsc 0x<unslid>`, `k 0x<unslid>`, or `<image>+0x<offset>`.
+
+A kernel table fits one kernel, so `symbols --kernel` writes `symbols/kernels/<UUID>.tsv`, named by the kernel's
+LC_UUID. A capture's header and the kernel's own log records carry the same UUID. Each boot's sections, each capture
+and each crash report use the table of the kernel that made them. Without one they print raw addresses, with a line
+naming the kernel that has no table. A `kernel.tsv` under a build directory is ignored. Make the table from the build
+output you deploy, with the same flags. A remote build leaves the kernel on the cluster, so fetch it first:
+
+```sh
+bazel build --config=ios27 --//kernel:recorder --//kernel:kprof --remote_download_outputs=toplevel //:kernel
+bazel run //tools/perf -- symbols --kernel \
+  "$PWD/$(bazel cquery --config=ios27 --//kernel:recorder --//kernel:kprof --output=files //:kernel)"
+```
 
 ## Flight recorder
 
@@ -55,8 +73,10 @@ faults, disk reads, the SD queue's picks, the GPU's jobs and waits and the frame
 core's kernel and user stack sampled every 4 ms. It also runs kprof for the first four minutes of the boot. It costs
 the render thread an estimated 0.04 to 0.2 ms a frame, so measure frame times on a build without it.
 
-Four things ask for a capture: Capture on the left Joy-Con or a Bluetooth controller, a busy stretch of 250 ms on the
-main thread of SpringBoard, backboardd or a focal app, a present six periods or more late, and slow work an app reports.
+Five things ask for a capture: Capture on the left Joy-Con or a Bluetooth controller, a busy stretch of 250 ms on the
+main thread of SpringBoard, backboardd or a focal app, a present six periods or more late, a second in which most
+presents came two periods or more apart while at least 12 came, and slow work an app reports. The fourth catches a
+steady 30 Hz scene once per slow stretch, and a second paced well arms it again.
 Every press is captured, ahead of anything else waiting. Automatic captures are at least 2 s apart, and 10 s for the
 same reason and thread; each refusal is logged with its cause. A capture copies the ring and a stackshot into memory
 within tens of milliseconds; the stackshot stops every CPU for about 3 ms. A low-priority thread compresses and writes
@@ -75,6 +95,14 @@ and the disk reads they waited behind, with each read's I/O tier. It also covers
 unnests, the GPU's submissions, and the compositor's waits on other processes' work. `report --crashes <folder>` with
 no archive summarises the captures alone. `sysctl debug.switch_recorder` gives the ring's span and event rate, the
 captures in memory and written, and the refusals by cause.
+
+A dossier also lists the frames swapped around the trigger. Each frame has the compositor's GPU jobs (kick, and start
+and end on the GPU), then its vsync, present, the present's completion, flip, latch and the time it went on screen, and
+its render passes when the archive holds Apple's FrameUpdate signpost for that swap. GPU times come from the GPU's own
+stamps, placed on the CPU clock by the interrupt pass that saw each job end. The dossier also gives the CPU, GPU and
+memory clocks and whether interactive SFI was on at the window's start, and every change inside the window. A recorder
+kernel writes the timeline's tracepoints and stamps each job's start and end for this; the render thread pays one
+tracepoint per GPU submission and one per swap.
 
 ## A session
 

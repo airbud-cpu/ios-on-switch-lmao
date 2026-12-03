@@ -66,14 +66,18 @@ SD_PICK = code(6, 18, 0x3D8)  # NativeSwitchBlock's queue picks
 GPU_ROOM, GPU_ROOM_DONE = code(6, 18, 0x3EA), code(6, 18, 0x3EB)  # a submission waiting for room in its channel
 SD_CLASSES = ('high', 'default', 'low', 'background')
 ENGINES = {1: 'GM20B', 2: 'copy engine', 3: 'VIC', 4: 'NVDEC', 5: 'display', 6: 'NVENC', 7: 'promise', 8: 'NVJPG'}
-SUBMIT = code(6, 18, 0x3F1)
+CLOCK = code(6, 18, 0x3E2)  # kernel/switch/include/switch/recorder_clock.h: clock, value, the value before
+CLOCKS = ('CPU', 'GPU', 'memory', 'SFI')
+VSYNC, SUBMIT, GPU_DONE, SWAP = code(6, 18, 0x3F0), code(6, 18, 0x3F1), code(6, 18, 0x3F2), code(6, 18, 0x3F3)
+PRESENT, PRESENT_DONE, FLIP, LATCH = code(6, 18, 0x3F4), code(6, 18, 0x3F5), code(6, 18, 0x3F6), code(6, 18, 0x3F7)
+FRAME_TICKET = code(6, 18, 0x3F8)
 FRAME_POINTS = {
     code(6, 18, 0x3F0 + i): name
     for i, name in enumerate(
         ('vsync', 'submit', 'gpu done', 'swap', 'present', 'present done', 'flip', 'latch', 'frame ticket')
     )
 }
-REASONS = ('none', 'late frame', 'hang', 'slow work', 'mark')
+REASONS = ('none', 'late frame', 'hang', 'slow work', 'mark', 'slow pacing')
 # The GPU's stamps are PTIMER units: its 19.2 MHz source with a 32 ns step meant for 31.25 MHz runs at 0.6144 times real
 # time (drivers/TegraGM20B/gpu_stats_tick.c).
 PTIMER_PER_NS = 0.6144
@@ -148,6 +152,7 @@ class Submission:
     tid: int  # the thread that kicked it
     compositor: bool
     bounded: bool = False  # its start stamp was stale: it runs from its channel's previous end, an upper bound
+    kicked: int = 0  # mach time of its last seqno's SWITCH_KDBG_SUBMIT
 
     @property
     def ms(self) -> float:
@@ -336,7 +341,7 @@ def submissions(events: list[Event]) -> list[Submission]:
     A submission of several batches has several seqnos: the first batch's job carries the start stamp, and the last
     seqno, the one its SWITCH_KDBG_SUBMIT names, carries the end. A job between them carries neither.
     """
-    kicked = {(e.args[0], e.args[1]): e.tid for e in events if e.id == SUBMIT}
+    kicked = {(e.args[0], e.args[1]): (e.tid, e.ts) for e in events if e.id == SUBMIT}
     started: dict[int, Job] = {}
     ended: dict[int, int] = {}  # channel: its last submission's end
     out = []
@@ -348,11 +353,13 @@ def submissions(events: list[Event]) -> list[Submission]:
         first = started.pop(j.channel, None)
         before = ended.get(j.channel, 0)
         if first and j.end_ns >= first.start_ns:
-            tid = kicked[(j.channel, j.seqno)]
+            tid, at = kicked[(j.channel, j.seqno)]
             # A channel's jobs run in order, each after the one before it ended: a start before that is a stale stamp.
             stale = before and first.start_ns < before <= j.end_ns
             start = before if stale else first.start_ns
-            out.append(Submission(j.channel, first.seqno, j.seqno, start, j.end_ns, j.ts, tid, j.compositor, stale))
+            out.append(
+                Submission(j.channel, first.seqno, j.seqno, start, j.end_ns, j.ts, tid, j.compositor, bool(stale), at)
+            )
         if j.end_ns:
             ended[j.channel] = j.end_ns
     return out

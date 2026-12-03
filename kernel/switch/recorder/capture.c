@@ -153,6 +153,9 @@ static void switch_recorder_ring(struct switch_recorder_capture *c, bool mark)
         return;
     }
     h->frozen_at = mach_absolute_time();
+    for (unsigned int i = 0; i < SWITCH_RECORDER_CLOCKS; i++) {
+        h->clocks[i] = switch_recorder_clock_now(i);
+    }
     clock_get_calendar_microtime(&secs, &usecs);
     switch_recorder_dumping_set(true);
     error =

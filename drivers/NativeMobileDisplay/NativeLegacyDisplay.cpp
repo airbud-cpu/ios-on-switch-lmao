@@ -63,6 +63,7 @@
 #include "SwitchFrameInfo.h"
 #include "SwitchFrameEndHolder.h"
 #include "SwitchFrameMiss.h"
+#include "SwitchRecorderPacing.h"
 #include "SwitchFrameStall.h"
 #include "SwitchInteraction.h"
 #include "SwitchSlowPresent.h"
@@ -246,13 +247,14 @@ extern "C" __attribute__((weak)) bool switch_sched_render_window(uint64_t *, int
 extern "C" __attribute__((weak)) void switch_sched_render_swapped(void)
 {}
 
-#if SWITCH_RECORDER && SWITCH_FRAME_TIMELINE
-// XNU kernel/switch/recorder (--//kernel:recorder): a present six periods or more late freezes the ring into a dump.
+#if SWITCH_RECORDER
+// XNU kernel/switch/recorder (--//kernel:recorder): a present six periods or more late, or a second of slow pacing
+// (SwitchRecorderPacing.h), freezes the ring into a dump.
 extern "C" __attribute__((weak)) void switch_recorder_late_frame(uint64_t)
 {}
 
-// A dump stops every CPU and writes 16 MiB or more: only a gross miss earns one.
-constexpr uint32_t kRecorderLatePeriods = 6;
+extern "C" __attribute__((weak)) void switch_recorder_slow_pacing(uint64_t)
+{}
 #endif
 
 // XNU osfmk/kern/switch_stall.c, debug kernels: base and current priority, mode and effective QoS of a thread.
@@ -830,7 +832,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // The frame timeline (SwitchFrameTimeline.h), debug kernels: the vsync the swap came after, the GPU's completion of its
     // present, the compositor's submissions for it, every process's new-surface work, and how the swapping thread and the
     // CPU clock stood. Times are microseconds from the swap's submission (kNotSeen: none), kept small because the
-    // accepted-swap table, the frame marks and the taken swap hold 25 of these inside the class.
+    // frame marks and the taken swap hold nine of these inside the class, and the accepted-swap table 16 beside it.
     static constexpr int32_t kNotSeen = INT32_MIN;
 
 #if !SWITCH_FRAME_TIMELINE
@@ -883,7 +885,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     const OriginalLegacySwapRequest *validated[kValidated] = {};
     uint64_t validatedAt[kValidated] = {};  // when each was first accepted (mach time): the client's submission
 #if SWITCH_FRAME_TIMELINE
-    FrameTimeline validatedTl[kValidated] = {};
+    // Beside the class, which is at the 16 KiB a kalloc_type class may have: from start() on.
+    struct ValidatedTimelines {
+        FrameTimeline at[kValidated];
+    };
+    ValidatedTimelines *validatedTl = nullptr;
 #endif
     uint32_t validatedEvicted = 0, validatedStale = 0;  // the gate's
     static inline uint32_t validatedCount = 0;
@@ -1081,8 +1087,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     FrameTimeline timelineOf(const OriginalLegacySwapRequest *request) const
     {
         for (unsigned i = 0; i < kValidated; ++i) {
-            if (request && validated[i] == request)
-                return validatedTl[i];
+            if (request && validated[i] == request && validatedTl)
+                return validatedTl->at[i];
         }
         return {};
     }
@@ -1350,9 +1356,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // accepted to retired; client is the compositor's own time from a retire to its next submission (0 when it submitted before the
     // retire); vsync late is V_BLANK interrupt to notification sent; gpu-copy is a GPU frame copy's offer to its completion; attr is the
     // MAIR byte of the source and scanout views (mairAttribute).
-    // All under the work-loop gate except stVblanks. Debug kernels only, as the frame timeline is: a release kernel keeps
+    // All under the work-loop gate except stVblanks. Debug kernels with --//bazel:stats_frame only: any other kernel keeps
     // the frame timing the frame-miss hint runs on (stamps, marks, presents) and none of the counters.
-    static constexpr bool stats = SWITCH_FRAME_TIMELINE;
+    static constexpr bool stats = SWITCH_FRAME_LINES;
     uint64_t statsStart = 0, lastSubmit = 0, lastRetire = 0, deferredAt = 0;
     Span stQueue = {}, stFlipWait = {}, stMap = {}, stGpu = {}, stCache = {}, stScan = {}, stCopy = {}, stRetire = {},
          stInterval = {}, stClient = {}, stVsyncLate = {};
@@ -1376,9 +1382,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // before the action took the previous one (the gate was busy for a whole frame). stFeLate is filter to action, the work
     // loop's delay at each frame end.
     static constexpr uint64_t kGapUs = switch_slow_present::kGapUs;
-    // The histograms (and their quantiles in the stats line) are debug kernels' only, as the frame timeline is: a release
-    // kernel never makes them.
-    static constexpr bool frameHists = SWITCH_FRAME_TIMELINE;
+    // The histograms (and their quantiles in the stats line) are --//bazel:stats_frame's only, as the stats line is.
+    static constexpr bool frameHists = SWITCH_FRAME_LINES;
     FrameHists *hists = nullptr;  // presentGap, latency, touchScan; from start() on, debug kernels
     uint32_t stVb[4] = {}, stGaps[2] = {}, stPresents = 0, stLatch[2] = {};
     uint64_t lastPresent = 0;
@@ -1448,6 +1453,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if (!stamp)
             return;
         noteMissedFrame(stamp);
+        noteRecorderPacing(stamp);
         if (stats)
             notePresentTimes(stamp, latchedAt, mark);
         lastPresent = stamp;
@@ -1463,6 +1469,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             return;
         }
         noteMissedFrame(stamp);
+        noteRecorderPacing(stamp);
         lastPresent = stamp;
         idleSincePresent = false;
     }
@@ -1472,6 +1479,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if (!stamp)
             return;
         noteMissedFrame(stamp);
+        noteRecorderPacing(stamp);
         lastPresent = stamp;
         idleSincePresent = false;
     }
@@ -1534,13 +1542,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 if (judged.slow)
                     cause = noteLong(periods, mark);
             }
-            if (SWITCH_FRAME_TIMELINE && judged.slow)
+            if (SWITCH_FRAME_LINES && judged.slow)
                 noteSlowFrame(stamp, us, periods, cause, mark, UINT32_MAX);
-#if SWITCH_RECORDER
-            if (judged.slow && periods >= kRecorderLatePeriods && cause >= switch_slow_present::kCa &&
-                cause <= switch_slow_present::kLatch)
-                switch_recorder_late_frame(us);
-#endif
         }
         if (frameHists)
             noteInteraction(stamp, intervalUs, periods, cause, began, lastDown);
@@ -1743,6 +1746,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
 #endif
 
     SwitchFrameMiss frameMiss;
+#if SWITCH_RECORDER
+    SwitchRecorderPacing recorderPacing;
+#endif
 
     void noteMissedFrame(uint64_t stamp)
     {
@@ -1751,6 +1757,21 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const bool touched = touch && stamp >= touch && Span::ticksToUs(stamp - touch) < SwitchFrameMiss::kCoastUs;
         if (frameMiss.present(Span::ticksToUs(stamp), period, kGapUs, touched))
             switch_perf_hint(SWITCH_PERF_HINT_FRAME_MISS);
+    }
+
+    void noteRecorderPacing(uint64_t stamp)
+    {
+#if SWITCH_RECORDER
+        const uint64_t period = vsyncInterval ? Span::ticksToUs(vsyncInterval) : 16667;
+        const SwitchRecorderPacing::Verdict pacing =
+            recorderPacing.present(Span::ticksToUs(stamp), period, kGapUs, idleSincePresent);
+        if (pacing.kind == SwitchRecorderPacing::kLate)
+            switch_recorder_late_frame(pacing.value);
+        else if (pacing.kind == SwitchRecorderPacing::kSlow)
+            switch_recorder_slow_pacing(pacing.value);
+#else
+        (void)stamp;
+#endif
     }
 
     static void noteFrameEndWake()
@@ -2464,10 +2485,9 @@ private:
     // The compositor has no vsync client any more: it has nothing to draw until it registers again.
     void noteVsyncIdle()
     {
-        if (!stats)
-            return;
-        ++stVsyncIdle;
         idleSincePresent = true;
+        if (stats)
+            ++stVsyncIdle;
     }
 
     // Every DC A action, under the gate. A vsync client (Core Animation is none on a J120 or a J181: its frame clock is a
@@ -3785,6 +3805,10 @@ public:
             IOFreeType(interactionSnap, InteractionSnapshot);
             interactionSnap = nullptr;
         }
+        if (validatedTl) {
+            IOFreeType(validatedTl, ValidatedTimelines);
+            validatedTl = nullptr;
+        }
 #endif
         if (logicalPM) {
             PMstop();
@@ -3946,7 +3970,9 @@ public:
         if (!interactionCall)
             interactionCall = thread_call_allocate_with_options(&NativeLegacyDisplay::interactionWork, this,
                                                                 THREAD_CALL_PRIORITY_LOW, THREAD_CALL_OPTIONS_ONCE);
-        if (!statsSnap || !statsCall || !interactionSnap || !interactionCall)
+        if (!validatedTl)
+            validatedTl = IOMallocType(ValidatedTimelines);
+        if (!statsSnap || !statsCall || !interactionSnap || !interactionCall || !validatedTl)
             return false;
 #endif
         if (!startMediaHostFlip() || !startDisplay(provider))
@@ -5836,7 +5862,8 @@ public:
         const int i = addValidated(request, at);
         if (i < 0)
             return;
-        validatedTl[i] = tl;
+        if (validatedTl)
+            validatedTl->at[i] = tl;
         const auto *ticket = frameInfo->tickets.find(request);
         KDBG(SWITCH_KDBG_CODE(SWITCH_KDBG_SWAP), ticket ? ticket->id : 0, ticket ? ticket->swapId : 0,
              ticket ? ticket->requested : 0, frameEnds);
