@@ -3602,6 +3602,7 @@ host_test(
     srcs = ["gm20b_frame_cpu_source_test.cpp"],
     data = [
         "//drivers/TegraGM20B:SwitchGpuChannelCompletion.h",
+        "//drivers/TegraGM20B:TegraGM20BGpu.h",
         "//drivers/TegraGM20B:gpu_sources",
         "//drivers/TegraGM20B:nouveau/nvkm/engine/fifo/gk104.c",
         "//drivers/TegraGM20B:shim/linux.c",

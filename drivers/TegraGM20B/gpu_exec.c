@@ -262,7 +262,7 @@ static u32 chan_fence_job(struct tgm_chan *chan, int external, u32 first, u32 ne
 	}
 	/* nouveau's NVDEF/NVVAL/PUSH_* macros compute in int and repeat their branches. */
 	/* NOLINTBEGIN(bugprone-signed-bitwise,bugprone-branch-clone) */
-	if (stats_on()) {
+	if (stamps_on()) {
 		const u64 end_va = chan_stamps_va(chan, next) + offsetof(struct tgm_stamps, end);
 		PUSH_MTHD(push, NV906F, SEMAPHOREA,
 			  NVVAL(NV906F, SEMAPHOREA, OFFSET_UPPER, upper_32_bits(end_va)),
@@ -604,7 +604,7 @@ static void chan_job_fence(void *context, u32 seqno)
 	struct nvif_push *push = &chan->chan.push;
 
 	tgm_hang_log_submit(&chan->hang, seqno, job->first, chan->chan.gpfifo.cur);
-	if (stats_on())
+	if (stamps_on())
 		push_stamp(push, chan_stamps_va(chan, seqno) + offsetof(struct tgm_stamps, end),
 			   seqno);
 	/* nouveau's NVDEF/NVVAL/PUSH_* macros compute in int and repeat their branches. */
@@ -834,16 +834,16 @@ chan_exec_body(struct tgm_chan *chan, const struct tgm_push *pushes, uint32_t co
 			  NVDEF(NV906F, SEMAPHORED, OPERATION, ACQ_GEQ) |
 				  NVDEF(NV906F, SEMAPHORED, ACQUIRE_SWITCH, ENABLED));
 #if TGM_STATS
-	{
-		u32 next = chan->submitted + 1;
-
-		WRITE_ONCE(chan->stat_sub_ptimer[next % CHAN_NSTAMPS], tgm_clock_ptimer_now());
-		push_stamp(&chan->chan.push,
-			   chan_stamps_va(chan, next) + offsetof(struct tgm_stamps, start), next);
-	}
+	WRITE_ONCE(chan->stat_sub_ptimer[(chan->submitted + 1) % CHAN_NSTAMPS], tgm_clock_ptimer_now());
 #else
+	/* without the statistics no hold sample reads the start stamp */
 	if (chan->high)
 		waits = 1;
+#endif
+#if TGM_JOB_STAMPS
+	push_stamp(&chan->chan.push,
+		   chan_stamps_va(chan, chan->submitted + 1) + offsetof(struct tgm_stamps, start),
+		   chan->submitted + 1);
 #endif
 	/* The L2 first: page-table lines a GPU-ordered map wrote around (TegraGM20BTlb.h) go before the TLB refetches. */
 	{

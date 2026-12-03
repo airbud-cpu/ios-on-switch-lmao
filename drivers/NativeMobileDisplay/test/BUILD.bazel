@@ -117,6 +117,19 @@ host_test(
 )
 
 host_test(
+    name = "switch_frame_timeline_recorder_test",
+    srcs = [
+        "switch_frame_timeline_recorder_test.cpp",
+        "//drivers/TegraDisplayFlip:SwitchFrameTimeline.h",
+    ],
+    data = ["//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp"],
+    defines = [
+        "DEVELOPMENT=1",
+        "SWITCH_RECORDER=1",
+    ],
+)
+
+host_test(
     name = "switch_slow_present_test",
     srcs = [
         "switch_slow_present_test.cpp",

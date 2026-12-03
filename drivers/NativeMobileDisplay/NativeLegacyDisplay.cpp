@@ -823,7 +823,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // The frame timeline (SwitchFrameTimeline.h), debug kernels: the vsync the swap came after, the GPU's completion of its
     // present, the compositor's submissions for it, every process's new-surface work, and how the swapping thread and the
     // CPU clock stood. Times are microseconds from the swap's submission (kNotSeen: none), kept small because the
-    // accepted-swap table, the frame marks and the taken swap hold 25 of these inside the class.
+    // frame marks and the taken swap hold nine of these inside the class, and the accepted-swap table 16 beside it.
     static constexpr int32_t kNotSeen = INT32_MIN;
 
 #if !SWITCH_FRAME_TIMELINE
@@ -876,7 +876,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     const OriginalLegacySwapRequest *validated[kValidated] = {};
     uint64_t validatedAt[kValidated] = {};  // when each was first accepted (mach time): the client's submission
 #if SWITCH_FRAME_TIMELINE
-    FrameTimeline validatedTl[kValidated] = {};
+    // Beside the class, which is at the 16 KiB a kalloc_type class may have: from start() on.
+    struct ValidatedTimelines {
+        FrameTimeline at[kValidated];
+    };
+    ValidatedTimelines *validatedTl = nullptr;
 #endif
     uint32_t validatedEvicted = 0, validatedStale = 0;  // the gate's
     static inline uint32_t validatedCount = 0;
@@ -1074,8 +1078,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     FrameTimeline timelineOf(const OriginalLegacySwapRequest *request) const
     {
         for (unsigned i = 0; i < kValidated; ++i) {
-            if (request && validated[i] == request)
-                return validatedTl[i];
+            if (request && validated[i] == request && validatedTl)
+                return validatedTl->at[i];
         }
         return {};
     }
@@ -1343,9 +1347,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // accepted to retired; client is the compositor's own time from a retire to its next submission (0 when it submitted before the
     // retire); vsync late is V_BLANK interrupt to notification sent; gpu-copy is a GPU frame copy's offer to its completion; attr is the
     // MAIR byte of the source and scanout views (mairAttribute).
-    // All under the work-loop gate except stVblanks. Debug kernels only, as the frame timeline is: a release kernel keeps
+    // All under the work-loop gate except stVblanks. Debug kernels with --//bazel:stats_frame only: any other kernel keeps
     // the frame timing the frame-miss hint runs on (stamps, marks, presents) and none of the counters.
-    static constexpr bool stats = SWITCH_FRAME_TIMELINE;
+    static constexpr bool stats = SWITCH_FRAME_LINES;
     uint64_t statsStart = 0, lastSubmit = 0, lastRetire = 0, deferredAt = 0;
     Span stQueue = {}, stFlipWait = {}, stMap = {}, stGpu = {}, stCache = {}, stScan = {}, stCopy = {}, stRetire = {},
          stInterval = {}, stClient = {}, stVsyncLate = {};
@@ -1369,9 +1373,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // before the action took the previous one (the gate was busy for a whole frame). stFeLate is filter to action, the work
     // loop's delay at each frame end.
     static constexpr uint64_t kGapUs = switch_slow_present::kGapUs;
-    // The histograms (and their quantiles in the stats line) are debug kernels' only, as the frame timeline is: a release
-    // kernel never makes them.
-    static constexpr bool frameHists = SWITCH_FRAME_TIMELINE;
+    // The histograms (and their quantiles in the stats line) are --//bazel:stats_frame's only, as the stats line is.
+    static constexpr bool frameHists = SWITCH_FRAME_LINES;
     FrameHists *hists = nullptr;  // presentGap, latency, touchScan; from start() on, debug kernels
     uint32_t stVb[4] = {}, stGaps[2] = {}, stPresents = 0, stLatch[2] = {};
     uint64_t lastPresent = 0;
@@ -3776,6 +3779,10 @@ public:
             IOFreeType(interactionSnap, InteractionSnapshot);
             interactionSnap = nullptr;
         }
+        if (validatedTl) {
+            IOFreeType(validatedTl, ValidatedTimelines);
+            validatedTl = nullptr;
+        }
 #endif
         if (logicalPM) {
             PMstop();
@@ -3937,7 +3944,9 @@ public:
         if (!interactionCall)
             interactionCall = thread_call_allocate_with_options(&NativeLegacyDisplay::interactionWork, this,
                                                                 THREAD_CALL_PRIORITY_LOW, THREAD_CALL_OPTIONS_ONCE);
-        if (!statsSnap || !statsCall || !interactionSnap || !interactionCall)
+        if (!validatedTl)
+            validatedTl = IOMallocType(ValidatedTimelines);
+        if (!statsSnap || !statsCall || !interactionSnap || !interactionCall || !validatedTl)
             return false;
 #endif
         if (!startMediaHostFlip() || !startDisplay(provider))
@@ -5827,7 +5836,8 @@ public:
         const int i = addValidated(request, at);
         if (i < 0)
             return;
-        validatedTl[i] = tl;
+        if (validatedTl)
+            validatedTl->at[i] = tl;
         const auto *ticket = frameInfo->tickets.find(request);
         KDBG(SWITCH_KDBG_CODE(SWITCH_KDBG_SWAP), ticket ? ticket->id : 0, ticket ? ticket->swapId : 0,
              ticket ? ticket->requested : 0, frameEnds);

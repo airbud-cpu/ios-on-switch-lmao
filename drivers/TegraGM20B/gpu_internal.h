@@ -326,9 +326,11 @@ struct tgm_chan {
 	u32 wake_tag;
 	void (*fenced)(void *arg); /* tgm_chan_on_fence */
 	void *fenced_arg;
+#if TGM_JOB_STAMPS
+	u32 stat_done; /* the last seqno whose stamps were read (gpu_fenced.h stats_fences) */
+#endif
 #if TGM_STATS
-	u32 stat_done; /* stats: last seqno whose latency was counted, submit times by seqno */
-	u64 stat_sub_ns[CHAN_NSTAMPS];
+	u64 stat_sub_ns[CHAN_NSTAMPS]; /* stats: submit times by seqno */
 	u64 stat_sub_ptimer[CHAN_NSTAMPS];
 	u8 stat_kick[CHAN_NSTAMPS];    /* stats: what each high kick found (tgm_sched_kick) */
 	u8 stat_foreign[CHAN_NSTAMPS]; /* TGM_STAT_* per-seqno marks */
