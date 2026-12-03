@@ -5376,8 +5376,8 @@ public:
 
 #if SWITCH_IPSW_KIND_24B119
     // Active scanout starts after DC A's vertical blanking: Presentation_time is FRAME_END plus this lead, inside
-    // QuartzCore's 1500 us future frame-info bound. Core Animation's vsync time T lands the same 650 us past the frame
-    // end (recorder captures, give or take 30 us).
+    // QuartzCore's 1500 us future frame-info bound. The 650 us was fitted from device logs, not read from QuartzCore;
+    // one recorder capture puts Core Animation's vsync time T at the same point, give or take 30 us.
     static constexpr uint64_t kPresentationLeadUs = 650;
     static inline uint64_t presentationLeadTicksCache = 0;
     static inline bool relbufSent = false;
@@ -5397,9 +5397,11 @@ public:
     void notifyRelbufInfo(uint32_t swap, uint64_t shownAt)
     {
         const uint64_t released = switch_relbuf_info::releasedAt(shownAt, presentationLeadTicks());
+        const uint64_t calledAt = SWITCH_FRAME_TIMELINE ? mach_absolute_time() : 0;
         const IOReturn sent = native_legacy_relbuf_notify(this, swap, released, released);
         if (SWITCH_FRAME_TIMELINE)
-            KDBG(SWITCH_KDBG_CODE(SWITCH_KDBG_RELBUF), swap, released, static_cast<uint32_t>(sent));
+            KDBG(SWITCH_KDBG_CODE(SWITCH_KDBG_RELBUF), swap, released, static_cast<uint32_t>(sent),
+                 mach_absolute_time() - calledAt);
         if (SWITCH_DISPLAY_PROBES && !relbufSent) {
             relbufSent = true;
             IOLog("SwitchDisplay: first release-buffer info, swap %u, through the family's type 7 list: %#x\n", swap,
