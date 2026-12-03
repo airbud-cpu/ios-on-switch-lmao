@@ -11,9 +11,18 @@ namespace switch_display {
 
 class DirectSlotOwner {
 public:
+    // Prepares out at once at most: the worker's result queue then always has room for every one of their results
+    // and for the one failed offer that can wait beside them.
+    static constexpr uint32_t kMostOut = 4;
+
     bool gateOwns() const
     {
         return __atomic_load_n(&preparesOut_, __ATOMIC_ACQUIRE) == 0u;
+    }
+
+    bool canPost() const
+    {
+        return __atomic_load_n(&preparesOut_, __ATOMIC_ACQUIRE) < kMostOut;
     }
 
     void posted()
@@ -56,8 +65,8 @@ private:
     bool drop()
     {
         uint32_t out = __atomic_load_n(&preparesOut_, __ATOMIC_ACQUIRE);
-        while (out && !__atomic_compare_exchange_n(&preparesOut_, &out, out - 1u, true, __ATOMIC_ACQ_REL,
-                                                   __ATOMIC_ACQUIRE)) {
+        while (out &&
+               !__atomic_compare_exchange_n(&preparesOut_, &out, out - 1u, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         }
         return out == 1u;
     }

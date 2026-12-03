@@ -188,7 +188,9 @@ TEST(AsyncPresentDisplaySource, TheDirectSlotsHaveOneOwnerAtATime)
     EXPECT_FALSE(workerRun.has("releaseIdleDirectReadsWorker"));
     EXPECT_FALSE(workerRun.has("slotOwner"));
     EXPECT_FALSE(asyncSrc.find("kReleaseIdle") != std::string::npos);
-    EXPECT_TRUE(Block(asyncSrc, "bool queueAsyncPrepare(").before("slotOwner.posted();", "toWorker.push(work)"));
+    const CodeText queue = Block(asyncSrc, "bool queueAsyncPrepare(");
+    EXPECT_TRUE(queue.before("slotOwner.canPost()", "slotOwner.posted();"));
+    EXPECT_TRUE(queue.before("slotOwner.posted();", "toWorker.push(work)"));
     const CodeText drain = Block(asyncSrc, "void drainPresentResults()");
     EXPECT_TRUE(drain.before("slotOwner.drained()", "pipeline.markPrepared("));
     EXPECT_TRUE(drain.before("asyncPresent->hasPreparedResult = true;", "releaseIdleDirectReadsWorker();"));
@@ -231,6 +233,11 @@ TEST(DirectSlotOwner, AReleaseWantedWhileAPrepareIsOutRunsAtTheDrainThatHandsThe
     EXPECT_TRUE(owner.gateOwns());
     owner.posted();
     EXPECT_FALSE(owner.drained()) << "the reset dropped the wanted release with the worker";
+    for (uint32_t i = 0; i < DirectSlotOwner::kMostOut; ++i) {
+        EXPECT_TRUE(owner.canPost());
+        owner.posted();
+    }
+    EXPECT_FALSE(owner.canPost()) << "more prepares out than the result queue holds";
 }
 
 // A model of the gate and the present worker around the direct slots, on two threads, with the display's rule (the
@@ -274,6 +281,7 @@ TEST(DirectSlotOwner, TheGateAndTheWorkerNeverTouchTheSlotsAtOnce)
             leave();
         }
     } slots;
+
     DirectSlotOwner owner;
     SpscQueue<uint64_t, 8> toWorker, fromWorker;
     std::atomic<bool> stop{false};
