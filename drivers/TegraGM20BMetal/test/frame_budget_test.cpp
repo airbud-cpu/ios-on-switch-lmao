@@ -73,7 +73,7 @@ constexpr Budget kBudget[kSteps] = {
     {"end a pass", 1, 3200},
     {"commit", 5, 23000},
     {"wait until scheduled", 5, 20000},
-    {"new heap texture", 2, 8400},
+    {"new heap texture", 2, 7200},
     {"hand a heap texture back", 1, 820},
 };
 
