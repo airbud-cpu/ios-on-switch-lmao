@@ -49,10 +49,11 @@ public:
         return halt_;
     }
 
-    // Encoded ahead: its last encoder ended with nothing left open, so the range may end at position()
+    // Encoded ahead: its last encoder ended with nothing left open, so the range may end at position(). One that has
+    // crossed only events (a wait before the first encoder) holds no work to end a range on.
     bool betweenEncoders() const
     {
-        return at_ > from_ && !re_ && !be_ && !ce_ && !continuing_;
+        return at_ > from_ && encoder_ != SIZE_MAX && !re_ && !be_ && !ce_ && !continuing_;
     }
 
     // An encode opened ahead goes on after its command buffer's commit, up to `to` where its range ends; false: as open()
@@ -119,6 +120,7 @@ private:
     bool refused();
     bool stop(uint32_t veto);
     uint32_t ineligible(size_t from, size_t until, size_t &stopAt);
+    bool crossesEvent(size_t at, Op op) const;
     bool enter(size_t begin);
     bool resources(size_t from, size_t to);
     bool borderHeaders(size_t from, size_t to);

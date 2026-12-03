@@ -522,6 +522,13 @@ extern std::map<SwitchMetalCommandBuffer *, SwitchMetalEventWaitNote> gEventWait
 bool waitsForEvent(SwitchMetalCommandBuffer *cb);
 void armEventWaits(SwitchMetalCommandBuffer *cb);
 gm20b::EventReadiness eventReadiness(SwitchMetalCommandBuffer *cb, gm20b::EventDeadline::Time &nextWake);
+// The wait at tape position `at` is for a value its event holds: nothing waits there. An event's value never goes back
+// (the device makes and takes no event that supports rollback, SwitchSharedEvent.mm), so a wait reached once stays so.
+bool gm20bWaitReached(SwitchMetalCommandBuffer *cb, size_t at);
+// The submit worker's, at a committed command buffer's turn: each wait left to it that is reached goes out of its ranges,
+// its command taken into the raw range beside it, so it splits no work into jobs and holds no early schedule. The head's
+// wait once armed is eventReadiness's to pass.
+void gm20bFoldReachedWaits(SwitchMetalCommandBuffer *cb);
 // A value a submitted command buffer's signal reaches once its work completes (event_timeline.h)
 bool promisedEvent(void *event, uint64_t value);
 std::vector<SwitchMetalNativeEventSignal> publishRawEventSignals(SwitchMetalCommandBuffer *cb);
@@ -536,11 +543,16 @@ void publishSharedEvents(SwitchMetalCommandBuffer *cb);
 // A kernel event's word for a mid-job release of `value` on the raw channel (submit thread, while a range is encoded): false
 // where the signal goes at its job's end
 bool sharedEventWord(id event, uint64_t value, uint64_t inlineStamp, uint64_t &address, uint32_t &payload);
-// TegraGM20BMetalInlineSignals.mm: a signal of a kernel event between two native ranges joins them (planSegments); at encode, its
-// release into the event's word after the work before it
-void inlineSignals(SwitchMetalCommandBuffer *cb);
+// TegraGM20BMetalInlineSignals.mm: a signal of a kernel event between two native ranges joins them; at encode, its
+// release into the event's word after the work before it. The commit's, of all its ranges (planSegments); then the
+// submit worker's, of the ranges from `first` on that a folded wait left beside a signal, added to the commit's
+void inlineSignals(SwitchMetalCommandBuffer *cb, size_t first = 0);
 void beginInlineSignals(SwitchMetalCommandBuffer *cb);
 bool isInlineSignal(SwitchMetalCommandBuffer *cb, size_t at);
+// The submit worker's, encoding ahead of the commit: the signal at `at` stands between an encoder's end and an encoder
+// that begins before `ended` among kernel events' signals and reached waits alone, which the commit's turn makes one
+// range of (gm20bFoldReachedWaits, inlineSignals)
+bool gm20bSignalInlinesAhead(SwitchMetalCommandBuffer *cb, size_t at, size_t ended);
 bool releaseInlineSignal(SwitchMetalCommandBuffer *cb, size_t at, gm20b::CommandBuffer *commands);
 void enqueueBuffer(SwitchMetalCommandBuffer *cb);
 

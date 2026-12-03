@@ -128,6 +128,7 @@ void planSegments(SwitchMetalCommandBuffer *cb)
 {
     cb->_segs.clear();
     cb->_segNext = 0;
+    cb->_inlineSignals.clear();
     cb->_gpuPrefixEligible = true;
     [cb closeEncoder];
     static thread_local gm20b::ExecutionPlan plan;  // its capacity kept for the committing thread's next command buffer

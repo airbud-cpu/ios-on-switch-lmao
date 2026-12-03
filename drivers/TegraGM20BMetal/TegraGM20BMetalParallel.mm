@@ -56,8 +56,10 @@ static void splice(SwitchMetalCommandBuffer *cb, SwitchMetalSubRecorder *s)
         s->_bytes = {};
     }
     cb->_passes.append(s->_passes.ownData(), s->_passes.ownData() + s->_passes.size());
-    cb->_sampledShadows |= s->_sampledShadows;
-    cb->_standIns |= s->_standIns;
+    if (s->_sampledShadows)
+        cb->_sampledShadows = true;
+    if (s->_standIns)
+        cb->_standIns = true;
     if (!cb->_pred0 && s->_pred0) {
         cb->_pred0 = s->_pred0;
         cb->_predA = s->_predA;

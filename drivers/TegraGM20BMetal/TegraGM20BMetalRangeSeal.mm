@@ -100,15 +100,20 @@ bool SwitchMetalRangeEncode::endEncoder(size_t at)
         re_->finishVisibility();
     // encoded ahead, the fresh textures the next encoder uses first are written between the two, so it fuses with none;
     // what follows an end there and begins no encoder was recorded on the ended one, which its commit moves inside it
+    // An event the range goes on across (crossesEvent) is neither: nothing fuses over it, and the encoder after it
+    // claims its fresh textures as it is entered.
     bool fresh = false;
     if (!whole_ && at + 1 < to_) {
-        if (!SwitchMetalCommandPlan::isEncoderBegin(cb->_plan.operation(at + 1).op)) {
-            rc_->abandon();
-            abandoned_ = true;
-            return stop(VetoOps);
+        const Op next = cb->_plan.operation(at + 1).op;
+        if (next != OpSignalEvent && next != OpWaitEvent) {
+            if (!SwitchMetalCommandPlan::isEncoderBegin(next)) {
+                rc_->abandon();
+                abandoned_ = true;
+                return stop(VetoOps);
+            }
+            freshAt_ = at + 1;
+            fresh = firstContents_->claim(cb, at + 1, cb->_plan.encoderEnd(at + 1));
         }
-        freshAt_ = at + 1;
-        fresh = firstContents_->claim(cb, at + 1, cb->_plan.encoderEnd(at + 1));
     }
     if (re_ && !fresh && at + 1 < to_ &&
         (own ? cb->_plan.ownOperation(at + 1).op : cb->_plan.operation(at + 1).op) == OpRender) {
