@@ -395,7 +395,13 @@ enum PackPipelineFlags : uint32_t {
     PipelineAmplificationInstanced = 128,
     // its fragment program runs whole inside the pixel interlock with no colour in the storage form: m2v orders the
     // function's raster order groups so (rog.rs), each pixel's fragments in primitive order by the ticket
-    PipelineRasterOrdered = 256
+    PipelineRasterOrdered = 256,
+    // its functions are QuartzCore's own library's (pack/packfile.py quartzcore_flags): a state the render server asks
+    // for, which it places before Core Animation first does (Device::placeServerStates)
+    PipelineQuartzCore = 512,
+    // with PipelineQuartzCore: its vertex function is Core Animation's fixed transform (Pipeline::caTransform), which a
+    // creation reads off the function's name and a placement ahead of any creation reads here
+    PipelineCaTransform = 1024
 };
 
 // Where a key's variant name starts (" | cubic ...", then " | tests=<n>", then " | xrs=<slots>", then

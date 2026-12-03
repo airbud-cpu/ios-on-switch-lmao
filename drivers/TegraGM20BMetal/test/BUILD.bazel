@@ -3926,6 +3926,34 @@ host_test(
     tags = ["pack"],
 )
 
+# The build's own pack through the device as the render server opens it: what each launch-set state's first placement
+# costs the thread that asks (device_real_pack_test.cpp)
+host_test(
+    name = "device_real_pack_test",
+    size = "medium",
+    srcs = [
+        "device_real_pack_test.cpp",
+        "kernel_model.h",
+        "translate_absent.cpp",
+    ] + METAL_HOST_HEADERS,
+    args = ["$(rootpath //gpu/seed:pack)/pack.bin"],
+    copts = [
+        "-x",
+        "objective-c++",
+        "-fobjc-arc",
+    ] + METAL_HOST_COPTS,
+    cxx_std = "c++17",
+    data = ["//gpu/seed:pack"],
+    gtest_main = False,
+    linkopts = FACADE_LINKOPTS,
+    sanitize = False,
+    tags = ["pack"],
+    deps = [
+        ":runtime_plugin_host",
+        "//kits/SwitchRefusal:switch_refusal",
+    ] + METAL_HOST_DEPS,
+)
+
 host_test(
     name = "pack_window_test",
     srcs = [
@@ -5913,6 +5941,21 @@ BUDGET_BUILDS = RECORD_COST_BUILDS + [
     plugin = "_host" + suffix,
 ) for suffix, extra in BUDGET_BUILDS]
 
+# The budget of a render state's first use (frame_budget_states_test.cpp), in the same three builds: a test of its own
+# because the kernel model's header defines its calls, so one test holds it in one source file
+[facade_test(
+    name = "frame_budget_states" + suffix.replace("_o2", "") + "_test",
+    srcs = [
+        "frame_budget.h",
+        "frame_budget_states_test.cpp",
+        "pack_fixture_facade.h",
+        "pack_fixture_image.h",
+    ],
+    copts = extra,
+    data = [":pack_v34_fixture"],
+    plugin = "_host" + suffix,
+) for suffix, extra in BUDGET_BUILDS]
+
 facade_test(
     name = "facade_open_test",
     srcs = ["facade_open_test.cpp"],
@@ -7694,6 +7737,7 @@ device_test(
     srcs = [
         "device_pack_hit_test.cpp",
         "empty_pack.h",
+        "pack_fixture_facade.h",
         "pack_fixture_image.h",
         "facade_harness.h",
         "job_methods.h",
