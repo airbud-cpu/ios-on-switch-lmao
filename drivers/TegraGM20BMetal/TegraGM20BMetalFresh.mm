@@ -175,7 +175,7 @@ void addWaiting(id object)
 {
     FreshEntries one;
     one.push_back(entryOf(object));
-    one.back().mark->raise();
+    one.back().mark->mark();
     gFresh.add(std::move(one));
 }
 
@@ -188,7 +188,7 @@ void putBack(FreshEntries &&back)
         const auto at = next++;
         if (const id object = objectOf(*at)) {
             held.push_back(object);
-            at->mark->raise();
+            at->mark->mark();
         } else {
             back.erase(at);
         }
@@ -203,7 +203,7 @@ FreshEntries lowered(FreshEntries taken)
     for (const FreshEntry &e : taken) {
         __attribute__((objc_precise_lifetime)) const id held = objectOf(e);
         if (held)
-            e.mark->lower();
+            e.mark->clear();
     }
     return taken;
 }
@@ -218,11 +218,11 @@ FreshEntries takeNamed(SwitchMetalCommandBuffer *cb, size_t from, size_t to)
         if (use.facts.kind == SwitchMetalResourceKind::Texture) {
             __unsafe_unretained SwitchMetalTexture *t = (__bridge SwitchMetalTexture *)use.object;
             t = t->_levelsOwner ?: t;
-            if (t->_freshWaits.raised())
+            if (t->_freshWaits.marked())
                 named.push_back(&t->_freshWaits);
         } else if (use.facts.kind == SwitchMetalResourceKind::Buffer) {
             __unsafe_unretained SwitchMetalBuffer *b = (__bridge SwitchMetalBuffer *)use.object;
-            if (b->_freshWaits.raised())
+            if (b->_freshWaits.marked())
                 named.push_back(&b->_freshWaits);
         }
     });
@@ -266,11 +266,11 @@ bool gm20bCommandBufferNamesFresh(SwitchMetalCommandBuffer *cb)
             if (facts->kind == SwitchMetalResourceKind::Texture) {
                 __unsafe_unretained SwitchMetalTexture *t = (__bridge SwitchMetalTexture *)use.object;
                 t = t->_levelsOwner ?: t;
-                if (t->_freshWaits.raised() || (t->_buffer && t->_buffer->_freshWaits.raised()))
+                if (t->_freshWaits.marked() || (t->_buffer && t->_buffer->_freshWaits.marked()))
                     named = true;
             } else if (facts->kind == SwitchMetalResourceKind::Buffer) {
                 __unsafe_unretained SwitchMetalBuffer *b = (__bridge SwitchMetalBuffer *)use.object;
-                if (b->_freshWaits.raised())
+                if (b->_freshWaits.marked())
                     named = true;
             }
         });
@@ -408,7 +408,7 @@ FreshWrites::~FreshWrites()
 // `t` out of the queue where it waited there: false where it did not (its mark is down, or another thread holds it)
 static bool takenWaiting(SwitchMetalTexture *t)
 {
-    if (!t->_freshWaits.raised())
+    if (!t->_freshWaits.marked())
         return false;
     const SwitchMetalFreshMark *mark = &t->_freshWaits;
     return !lowered(gFresh.extract([mark](const FreshEntry &e) {

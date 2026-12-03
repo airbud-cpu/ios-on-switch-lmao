@@ -270,7 +270,7 @@ Cost frame(Route route, uint64_t workerTid)
         EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted) << (cb.error.description.UTF8String ?: "");
         const uint64_t worker1 = threadInstructions(workerTid);
         if (worker0 != UINT64_MAX && worker1 != UINT64_MAX)
-            c.worker = worker1 - worker0 - std::min(worker1 - worker0, k.modelOthers.load());
+            c.worker = worker1 - worker0 - std::min(worker1 - worker0, k.modelWorker.load());
         c.fewestOthers = 0;
         for (size_t i = 0; i < kMethods; i++) {
             c.workerCalls[i] = k.calls[CallerWorker][i];

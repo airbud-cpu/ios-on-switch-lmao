@@ -183,21 +183,21 @@ public:
 
     ~SwitchMetalFreshMark()
     {
-        if (raised())
+        if (marked())
             gm20bFreshGone(this);
     }
 
-    void raise()
+    void mark()
     {
         waits_.store(true, std::memory_order_release);
     }
 
-    void lower()
+    void clear()
     {
         waits_.store(false, std::memory_order_release);
     }
 
-    bool raised() const
+    bool marked() const
     {
         return waits_.load(std::memory_order_acquire);
     }
