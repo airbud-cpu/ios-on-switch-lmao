@@ -910,4 +910,25 @@ TEST(DeviceMemorylessElision, TouchedOrLoadedOrStoredOrUntouchedDepthRespectAllI
     dev.destroyTexture(c0);
 }
 
+class DevicePrivateCompServer : public DevicePrivateComp {
+protected:
+    gm20b::Device::Role role() const override
+    {
+        return gm20b::Device::Role::RenderServer;
+    }
+};
+
+// The render server's critical release gives back the compressed chunk it made ahead at its open while no target is in
+// it, and a mild one keeps it (compTrim takes only made buffers no backing took and chunks nothing is placed in)
+TEST_F(DevicePrivateCompServer, ACriticalReleaseGivesBackCompressedMemoryMadeAhead)
+{
+    settle();
+    const uint32_t prearmed = gm20b::DeviceHarness::compPoolChunks(dev);
+    ASSERT_GT(prearmed, 0u) << "the render server made no compressed memory ahead";
+    dev.trim(false);
+    EXPECT_EQ(gm20b::DeviceHarness::compPoolChunks(dev), prearmed) << "a mild release gave back compressed memory";
+    dev.trim(true);
+    EXPECT_EQ(gm20b::DeviceHarness::compPoolChunks(dev), 0u) << "compressed memory made ahead outlives the release";
+}
+
 }  // namespace
