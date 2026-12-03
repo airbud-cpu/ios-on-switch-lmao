@@ -6970,8 +6970,8 @@ switch_bootstrap_environment(struct image_params *imgp, int pointer_size)
  * each is held off by Apple's own switch for it until it runs here:
  * - the blur chain (CA_DISABLE_COMPUTE_BLUR): it also runs into extended-range surfaces, and the translator has no
  *   imageblock slice write into one, so those kernels are refused and their command buffers fail;
- * - the variable blur's mips (CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR): its kernels write a level of their pyramid they
- *   choose, and a raw kernel record binds a slot's texture, not a level of it;
+ * - the variable blur's mips (CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR): the pyramid takes its context's destination
+ *   format, and in an extended-range context its two kernels meet the same missing write;
  * - the backdrop capture (CA_DISABLE_BACKDROP_COMPUTE): its kernel is one function specialised by a layer state's
  *   function constants as a fragment state is, and nothing makes those states for the pack.
  * drivers/TegraGM20BMetal/test/compiler_ca_compute_test.cpp holds each fact: a switch goes when its test says so.

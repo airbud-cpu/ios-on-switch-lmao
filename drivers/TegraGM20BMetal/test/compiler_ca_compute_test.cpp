@@ -237,6 +237,31 @@ TEST_F(CACompute, TheVariableBlursLevelViewsEachNameTheirLevel)
     EXPECT_EQ(made, 18u);
 }
 
+// What keeps the variable blur's compute path off now (kern_exec.c, CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR). Core Animation
+// makes the pyramid in its context's destination format (24B119 CA::OGL::MetalContext::create_surface_with_properties
+// 0x1843e9ed0), an extended-range one in such a context, and both kernels store into it through imageblock slices: the
+// write the translator lacks, as for the blur chain below. A kernel made here fails this: then the switch goes.
+TEST_F(CACompute, TheVariableBlursKernelsOverAnExtendedRangePyramidAreRefused)
+{
+    size_t refused = 0;
+    for (const std::string &line : compiler_test::corpusLines(getenv("SWITCH_CA_COMPUTE"))) {
+        const std::string function = functionOf(line);
+        const bool copy = function == "variable_blur_copy_base_mip_compute";
+        if (!copy && function != "variable_blur_downsample_compute_agx2")
+            continue;
+        for (unsigned format : {550u, 552u, 554u, 555u}) {
+            std::string why;
+            const std::map<uint32_t, uint32_t> pyramid =
+                copy ? std::map<uint32_t, uint32_t>{{1, 4}} : std::map<uint32_t, uint32_t>{{0, 4}, {1, 4}};
+            EXPECT_EQ(compile(over(line, copy ? 80 : format, format), why, nullptr, pyramid), TegraGM20BCompileRefused)
+                << function << " into " << format << ": " << why;
+            EXPECT_NE(why.find("feature: Format"), std::string::npos) << function << " into " << format << ": " << why;
+            ++refused;
+        }
+    }
+    EXPECT_EQ(refused, 8u);
+}
+
 // What keeps the blur chain's compute path off (CA_DISABLE_COMPUTE_BLUR). The chain also runs into extended-range
 // surfaces on this device (precompile/ca-names/24B119.txt names its downsamples and narrow blurs into b3a8,
 // RGB10A8_2P_XR10), and the translator has no imageblock slice write into an extended-range texture (m2v
