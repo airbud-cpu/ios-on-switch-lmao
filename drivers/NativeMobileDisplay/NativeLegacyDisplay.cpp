@@ -367,9 +367,9 @@ extern "C" __attribute__((weak)) uint64_t switch_touch_take_report(uint64_t)
     return 0;
 }
 
-// SwitchTouch: the mach time of its last touch interrupt with the display on (0: none yet). Weak: 0 without the touch
-// driver.
-extern "C" __attribute__((weak)) uint64_t switch_touch_last_interrupt(void)
+// SwitchTouch: the interrupt time of its last report in which a contact went down, moved or lifted (0: none since boot
+// or sleep). Weak: 0 without the touch driver.
+extern "C" __attribute__((weak)) uint64_t switch_touch_last_contact_change(void)
 {
     return 0;
 }
@@ -1751,10 +1751,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     SwitchRecorderPacing recorderPacing;
 #endif
 
-    // Whether a present at `stamp` belongs to a touch's motion: within a fling's deceleration of the last touch interrupt
+    // Whether a present at `stamp` belongs to a touch's motion: within a fling's deceleration of a contact's last change
     static bool touchMotion(uint64_t stamp)
     {
-        const uint64_t touch = switch_touch_last_interrupt();
+        const uint64_t touch = switch_touch_last_contact_change();
         return touch && stamp >= touch && Span::ticksToUs(stamp - touch) < SwitchFrameMiss::kCoastUs;
     }
 

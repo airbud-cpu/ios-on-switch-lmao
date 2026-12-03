@@ -64,6 +64,7 @@ extern Boost gTouch, gFrame, gLaunch[kCpus];
 extern IOLock *gThreadLock;
 alignas(64) extern uint32_t gLimits;  // lo | hi << 8 | rung open << 16
 extern uint64_t gBootUntil;           // the boot window's end, 0 once it closed
+extern uint64_t gContactFloor;        // start() and stop(): touch stamps at or before it never open the rung
 extern bool gBootDone;                // read from any context; written under gThreadLock
 extern bool gLowPowerMode;
 extern bool gLowLatencyAudio;
@@ -111,6 +112,9 @@ uint64_t boostUntil();
 // Whether the owner runs the interaction rung now: `limits` leave it open, the boot window has ended, a boost holds
 // until `until`, and the touch screen interrupted within the config's rungTouch.
 bool rungNow(const Config &in, uint32_t limits, uint64_t until, uint64_t now);
+
+// When the rung rungNow() allows stops being due on its own: its boost's end or its touch window's, the earlier.
+uint64_t rungEnd(const Config &in, uint64_t until);
 
 // What the owner applies now: the tick's decision, the sustained top while a boost runs, inside the limits published
 // last; the interaction rung while rungNow().

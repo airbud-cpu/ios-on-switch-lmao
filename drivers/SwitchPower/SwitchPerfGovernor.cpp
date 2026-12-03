@@ -26,11 +26,14 @@
 //     saturates the CPU (11-05 r8a: 100 % residency at the ceiling with 0 down-steps from the floor's end at 60 s to
 //     158 s, busy mean 86-100 %), and lowers it once that load ends.
 //   * The interaction rung (when the table has one: NVIDIA's speedo-0 maximum, 1963.5 MHz, SwitchThermal.cpp): run in
-//     place of the sustained top while a boost holds and the touch screen interrupted within kRungTouchUs, so a hint
-//     with no finger behind it (a frame miss or a launch nobody tapped, the display's frame-end wake) gets the sustained
-//     top only. Closed by any thermal limit, a budget below the sustained top, thermalmonitord's ceiling, Low Power
-//     Mode and the boot window (SwitchPerfGovernorLimits.cpp). The tick's decision never picks it: load alone, however
-//     saturated, stops at the sustained top, and the rung ends at the first tick after its boost or its touch window.
+//     place of the sustained top while a boost holds and a contact went down, moved or lifted within kRungTouchUs
+//     (SwitchTouch's parsed reports, switch_perf_contact), so a hint with no finger doing anything behind it (a frame
+//     miss or a launch nobody tapped, the display's frame-end wake, a resting finger) gets the sustained top only.
+//     Closed by SwitchThermal's rung gate (the diode's cap trip, PLLX's, a fan not proven), a budget below the sustained
+//     top, thermalmonitord's ceiling, Low Power Mode and the boot window (SwitchPerfGovernorLimits.cpp), and by sleep
+//     (stop() floors the touch stamps). The tick's decision never picks it: load alone, however saturated, stops at the
+//     sustained top. Its end does not wait for a tick: the owner arms one wake at rungEnds(), its boost's or touch
+//     window's end, so an idle system leaves it on time too.
 //   * Thermal: SwitchThermal's DFLL floor/cap indices (L4T's T210B01 trips) become the governor's lowest/highest
 //     points (limits()), applied at once, boot window included (one line if they clip it). The DFLL's own voltage cap
 //     stays in force underneath in hardware.
@@ -71,9 +74,9 @@ extern "C" __attribute__((weak)) void switch_recorder_clock(unsigned int, uint64
 {}
 #endif
 
-// SwitchTouch: the mach time of its last touch interrupt with the display on (0: none yet). Weak: 0 without the touch
-// driver, so the interaction rung never runs.
-extern "C" __attribute__((weak)) uint64_t switch_touch_last_interrupt(void)
+// SwitchTouch: the interrupt time of its last report in which a contact went down, moved or lifted (0: none since boot
+// or sleep). Weak: 0 without the touch driver, so the interaction rung never runs.
+extern "C" __attribute__((weak)) uint64_t switch_touch_last_contact_change(void)
 {
     return 0;
 }
@@ -371,6 +374,7 @@ alignas(64) uint32_t gDecided;
 bool gSfiWanted;
 bool gSfiApplied;
 uint32_t gGameGroupCount;
+uint64_t gContactFloor;
 #if SWITCH_STATS_POWER
 uint32_t gBootHints;
 #endif
@@ -396,8 +400,14 @@ bool rungNow(const Config &in, uint32_t limits, uint64_t until, uint64_t now)
     if (now < __atomic_load_n(&gBootUntil, __ATOMIC_RELAXED))
         return false;
     // A stamp after `now`: an interrupt on another CPU since this one read the clock.
-    const uint64_t touch = switch_touch_last_interrupt();
-    return touch && (touch >= now || now - touch < in.rungTouch);
+    const uint64_t touch = switch_touch_last_contact_change();
+    return touch > __atomic_load_n(&gContactFloor, __ATOMIC_RELAXED) && (touch >= now || now - touch < in.rungTouch);
+}
+
+uint64_t rungEnd(const Config &in, uint64_t until)
+{
+    const uint64_t touchEnd = switch_touch_last_contact_change() + in.rungTouch;
+    return until < touchEnd ? until : touchEnd;
 }
 
 unsigned indexNow(uint64_t now)
@@ -486,6 +496,7 @@ bool switchperf::start(const uint32_t *khz, const uint32_t *mv, unsigned count, 
 #endif
     __atomic_store_n(&gSfiWanted, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gSfiApplied, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&gContactFloor, now, __ATOMIC_RELAXED);
     __atomic_store_n(&gGeneration, generation, __ATOMIC_RELEASE);
     for (uint64_t &slot : gGameGroups)
         __atomic_store_n(&slot, 0u, __ATOMIC_RELAXED);
@@ -506,6 +517,8 @@ void switchperf::stop()
         return;
     sched_perfcontrol_update_callback_deadline(0);
     sched_perfcontrol_register_callbacks(nullptr, 0);  // XNU's defaults again
+    // mach_absolute_time stops in sleep: a touch just before it would otherwise read as recent after the wake.
+    __atomic_store_n(&gContactFloor, mach_absolute_time(), __ATOMIC_RELAXED);
     IOLock *lock = __atomic_load_n(&gThreadLock, __ATOMIC_ACQUIRE);
     if (lock)
         IOLockLock(lock);
@@ -592,6 +605,23 @@ void switchperf::applied(unsigned index)
 #if SWITCH_RECORDER
     switch_recorder_clock(SWITCH_RECORDER_CLOCK_CPU, in.khz[index]);
 #endif
+    // A limit or boost that moved between take() and here compared itself with the index applied before, which may
+    // equal its new answer, and woke no one: the owner looks again now that this one is in force.
+    if (indexNow(mach_absolute_time()) != index)
+        signalHere();
+}
+
+uint64_t switchperf::rungEnds()
+{
+    const Config &in = config();
+    if (!running() || in.rung == in.top || __atomic_load_n(&gApplied, __ATOMIC_ACQUIRE) != in.rung)
+        return 0;
+    const uint64_t now = mach_absolute_time();
+    const uint64_t until = boostUntil();
+    // Not due any more: the owner was signalled already, and a refused step down retries at the next tick.
+    if (!rungNow(in, __atomic_load_n(&gLimits, __ATOMIC_ACQUIRE), until, now))
+        return 0;
+    return rungEnd(in, until);
 }
 
 extern "C" void switch_perf_hint(unsigned int hint)
@@ -627,6 +657,24 @@ extern "C" void switch_perf_hint(unsigned int hint)
         if (hint == SWITCH_PERF_HINT_FOREGROUND)
             __atomic_store_n(&slot.foreground, slot.foreground + 1, __ATOMIC_RELAXED);
 #endif
+    }
+    ml_set_interrupts_enabled(enabled);
+}
+
+extern "C" void switch_perf_contact(void)
+{
+    if (!switchperf::running())
+        return;
+    const boolean_t enabled = ml_set_interrupts_enabled(FALSE);
+    const switchperf::Config &in = switchperf::config();
+    const uint64_t now = mach_absolute_time();
+    const bool opens =
+        switchperf::running() && in.rung != in.top &&
+        __atomic_load_n(&switchperf::gApplied, __ATOMIC_RELAXED) != in.rung &&
+        switchperf::rungNow(in, __atomic_load_n(&switchperf::gLimits, __ATOMIC_RELAXED), switchperf::boostUntil(), now);
+    if (opens) {
+        if (switchperf::Signal fn = __atomic_load_n(&switchperf::gSignal, __ATOMIC_ACQUIRE))
+            fn(__atomic_load_n(&switchperf::gCtx, __ATOMIC_ACQUIRE), static_cast<unsigned>(cpu_number()));
     }
     ml_set_interrupts_enabled(enabled);
 }

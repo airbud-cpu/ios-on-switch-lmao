@@ -40,14 +40,20 @@ bool running();
 // is due ("" otherwise), and the accounting restarts.
 unsigned take(char *line, size_t len);
 
-// What the DFLL now runs (kHz of that index), for hints, kprof and the next decision's raise test.
+// What the DFLL now runs (kHz of that index), for hints, kprof and the next decision's raise test. Signals the owner again
+// if what it should run moved while it was applying this.
 void applied(unsigned index);
 
+// Work loop, after applied(): while the owner runs the interaction rung, the time it stops being due (its boost's or its
+// touch window's end), for the owner's one-shot wake then; 0 otherwise. XNU arms no timer for the scheduler's
+// perfcontrol deadline, so on an idle system nothing else would end it.
+uint64_t rungEnds();
+
 // Thermal limits in mV (the DFLL's floor and cap now in force): the lowest point is the highest row at or below the
-// floor, the highest the highest row at or below the cap. `capped`: one of L4T's cap trips is in force (from 64 C),
-// which closes the interaction rung even where the cap's voltage would not. Applied at once; signals if the clock must
-// move.
-void limits(unsigned floorMv, unsigned capMv, bool capped);
+// floor, the highest the highest row at or below the cap. `rungThermal`: SwitchThermal's gate for the interaction rung
+// (SwitchThermalRungGate.h: no cap trip on the diode or PLLX, the fan not needed or proven) is open. Applied at once;
+// signals if the clock must move.
+void limits(unsigned floorMv, unsigned capMv, bool rungThermal);
 
 uint32_t khzAt(unsigned index);
 
