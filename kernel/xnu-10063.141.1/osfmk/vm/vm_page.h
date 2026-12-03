@@ -1917,17 +1917,24 @@ extern void switch_vm_resident_count_pagein(bool evicted_before);
 	MACRO_END
 
 /*
- * vm_fault_enqueue_page's mark, inside its own page queues hold: it makes one for a new, a speculative or a cleaned
- * page. A page already on the active or inactive queue takes no lock there and is not marked.
+ * vm_fault_enqueue_page's mark. Inside its own page queues hold when it made one (a new, a speculative or a cleaned
+ * page). A page already on the active or inactive queue has no hold: the lock is tried once and the mark skipped when
+ * it is taken, so the faulting thread never waits behind the page-out scan; a later fault on the page tries again.
+ * Without it such a page (a font, a framework outside the shared cache, an asset catalogue another process or the
+ * boot's replay read) would join the set only after being evicted and read back once.
  */
 #define SWITCH_VM_PAGE_HOT_FAULT(mem, queues_locked)            \
 	MACRO_BEGIN                                             \
-	if (__improbable((queues_locked) &&                     \
-	    !(mem)->vmp_switch_hot &&                           \
+	if (__improbable(!(mem)->vmp_switch_hot &&              \
 	    !VM_PAGE_OBJECT(mem)->internal &&                   \
 	    !VM_PAGE_OBJECT(mem)->private &&                    \
 	    switch_vm_resident_thread())) {                     \
-	        SWITCH_VM_PAGE_HOT_SET_LOCKED(mem);             \
+	        if (queues_locked) {                            \
+	                SWITCH_VM_PAGE_HOT_SET_LOCKED(mem);     \
+	        } else if (vm_page_trylockspin_queues()) {      \
+	                SWITCH_VM_PAGE_HOT_SET_LOCKED(mem);     \
+	                vm_page_unlock_queues();                \
+	        }                                               \
 	}                                                       \
 	MACRO_END
 

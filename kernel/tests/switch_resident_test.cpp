@@ -169,7 +169,9 @@ struct ScanResult {
 // The inactive scan around the keep, as vm_pageout_scan has it: a referenced page is reactivated under
 // reactivate_limit, from which a shared cache page is exempt, and every 1000th reactivation in a row is a forced
 // steal; that run resets only on a steal. `rides`: the keep as a term of that clause instead of a branch of its own.
-ScanResult RunScan(std::deque<ModelPage> queue, bool rides, size_t want, uint32_t reactivate_limit)
+// `cold_per_steal`: pages outside the set that arrive at the tail after each steal.
+ScanResult RunScan(std::deque<ModelPage> queue, bool rides, size_t want, uint32_t reactivate_limit,
+                   size_t cold_per_steal = 0)
 {
     ScanResult r;
     switch_resident_scan scan = {};
@@ -200,6 +202,7 @@ ScanResult RunScan(std::deque<ModelPage> queue, bool rides, size_t want, uint32_
             switch_resident_scan_stole(&scan);
             ++r.stolen;
             run = 0;
+            queue.insert(queue.end(), cold_per_steal, ModelPage{false, false, false});
         } else {
             queue.push_back(m);
             r.longest_without_steal = std::max(r.longest_without_steal, ++run);
@@ -238,6 +241,38 @@ TEST(SwitchResidentScan, AStretchIsWalkedOnceAndTheColdPagesBehindItAreTaken)
     EXPECT_EQ(r.kept, 8192u - 8192u / 64u);
     EXPECT_EQ(r.examined, 8192u + (1000u - 8192u / 64u));
     EXPECT_LT(r.longest_without_steal, 64u);
+}
+
+// The inactive queue is all kept pages and memory is short: each page the scan frees is replaced by one cold page at
+// the tail. The scan's work stays bounded per page freed however long that goes on.
+TEST(SwitchResidentScan, ColdPagesArrivingOnePerStealCostAtMostSixtyFourExaminationsEach)
+{
+    const std::deque<ModelPage> queue(16384, ModelPage{true, true, false});
+    const ScanResult r = RunScan(queue, false, 5000, 5000, 1);
+    EXPECT_EQ(r.stolen, 5000u);
+    EXPECT_LE(r.examined, 64u * r.stolen);
+    EXPECT_LT(r.longest_without_steal, 64u);
+}
+
+// Referenced shared cache pages are XNU's to reactivate, 999 in a row before its forced steal. Kept pages mixed in
+// with them lengthen the stretch the scan walks without a steal by their own run and no more.
+TEST(SwitchResidentScan, KeepsAddAtMostTheirRunToXnusOwn)
+{
+    std::deque<ModelPage> queue;
+    for (int i = 0; i < 4000; ++i) {
+        queue.insert(queue.end(), 16, ModelPage{false, true, true});
+        queue.push_back(ModelPage{true, true, false});
+    }
+    const ScanResult now = RunScan(queue, false, 20, 5000);
+    EXPECT_GT(now.longest_without_steal, 999u) << "the pattern does reach XNU's forced steal with keeps in between";
+    EXPECT_LE(now.longest_without_steal, 999u + SWITCH_RESIDENT_KEEP_RUN);
+    for (int every : {1, 4, 15, 64, 500}) {
+        std::deque<ModelPage> mixed;
+        for (int i = 0; i < 40000; ++i) {
+            mixed.push_back(i % (every + 1) == every ? ModelPage{true, true, false} : ModelPage{false, true, true});
+        }
+        EXPECT_LE(RunScan(mixed, false, 20, 5000).longest_without_steal, 999u + SWITCH_RESIDENT_KEEP_RUN) << every;
+    }
 }
 
 // A keep is not a reactivation: XNU's budget for pages that really were referenced is theirs alone.
@@ -374,9 +409,10 @@ TEST(SwitchResidentSource, TheScanKeepsInABranchOfItsOwn)
     EXPECT_LT(judge, run);
 }
 
-// The mark is set only inside the page queues hold the fault already makes to queue a new, speculative or cleaned
-// page: the fault path takes the lock no more often than it did.
-TEST(SwitchResidentSource, FaultsMarkOnlyFilePagesInsideAHoldTheFaultAlreadyMakes)
+// The mark is set inside the page queues hold the fault already makes to queue a new, speculative or cleaned page.
+// A page already on the active or inactive queue has no such hold: after the cheap checks the fault tries the lock
+// once and skips the mark when the scan has it, so a user-facing thread never waits for it.
+TEST(SwitchResidentSource, FaultsMarkFilePagesWithoutEverWaitingForThePageQueuesLock)
 {
     for (const Tree &tree : kTrees) {
         const std::string dir = tree.dir;
@@ -392,19 +428,27 @@ TEST(SwitchResidentSource, FaultsMarkOnlyFilePagesInsideAHoldTheFaultAlreadyMake
         const std::string macros = SourceText(dir + tree.macros);
         const std::string macro =
             Between(macros, "#define SWITCH_VM_PAGE_HOT_FAULT(mem, queues_locked)", "#define SWITCH_VM_PAGE_HOT_CLEAR");
-        const size_t held = macro.find("(queues_locked) &&");
+        const size_t unmarked = macro.find("!(mem)->vmp_switch_hot");
         const size_t internal = macro.find("!VM_PAGE_OBJECT(mem)->internal");
         const size_t device = macro.find("!VM_PAGE_OBJECT(mem)->private");
         const size_t thread = macro.find("switch_vm_resident_thread()");
-        const size_t set = macro.find("SWITCH_VM_PAGE_HOT_SET_LOCKED(mem);");
-        for (const size_t at : {held, internal, device, thread, set}) {
+        const size_t held = macro.find("if (queues_locked) {");
+        const size_t attempt = macro.find("} else if (vm_page_trylockspin_queues()) {");
+        const size_t release = macro.find("vm_page_unlock_queues();");
+        for (const size_t at : {unmarked, internal, device, thread, held, attempt, release}) {
             ASSERT_NE(at, std::string::npos) << dir;
         }
-        EXPECT_LT(held, thread) << dir;
+        EXPECT_LT(unmarked, thread) << dir;
         EXPECT_LT(internal, thread) << dir;
         EXPECT_LT(device, thread) << dir;
-        EXPECT_LT(thread, set) << dir;
-        EXPECT_EQ(macro.find("lock_queues()"), std::string::npos) << dir << ": the mark takes no lock of its own";
+        EXPECT_LT(thread, held) << dir << ": the cheap checks come before any lock";
+        EXPECT_LT(held, attempt) << dir;
+        EXPECT_LT(attempt, release) << dir;
+        EXPECT_EQ(Count(macro, "SWITCH_VM_PAGE_HOT_SET_LOCKED(mem);"), 2u) << dir;
+        EXPECT_EQ(Count(macro, "vm_page_trylockspin_queues()"), 1u) << dir << ": one attempt, no retry";
+        for (const char *waits : {"vm_page_lock_queues()", "vm_page_lockspin_queues()", "while (", "for ("}) {
+            EXPECT_EQ(macro.find(waits), std::string::npos) << dir << waits;
+        }
     }
 }
 
