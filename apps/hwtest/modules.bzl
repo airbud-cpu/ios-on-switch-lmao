@@ -724,6 +724,7 @@ TESTS_TEXTURES_SRCS = [
     "tests/IconCornersTest.swift",
     "tests/KernelConvertedWriteTest.swift",
     "tests/KernelConvertedWrites.swift",
+    "tests/LevelViewStoresTest.swift",
     "tests/MipCandidatesTest.swift",
     "tests/MipChains.swift",
     "tests/MipLodTest.swift",

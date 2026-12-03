@@ -339,6 +339,7 @@ TESTS: dict[str, bool] = {
             'gpu.gm20b.stencil_byte_copies',
             'gpu.gm20b.kernel_ycbcr_one_plane',
             'gpu.gm20b.kernel_converted_write',
+            'gpu.gm20b.level_view_stores',
             'gpu.gm20b.draw_five_dynamic_strides',
             'gpu.gm20b.reach_shapes',
             'gpu.gm20b.resolve_codes',
@@ -811,6 +812,10 @@ OPEN: dict[str, str] = {
         'accepted 26 Nov (no frame time traded for a code): GM20B has no tile memory, so a fetching pass reads its '
         "target's codes where an M4 Max holds halves; 19:18: BGR5A1 blue 1 code off at 1 triangle and 3 at 2 (the "
         'case triples what it reads), 4x BGRA8Unorm_sRGB 1 code at 2 triangles, every other case exact'
+    ),
+    'gpu.gm20b.level_view_stores': (
+        "built, unjudged: a kernel's store through a texture header of one level alone; the driver's level headers "
+        'have been sampled on the device and never stored through'
     ),
     'gpu.gm20b.ca_variable_blur_routes': (
         "built, unjudged: Core Animation's variable blur pyramid by its compute kernels beside its render passes; no "
