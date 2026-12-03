@@ -240,15 +240,23 @@ def stacks(
     uuid_paths: dict[str, str],
     syms: symbols.Symbols | None = None,
 ) -> list[str]:
-    user = [s for s in ktrace.samples(ring.events) if s.tid == tid and not s.kernel and s.frames]
+    samples = [s for s in ktrace.samples(ring.events) if s.tid == tid and s.frames]
+    user = [s for s in samples if not s.kernel]
+    kernel = Counter(syms.kernel_addr(s.frames[0]) if syms else f'k 0x{s.frames[0]:x}' for s in samples if s.kernel)
+    kernel_line = (
+        [f'{kernel.total()} kernel stack samples; leaves: ' + ', '.join(f'{k} {v}' for k, v in kernel.most_common(TOP))]
+        if kernel
+        else []
+    )
     if not user:
-        return ['no user stack samples of it in the ring']
+        return ['no user stack samples of it in the ring', *kernel_line]
     leaves = Counter(n.where(tid, s.frames[0], uuid_paths, syms) for s in user)
     whole = Counter(tuple(n.where(tid, f, uuid_paths, syms) for f in s.frames[:6]) for s in user)
     top, count = whole.most_common(1)[0]
     return [
         f'{len(user)} user stack samples; leaves: ' + ', '.join(f'{k} {v}' for k, v in leaves.most_common(TOP)),
         f'most common stack ({count}): ' + ' < '.join(top),
+        *kernel_line,
     ]
 
 
@@ -441,6 +449,22 @@ def summary(  # noqa: PLR0913  the dump, its stackshot decoder and what names it
     passes: dict[int, int] | None = None,
 ) -> list[str]:
     ring, n, dump = load(ring_path, shot_path, kcdata_py)
+    if syms is None:
+        return _summary(ring_path, ring, n, dump, uuid_paths, None, passes, 'kernel symbols: none loaded')
+    with syms.kernel_of(dump.head.get('kernel', '') if dump else '') as note:
+        return _summary(ring_path, ring, n, dump, uuid_paths, syms, passes, note)
+
+
+def _summary(  # noqa: PLR0913, PLR0917  summary's dump, read once, and what names it
+    ring_path: str,
+    ring: ktrace.Ring,
+    n: Names,
+    dump: recfile.Dump | None,
+    uuid_paths: dict[str, str],
+    syms: symbols.Symbols | None,
+    passes: dict[int, int] | None,
+    kernel_note: str,
+) -> list[str]:
     base = os.path.basename(ring_path)
     if not ring.events:
         return [f'{base}: ' + (dump.describe() + '; ' if dump else '') + 'an empty ring']
@@ -463,6 +487,7 @@ def summary(  # noqa: PLR0913  the dump, its stackshot decoder and what names it
     ]
     if dump:
         out.append('  ' + dump.describe())
+    out.append('  ' + kernel_note)
     if at - lo < BEFORE_S * TICK_HZ:
         before = f'capture {dump.number("seq") - 1}' if dump and dump.number('seq') else 'the capture before it'
         out.append(f'  the ring reaches {ms(at - lo):.0f} ms before the trigger: {before} read the rest')

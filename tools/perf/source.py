@@ -101,6 +101,7 @@ class Rec:
     kind: str  # the signpost's type (begin, end, event); '' for a log line
     ident: int  # the signpost's id
     msg: str
+    image: str = ''  # the kernel's UUID, on a kernel record
 
 
 def from_ndjson(record: dict) -> Rec | None:
@@ -121,6 +122,7 @@ def from_ndjson(record: dict) -> Rec | None:
         kind=record.get('signpostType', ''),
         ident=int(record.get('signpostID', 0)),
         msg=record.get('eventMessage', ''),
+        image=record.get('processImageUUID', '').upper() if proc.startswith('kernel') else '',
     )
 
 

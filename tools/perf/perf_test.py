@@ -200,6 +200,7 @@ class PacingTest(unittest.TestCase):
 
 
 # kernel/tests/xnu_recorder_test.cpp's TheHeaderIsTheLineToolsPerfReads writes this same line.
+KERNEL_UUID = '11111111-1111-1111-1111-111111111111'
 REC_HEADER = (
     'SwitchRecorder 2 boot=2693043C-01C2-4E03-9DA5-FDBCF1DD9490 kernel=724459E3-00EE-E993-E2A1-D165FC9289'
     '3A seq=3 ask=41 reason=hang tid=514 value=320 at=4340000000 shot_at=4340057600 frozen_at=4340096000 '
@@ -605,11 +606,40 @@ class Stage3DecodeAndSymbolTest(unittest.TestCase):
             f.write('I\t192000000\t192300000\t/System/Library/Frameworks/QuartzCore\n')
             f.write('S\t180000000\tCoreFoundation\tCFRunLoopRun\n')
             f.write('S\t192000040\tQuartzCore\tCA::Render::Server::render\n')
-        with open(os.path.join(root, 'kernel.tsv'), 'w') as f:
+        os.mkdir(os.path.join(root, 'kernels'))
+        with open(os.path.join(root, 'kernels', f'{KERNEL_UUID}.tsv'), 'w') as f:
             f.write('fffffe0007001000 T _vm_map_clip_unnest\n')
+        with open(os.path.join(root, 'kernel.tsv'), 'w') as f:
+            f.write('fffffe0007001000 T _some_other_builds_function\n')
         with open(os.path.join(root, 'SpringBoard.tsv'), 'w') as f:
             f.write('S\t1000\tSBMainLoop\n')
-        return symbols.load(symbols_dir=root)
+        return symbols.load(symbols_dir=root, kernels=Path(root, 'kernels'))
+
+    def test_a_kernels_uuid_is_its_own_or_its_kernelcache_entrys(self):
+        raw = bytes.fromhex('03434E9ECA003964B1116FEB13199762')
+        uuid_cmd = struct.pack('<II', symbols.LC_UUID, 24) + raw
+        kernel = struct.pack('<IIIIIIII', symbols.MH_MAGIC_64, 0, 0, 2, 1, len(uuid_cmd), 0, 0) + uuid_cmd
+        name = b'com.apple.kernel\0\0\0\0'
+        entry = struct.pack('<IIQQII', symbols.LC_FILESET_ENTRY, 32 + len(name), 0, 4096, 32, 0) + name
+        other = struct.pack('<II', symbols.LC_UUID, 24) + bytes(16)
+        cmds = other + entry
+        top = struct.pack('<IIIIIIII', symbols.MH_MAGIC_64, 0, 0, symbols.MH_FILESET, 2, len(cmds), 0, 0) + cmds
+        with tempfile.TemporaryDirectory() as d:
+            plain, fileset = Path(d, 'kernel.development'), Path(d, 'kernel.macho')
+            plain.write_bytes(kernel)
+            fileset.write_bytes(top.ljust(4096, b'\0') + kernel)
+            self.assertEqual(symbols.macho_uuid(plain), '03434E9E-CA00-3964-B111-6FEB13199762')
+            self.assertEqual(symbols.macho_uuid(fileset), '03434E9E-CA00-3964-B111-6FEB13199762')
+        kernel_line = {
+            'eventType': 'logEvent',
+            'timestamp': '2026-12-02 15:00:00.000000+0000',
+            'processImagePath': '/kernel.development',
+            'processImageUUID': '03434e9e-ca00-3964-b111-6feb13199762',
+            'bootUUID': 'B',
+            'eventMessage': 'SwitchKprof: 10000 ms',
+        }
+        r = source.from_ndjson(kernel_line)
+        self.assertEqual(session.build('B', [r]).kernel, '03434E9E-CA00-3964-B111-6FEB13199762')
 
     def test_shared_cache_functions_resolve_through_their_index(self):
         with tempfile.TemporaryDirectory() as d:
@@ -643,12 +673,19 @@ class Stage3DecodeAndSymbolTest(unittest.TestCase):
             )
             macho.write_bytes(header + seg)
             self.assertEqual(symbols.macho_text_base(macho), 0x100000000)
+            self.assertEqual(syms.kernel_addr(0xFFFFFE0007001018), 'k 0xfffffe0007001018', 'no kernel named yet')
+            with syms.kernel_of(KERNEL_UUID.lower()) as note:
+                self.assertEqual(note, f'kernel symbols: the table of kernel {KERNEL_UUID}')
+                self.assertEqual(syms.kernel_addr(0xFFFFFE0007001018), '_vm_map_clip_unnest+0x18')
+                self.assertEqual(syms.kernel_addr(0xFFFFFE0009000000), 'k 0xfffffe0009000000')
+            with syms.kernel_of('22222222-2222-2222-2222-222222222222') as note:
+                self.assertIn('none for kernel 22222222-2222-2222-2222-222222222222', note)
+                self.assertEqual(syms.kernel_addr(0xFFFFFE0007001018), 'k 0xfffffe0007001018')
+            self.assertTrue(syms.unkeyed_kernel.endswith('kernel.tsv'))
         self.assertEqual(syms.dsc_addr(0x180000040), 'CoreFoundation CFRunLoopRun+0x40')
         self.assertEqual(syms.dsc_addr(0x192000010), 'QuartzCore+0x10')
         self.assertEqual(syms.dsc_addr(0x250000010), 'dsc 0x250000010')
         self.assertEqual(syms.dsc_region(0x1920), 'QuartzCore (dsc 1920)')
-        self.assertEqual(syms.kernel_addr(0xFFFFFE0007001018), '_vm_map_clip_unnest+0x18')
-        self.assertEqual(syms.kernel_addr(0xFFFFFE0009000000), 'k 0xfffffe0009000000')
         self.assertEqual(syms.image_addr('SpringBoard', 0x1020), 'SpringBoard SBMainLoop+0x20')
         self.assertEqual(syms.image_addr('OtherApp', 0x20), 'OtherApp+0x20')
         self.assertEqual(symbols.Symbols().dsc_addr(0x180000040), 'dsc 0x180000040')
@@ -802,7 +839,7 @@ class Stage3DecodeAndSymbolTest(unittest.TestCase):
             'stackshot': {
                 'binaryImages': [
                     ['00000000-0000-0000-0000-000000000000', 0x180000000, 'S'],
-                    ['11111111-1111-1111-1111-111111111111', 0xFFFFFE0007000000, 'U'],
+                    [KERNEL_UUID, 0xFFFFFE0007000000, 'U'],
                 ],
                 'processByPid': {
                     '30': {

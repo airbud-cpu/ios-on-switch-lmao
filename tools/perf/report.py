@@ -378,7 +378,13 @@ def dump_section(s: Session, pulled: Pulled) -> list[str]:
 
 
 def render(s: Session, pulled: Pulled) -> str:
+    with pulled.syms.kernel_of(s.kernel) as note:
+        return _render(s, pulled, note)
+
+
+def _render(s: Session, pulled: Pulled, kernel_note: str) -> str:
     out = head(s, pulled)
+    out.append(kernel_note)
     out += pacing_section(s)
     out += slow_section(s, pulled.syms)
     out += cpu_section(s, pulled.syms)
