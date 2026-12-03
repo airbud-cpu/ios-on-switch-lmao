@@ -418,6 +418,7 @@ TEST_F(Transfer, ACpuSectionEveryFrameReusesItsAssociation)
 			failAllocation() = false;
 		}
 	} allocations;
+
 	auto *backing = make();
 	++descriptorUsers;
 	ASSERT_EQ(switch_gpu_surface_adopt(&descriptorUsers, backing), 0);

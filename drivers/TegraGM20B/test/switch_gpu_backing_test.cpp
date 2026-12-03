@@ -1375,6 +1375,7 @@ TEST_F(Backing, ARepeatSnapshotTakesNoNewLeaseAndTheLeaseGoesWithItsBacking)
 			failAllocation() = false;
 		}
 	} allocations;
+
 	const long leasesBefore = ioLive<switch_gpu_cpu_lease>();
 	auto *allocation = backing();
 	switch_gpu_cpu_lease *lease = nullptr;
@@ -1411,6 +1412,7 @@ TEST_F(Backing, ASnapshotTakenWhileThePreviousFrameIsHeldMakesTwoLeasesOnly)
 			failAllocation() = false;
 		}
 	} allocations;
+
 	auto *allocation = backing();
 	switch_gpu_backing_token producer = {};
 	switch_gpu_cpu_lease *shown = nullptr, *next = nullptr;
