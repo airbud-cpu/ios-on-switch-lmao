@@ -283,6 +283,8 @@ void release_pages(switch_gpu_backing *backing)
 		backing->release_owner(backing->owner);
 	free_pages(backing->pages);
 	IOLockFree(backing->lock);
+	if (backing->spare_lease)
+		IODelete(backing->spare_lease, switch_gpu_cpu_lease, 1);
 	IODelete(backing, switch_gpu_backing, 1);
 }
 }  // namespace

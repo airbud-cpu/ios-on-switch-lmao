@@ -44,6 +44,23 @@ enum {
 struct switch_gpu_backing;
 struct switch_gpu_cpu_lease;
 
+/* A snapshot lease as its holder keeps it (switch_gpu_backing_snapshot_read*, switch_gpu_backing_export_read). Lease
+ * storage is reused (a backing keeps the last snapshot lease given back, and freed storage comes back from the allocator),
+ * so a holder releases with the backing and the generation it took, which that backing never issues twice; a stale
+ * copy's release finds another generation and releases nothing (-22). That holds while the backing lives; a copy that
+ * outlives its backing is a use after free, as any stale pointer. */
+struct switch_gpu_snapshot_lease {
+	struct switch_gpu_cpu_lease *lease;
+	struct switch_gpu_backing *backing;
+	uint64_t generation;
+#ifdef __cplusplus
+	explicit operator bool() const
+	{
+		return lease != nullptr;
+	}
+#endif
+};
+
 struct switch_gpu_backing_token {
 	uint64_t value;
 	uint64_t reset_generation;
@@ -354,7 +371,11 @@ int switch_gpu_backing_cpu_release(struct switch_gpu_backing *backing, uint64_t 
 int switch_gpu_backing_cpu_acquire_owned(struct switch_gpu_backing *backing, uint64_t offset,
 					 uint64_t bytes, uint32_t access,
 					 struct switch_gpu_cpu_lease **lease);
+/* Refuses a snapshot lease (-22): those release with switch_gpu_backing_snapshot_release. */
 int switch_gpu_backing_cpu_release_owned(struct switch_gpu_cpu_lease **lease, int wrote);
+/* Releases the snapshot lease `lease` names if it still holds that generation, then clears it; -22 and nothing released
+ * for a stale copy. */
+int switch_gpu_backing_snapshot_release(struct switch_gpu_snapshot_lease *lease);
 /* Reserves full-allocation ownership for an engine conversion without waiting for already-published GPU users.
  * Only conversion transactions may discount this reservation; it never makes bytes directly CPU-accessible. */
 int switch_gpu_backing_conversion_reserve(struct switch_gpu_backing *backing, uint32_t access,
@@ -363,7 +384,7 @@ int switch_gpu_backing_conversion_reserve(struct switch_gpu_backing *backing, ui
  * the backing transaction; this lease cannot authorize a conversion write or direct CPU access to pending bytes. */
 int switch_gpu_backing_export_read(struct switch_gpu_backing *backing,
 				   struct switch_gpu_backing_token *producer,
-				   struct switch_gpu_cpu_lease **lease);
+				   struct switch_gpu_snapshot_lease *lease);
 /* A retained immutable physical view; a zero producer means current CPU-authored bytes, cleaned for engines. A surface
  * with writer promises pending (SwitchGpuWriterPromise.h) is snapshotted at once, behind a lease no admission of the
  * promised job waits for: the reader orders behind the promises on the GPU or does not show the frame from the CPU.
@@ -371,12 +392,12 @@ int switch_gpu_backing_export_read(struct switch_gpu_backing *backing,
  * is refused with why (WRITER_GONE, WRITER_FAILED, WRITE_REFUSED), and so is an export of it. */
 int switch_gpu_backing_snapshot_read(struct switch_gpu_backing *backing,
 				     struct switch_gpu_backing_token *producer,
-				     struct switch_gpu_cpu_lease **lease);
+				     struct switch_gpu_snapshot_lease *lease);
 /* The same with the pending promises as tokens the reader acquires on the GPU: their count (at most capacity), or an
  * error (-28: more are pending). */
 int switch_gpu_backing_snapshot_read_promises(struct switch_gpu_backing *backing,
 					      struct switch_gpu_backing_token *producer,
-					      struct switch_gpu_cpu_lease **lease,
+					      struct switch_gpu_snapshot_lease *lease,
 					      struct switch_gpu_backing_token *promises,
 					      uint32_t capacity);
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
@@ -409,12 +430,12 @@ int switch_gpu_backing_promised(struct switch_gpu_backing *backing);
  * dependencies of the engine reader (switch_gpu_backing_promise_dependencies). */
 int switch_gpu_backing_snapshot_read_wait(struct switch_gpu_backing *backing,
 					  struct switch_gpu_backing_token *producer,
-					  struct switch_gpu_cpu_lease **lease);
+					  struct switch_gpu_snapshot_lease *lease);
 /* The same for a CPU reader, which cannot acquire a writer promise: it also sleeps until the promised job is submitted
  * (or the promise is given back), then names that job as the producer. */
 int switch_gpu_backing_snapshot_read_cpu(struct switch_gpu_backing *backing,
 					 struct switch_gpu_backing_token *producer,
-					 struct switch_gpu_cpu_lease **lease);
+					 struct switch_gpu_snapshot_lease *lease);
 /* Consumes a full owned NO_CACHE lease into an ordinary CPU reservation without dropping ownership or its backing pin.
  * It waits for conversion and establishes CPU cache visibility; READ leases cannot become writable. */
 int switch_gpu_backing_cpu_transfer_owned(struct switch_gpu_backing *backing,

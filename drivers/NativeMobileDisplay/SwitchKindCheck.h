@@ -2,7 +2,8 @@
 // IOSurface and IOMemoryDescriptor checks for the swap path. A metaCast given a class name looks the class up on every
 // call: an OSSymbol pool lookup, then OSMetaClass::getMetaClassWithName's dictionary lookup under the kernel's global
 // class lock. IOMemoryDescriptor's metaclass is the kernel's; IOSurface's belongs to Apple's IOSurface kext, which never
-// unloads, so it is looked up once, the first time the class is registered, and kept.
+// unloads, so it is looked up on each call until the kext has registered it, then kept. A miss is never kept: the
+// object it was asked about cannot be an IOSurface, since an instance exists only after its class is registered.
 #pragma once
 #include <IOKit/IOMemoryDescriptor.h>
 #include <libkern/c++/OSSymbol.h>
