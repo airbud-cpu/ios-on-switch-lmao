@@ -188,7 +188,6 @@ host_test(
     srcs = [
         "switch_async_present_test.cpp",
         "//drivers/NativeMobileDisplay:SwitchAsyncPresent.h",
-        "//drivers/NativeMobileDisplay:SwitchRelbufInfo.h",
     ],
     data = [
         "//drivers/NativeMobileDisplay:SwitchAsyncPresentDisplay.h",
@@ -201,7 +200,6 @@ host_test(
     srcs = [
         "switch_async_present_test.cpp",
         "//drivers/NativeMobileDisplay:SwitchAsyncPresent.h",
-        "//drivers/NativeMobileDisplay:SwitchRelbufInfo.h",
     ],
     copts = ["-fsanitize=thread"],
     data = [

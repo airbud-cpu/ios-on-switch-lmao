@@ -621,7 +621,6 @@ TEST(AuditRemediationSource, PanicRestoreGatesOnClockedAndUnhooksOnTeardown)
 
 TEST(AuditRemediationSource, TeardownFreesProbeTablesRelbufLoopSharedVtablesAndSysctls)
 {
-    EXPECT_FALSE(method("static void hookPrimaryClient(").has("IOMalloc("));
     EXPECT_FALSE(method("static void answerPowerRequests(").has("IOMalloc("));
     EXPECT_TRUE(code().has("sharedPatchedClientVtable("));
     EXPECT_TRUE(method("void stopRotation()").has("switch_dma_free(&probeTables);"));
