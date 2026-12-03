@@ -75,18 +75,87 @@ class RingClocksTest(unittest.TestCase):
             0,
             [
                 ev(10, ktrace.CLOCK, (0, 1020000, 1785000)),
-                ev(12, ktrace.CLOCK, (3, 1, 0)),
+                ev(12, ktrace.CLOCK, (3, 14, 0)),
             ],
         )
         text = '\n'.join(ringclocks.lines(ring, self.HEAD, tick(0), tick(20)))
         self.assertIn('clocks at the window start: CPU 1785 MHz, GPU 768 MHz, memory 1600 MHz, SFI off', text)
-        self.assertIn('clock changes (ms before the trigger): CPU 1020 MHz -10.0, SFI on -8.0', text)
+        self.assertIn('clock changes (ms before the trigger): CPU 1020 MHz -10.0, SFI launch+touch -8.0', text)
 
     def test_a_window_after_the_changes_starts_where_they_left_it(self):
         ring = ktrace.Ring(0, [ev(10, ktrace.CLOCK, (0, 1020000, 1785000))])
         text = '\n'.join(ringclocks.lines(ring, self.HEAD, tick(15), tick(20)))
         self.assertIn('CPU 1020 MHz', text)
         self.assertIn('no change in the window', text)
+
+    def test_sfi_parks_are_counted_by_class_and_by_process(self):
+        threads = {7: (40, 'cloudd', ''), 8: (41, 'homed', ''), 9: (40, 'cloudd', '')}
+        ring = ktrace.Ring(
+            0,
+            [
+                ev(1, ktrace.SFI_DEFER, (7, 0x06), tid=7),
+                ev(2, ktrace.SFI_DEFER, (8, 0x09), tid=8),
+                ev(3, ktrace.SFI_DEFER, (9, 0x0B), tid=9),
+                ev(30, ktrace.SFI_DEFER, (7, 0x06), tid=7),
+            ],
+        )
+        self.assertEqual(
+            ringclocks.held_lines(ring, threads, {}, tick(0), tick(20)),
+            [
+                (
+                    'SFI parks in the window (a park lasts 10 ms for default, 13 for utility, 16 for background): '
+                    'default 2, utility 1; most parked: cloudd 2, homed 1'
+                ),
+                'SFI parked threads: cloudd[40] (7) default 1, homed[41] (8) utility 1, cloudd[40] (9) default 1',
+                'SFI parks of SpringBoard and backboardd: none',
+            ],
+        )
+        self.assertEqual(ringclocks.held_lines(ring, threads, {}, tick(40), tick(50)), [])
+
+    def test_a_park_of_the_render_server_is_named_with_its_thread(self):
+        threads = {7: (40, 'cloudd', ''), 600: (69, 'backboardd', 'attention')}
+        ring = ktrace.Ring(
+            0,
+            [
+                ev(1, ktrace.SFI_DEFER, (7, 0x09), tid=7),
+                ev(2, ktrace.SFI_DEFER, (600, 0x06), tid=600),
+                ev(12, ktrace.SFI_DEFER, (600, 0x06), tid=600),
+            ],
+        )
+        self.assertEqual(
+            ringclocks.held_lines(ring, threads, {}, tick(0), tick(20))[1:],
+            [
+                'SFI parked threads: backboardd[69] attention (600) default 2, cloudd[40] (7) utility 1',
+                (
+                    'SFI parks of SpringBoard and backboardd: backboardd[69] attention (600) default 2: '
+                    'the wait windows must never park these'
+                ),
+            ],
+        )
+
+    def test_parks_of_threads_the_stackshot_does_not_name_leave_the_shells_count_unknown(self):
+        ring = ktrace.Ring(0, [ev(1, ktrace.SFI_DEFER, (7, 0x06), tid=7), ev(2, ktrace.SFI_DEFER, (8, 0x09), tid=8)])
+        self.assertEqual(
+            ringclocks.held_lines(ring, {}, {}, tick(0), tick(20))[2],
+            'SFI parks of SpringBoard and backboardd: unknown: the stackshot names no process for 2 of the 2 parks',
+        )
+        self.assertEqual(
+            ringclocks.held_lines(ring, {7: (40, 'cloudd', '')}, {}, tick(0), tick(20))[2],
+            'SFI parks of SpringBoard and backboardd: unknown: the stackshot names no process for 1 of the 2 parks',
+        )
+
+    def test_an_older_kernels_on_is_not_read_as_the_boot_window(self):
+        ring = ktrace.Ring(0, [ev(12, ktrace.CLOCK, (3, 1, 0)), ev(14, ktrace.CLOCK, (3, 9, 0))])
+        text = '\n'.join(ringclocks.lines(ring, {}, tick(0), tick(20)))
+        self.assertIn('SFI on (old format: a kernel from before the wait windows) -8.0, SFI boot -6.0', text)
+
+    def test_a_hold_with_no_park_recorded_is_said(self):
+        ring = ktrace.Ring(0, [ev(5, ktrace.CLOCK, (3, 1, 0)), ev(15, ktrace.CLOCK, (3, 0, 1))])
+        said = ['SFI held for a wait window here and the ring has no park in it']
+        self.assertEqual(ringclocks.held_lines(ring, {}, {}, tick(0), tick(20)), said)
+        self.assertEqual(ringclocks.held_lines(ring, {}, {}, tick(8), tick(10)), said)
+        self.assertEqual(ringclocks.held_lines(ring, {}, {}, tick(16), tick(20)), [])
+        self.assertEqual(ringclocks.held_lines(ktrace.Ring(0, []), {}, {'sfi': '4'}, tick(0), tick(20)), said)
 
     def test_the_cpus_interaction_rung_reads_as_its_own_rate(self):
         ring = ktrace.Ring(0, [ev(10, ktrace.CLOCK, (0, 1963500, 1785000)), ev(12, ktrace.CLOCK, (1, 921600, 768000))])

@@ -20,10 +20,12 @@ py_library(
         "pacing.py",
         "perf.py",
         "recfile.py",
+        "relbuf.py",
         "report.py",
         "ringclocks.py",
         "ringframes.py",
         "session.py",
+        "shutdown.py",
         "signposts.py",
         "source.py",
         "symbols.py",
@@ -71,6 +73,18 @@ py_test(
         "dumps_test.py",
     ],
     main = "compositor_test.py",
+    deps = [":lib"],
+)
+
+py_test(
+    name = "relbuf_test",
+    size = "small",
+    srcs = [
+        "compositor_test.py",
+        "dumps_test.py",
+        "relbuf_test.py",
+    ],
+    main = "relbuf_test.py",
     deps = [":lib"],
 )
 

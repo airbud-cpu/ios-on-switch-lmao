@@ -19,9 +19,13 @@ import caspec  # noqa: E402
 import closure  # noqa: E402
 import deepcolour  # noqa: E402
 import make_pack  # noqa: E402
+import packfile  # noqa: E402
 
 CORPUS = os.path.join(HERE, '..', '..', 'precompile', 'corpus.log')
 CA_NAMES = os.path.join(HERE, '..', '..', 'precompile', 'ca-names', '24B119.txt')
+# The 224 pipelines Core Animation created on boot 5860740C (its NewRenderPipeline signposts, 2 Dec 2026)
+DRAWN = os.path.join(HERE, 'drawn-24B119.txt')
+QUARTZCORE, CA_TRANSFORM = 512, 1024  # runtime/pack.h PipelineQuartzCore, PipelineCaTransform
 
 
 class _LaunchSetBase(unittest.TestCase):
@@ -81,6 +85,48 @@ class LaunchSet24B119(_LaunchSetBase):
         self.assertGreater(len(promoted_closure), 20)
         promoted_blend = [line for line in by_tier['blend'] if ' tier=1 ' not in line]
         self.assertGreater(len(promoted_blend), 100)
+
+    def test_every_state_a_boot_drew_is_one_the_render_server_places_ahead(self):
+        """The render server places its launch-set states marked QuartzCore's before Core Animation asks for one.
+
+        One boot's creations are the fixture, not the selection: each has to be a launch-set state with that mark.
+        """
+        with open(DRAWN) as f:
+            drawn = f.read().split()
+        self.assertEqual(len(drawn), 224)
+        for name in drawn:
+            self.assertTrue(caset.makes(self.tables, name), name)
+            key = make_pack.state_key(caspec.state_line(self.tables, name))
+            self.assertIn(key, self.launch, name)
+            self.assertTrue(packfile.quartzcore_flags(key) & QUARTZCORE, name)
+
+    def test_every_launch_set_state_of_core_animation_is_marked_quartzcores(self):
+        marks = [packfile.quartzcore_flags(key) for key in self.launch]
+        self.assertTrue(all(m & QUARTZCORE for m in marks))
+        self.assertGreater(sum(1 for m in marks if m & CA_TRANSFORM), 1500)
+
+
+class OwnerMarks(unittest.TestCase):
+    """packfile.quartzcore_flags: whose library a record's state is of, read off its key."""
+
+    FIELDS = 'samples=1 topo=0 ds=0/0 c0=80:15:0:1:0:0:1:0:0'
+
+    def test_quartzcores_own_states_and_their_variants(self):
+        key = f'{self.FIELDS}  | v downsample_blur_vert_lph  | f downsample_4_frag_lph'
+        self.assertEqual(packfile.quartzcore_flags(key), QUARTZCORE)
+        self.assertEqual(packfile.quartzcore_flags(key + ' | tests=2'), QUARTZCORE)
+        transform = f'{self.FIELDS}  | v fixed_vert_l0h_spc  | f fixed_frag_lph'
+        self.assertEqual(packfile.quartzcore_flags(transform), QUARTZCORE | CA_TRANSFORM)
+        self.assertEqual(packfile.quartzcore_flags(transform + ' | xrs=1'), QUARTZCORE | CA_TRANSFORM)
+
+    def test_no_other_librarys(self):
+        key = f'{self.FIELDS}  | v fixed_vert_l0h_spc  | f fixed_frag_lph'
+        self.assertEqual(packfile.quartzcore_flags(f'{key}  | l RenderBox'), 0)
+        self.assertEqual(packfile.quartzcore_flags(f'{key} | air 0123456789abcdef 0123456789abcdef'), 0)
+        self.assertEqual(packfile.quartzcore_flags('k some_kernel'), 0)
+        own = next(iter(packfile.own_states()))
+        vertex, fragment = own.split(' | f ')
+        self.assertEqual(packfile.quartzcore_flags(f'{self.FIELDS}  | v {vertex}  | f {fragment}'), 0)
 
 
 class LaunchSet21H461(_LaunchSetBase):

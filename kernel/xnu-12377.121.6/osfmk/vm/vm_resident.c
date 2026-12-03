@@ -1405,6 +1405,13 @@ struct switch_contig64_ctx {
 
 static struct switch_contig64_ctx switch_contig64_ctxs[SWITCH_CONTIG64_CTX_SLOTS];
 
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_KPROF) && SWITCH_KPROF
+/* osfmk/kern/switch_kprof.c reports these: runs taken from the reserve and the pages of them an object got, grabs that
+ * found no run because the page-in began inside a block, runs split back into single pages, and runs re-formed. */
+uint64_t switch_contig64_pops, switch_contig64_pages_used, switch_contig64_midblock;
+uint64_t switch_contig64_splits, switch_contig64_coalesced;
+#endif
+
 static void switch_contig64_startup_init(uint32_t npages);
 static bool switch_contig64_startup_try_absorb(vm_page_t mem, ppnum_t pnum);
 static void switch_contig64_flush_startup_stage(void);
@@ -1510,6 +1517,7 @@ vm_page_free_queue_enter_list(vm_page_list_t list, vmp_release_options_t opts)
 			mem->vmp_realtime = false;
 			VM_COUNTER_DEC(&vm_page_realtime_count);
 		}
+		SWITCH_VM_PAGE_HOT_CLEAR(mem);
 
 #if XNU_VM_HAS_LOPAGE
 		if ((class == VM_MEMORY_CLASS_REGULAR ||
@@ -3372,6 +3380,7 @@ switch_contig64_try_coalesce_locked(vm_page_t mem, ppnum_t pnum)
 	}
 	vm_page_queue_enter(&switch_contig64_queue, m0, vmp_pageq);
 	switch_contig64_blocks++;
+	SWITCH_HINT_COUNT(switch_contig64_coalesced);
 	return true;
 }
 
@@ -3383,6 +3392,7 @@ switch_contig64_split_locked(unsigned int max_blocks)
 		vm_page_queue_remove_first(&switch_contig64_queue, m0, vmp_pageq);
 		VM_PAGE_ZERO_PAGEQ_ENTRY(m0);
 		switch_contig64_blocks--;
+		SWITCH_HINT_COUNT(switch_contig64_splits);
 		for (unsigned int k = 0; k < SWITCH_CONTIG64_PAGES; ++k) {
 			vm_page_t mk = m0 + k;
 			vm_page_free_queue_enter(VM_MEMORY_CLASS_REGULAR, mk, VM_PAGE_GET_PHYS_PAGE(mk));
@@ -3453,6 +3463,7 @@ switch_contig64_pop_block(vm_page_t out[SWITCH_CONTIG64_PAGES])
 	VM_PAGE_ZERO_PAGEQ_ENTRY(m0);
 	switch_contig64_blocks--;
 	vm_free_page_unlock();
+	SWITCH_HINT_COUNT(switch_contig64_pops);
 	for (unsigned int k = 0; k < SWITCH_CONTIG64_PAGES; ++k) {
 		out[k] = m0 + k;
 	}
@@ -3614,6 +3625,9 @@ switch_contig64_grab_for_thread(void)
 	if (ctx->has_block && ctx->block_id == bid) {
 		vm_page_t m = ctx->pages[slot];
 		ctx->pages[slot] = VM_PAGE_NULL;
+		if (m != VM_PAGE_NULL) {
+			SWITCH_HINT_COUNT(switch_contig64_pages_used);
+		}
 		return m;
 	}
 	if (ctx->has_block) {
@@ -3621,6 +3635,7 @@ switch_contig64_grab_for_thread(void)
 		ctx->has_block = 0;
 	}
 	if (slot != 0) {
+		SWITCH_HINT_COUNT(switch_contig64_midblock);
 		return VM_PAGE_NULL;
 	}
 	if (!switch_contig64_pop_block(ctx->pages)) {
@@ -3630,6 +3645,7 @@ switch_contig64_grab_for_thread(void)
 	ctx->has_block = 1;
 	vm_page_t m = ctx->pages[0];
 	ctx->pages[0] = VM_PAGE_NULL;
+	SWITCH_HINT_COUNT(switch_contig64_pages_used);
 	return m;
 }
 #else
@@ -5391,6 +5407,7 @@ reactivate_secluded_page:
 		/* it's been used but we do need to grab a page... */
 	}
 
+	SWITCH_VM_PAGE_HOT_CLEAR(mem);
 	vm_page_unlock_queues();
 
 	/* finish what vm_page_free() would have done... */
@@ -6318,6 +6335,7 @@ vm_page_free_prepare_queues(
 	if (__improbable(mem->vmp_switch_prefetched)) {
 		mem->vmp_switch_prefetched = FALSE;
 	}
+	SWITCH_VM_PAGE_HOT_CLEAR(mem);
 
 	if (VM_PAGE_WIRED(mem)) {
 		assert(mem->vmp_wire_count > 0);
@@ -8182,6 +8200,8 @@ vm_page_relocate(
 		m1->vmp_realtime = false;
 		m2->vmp_switch_prefetched = m1->vmp_switch_prefetched;
 		m1->vmp_switch_prefetched = FALSE;
+		m2->vmp_switch_hot = m1->vmp_switch_hot;
+		m1->vmp_switch_hot = FALSE;
 
 		/*
 		 * If m1 had really been reusable,
@@ -9186,6 +9206,9 @@ vm_page_do_delayed_work(
 			} else if (dwp->dw_mask & DW_vm_page_speculate) {
 				if (__improbable(dwp->dw_mask & DW_vm_page_switch_prefetched)) {
 					m->vmp_switch_prefetched = TRUE;
+					if (switch_vm_resident_replay_marks() && !VM_PAGE_OBJECT(m)->internal) {
+						SWITCH_VM_PAGE_HOT_SET_LOCKED(m);
+					}
 				}
 				vm_page_speculate(m, TRUE);
 			} else if (dwp->dw_mask & DW_enqueue_cleaned) {

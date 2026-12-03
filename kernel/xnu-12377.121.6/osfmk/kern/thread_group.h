@@ -142,6 +142,7 @@ void            thread_group_release_live(struct thread_group *tg);
 void            thread_group_deallocate_safe(struct thread_group *tg);
 struct thread_group *thread_group_get(thread_t t);
 struct thread_group *thread_group_get_home_group(thread_t t);
+void            switch_thread_group_waited(thread_t thread, bool *shell, bool *adopted);
 void            thread_group_set_bank(thread_t t, struct thread_group *tg);
 uint64_t        thread_group_get_id(struct thread_group *tg);
 uint32_t        thread_group_count(void);

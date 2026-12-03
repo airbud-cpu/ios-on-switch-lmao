@@ -9,8 +9,25 @@ import unittest
 import zlib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest import mock
 
-from tools.perf import cpu, dumps, gpu, ips, pacing, perf, recfile, report, session, source, symbols, vm, windows, work
+from tools.perf import (
+    cpu,
+    dumps,
+    gpu,
+    ips,
+    pacing,
+    perf,
+    recfile,
+    report,
+    session,
+    shutdown,
+    source,
+    symbols,
+    vm,
+    windows,
+    work,
+)
 from tools.perf.source import TICK_HZ, Rec
 
 T0 = datetime(2026, 11, 23, 0, 13, 20, tzinfo=UTC)
@@ -564,6 +581,64 @@ class PullTest(unittest.TestCase):
         cmds = perf.pull_commands(perf.Path('/s'), 'abc', 600)
         self.assertEqual(cmds[0], ['idevicesyslog', '-u', 'abc', 'archive', '/s/archive.tar', '--age-limit', '600'])
         self.assertEqual(cmds[1], ['idevicecrashreport', '-u', 'abc', '-k', '-e', '/s/crash'])
+
+
+class ShutdownTest(unittest.TestCase):
+    def run_it(self, asked: int, leaves: bool) -> tuple[int, list]:
+        events = []
+
+        class Stream:
+            def __init__(self, cmd: list[str], **_: object) -> None:
+                events.append(('stream opened', cmd))
+
+            def __enter__(self) -> 'Stream':
+                return self
+
+            def __exit__(self, *_: object) -> None:
+                events.append(('stream closed',))
+
+            def wait(self, timeout: int) -> int:
+                events.append(('waited', timeout))
+                if not leaves:
+                    raise shutdown.subprocess.TimeoutExpired('idevicesyslog', timeout)
+                return 0
+
+            def kill(self) -> None:
+                events.append(('stream killed',))
+
+        def ask(cmd: list[str], **_: object) -> object:
+            events.append(('asked', cmd))
+            return mock.Mock(returncode=asked, stderr='no device', stdout='')
+
+        with (
+            mock.patch.object(shutdown.shutil, 'which', return_value='/usr/bin/true'),
+            mock.patch.object(shutdown.subprocess, 'Popen', Stream),
+            mock.patch.object(shutdown.subprocess, 'run', side_effect=ask),
+        ):
+            return shutdown.shut_down('abc'), events
+
+    def test_the_request_goes_through_the_diagnostics_relay_and_the_wait_ends_when_usb_does(self):
+        watch, ask = shutdown.commands('abc')
+        self.assertEqual(ask, ['idevicediagnostics', '-u', 'abc', 'shutdown'])
+        self.assertEqual(watch[:4], ['idevicesyslog', '-u', 'abc', '--exit'])
+        self.assertEqual(shutdown.commands(None)[1], ['idevicediagnostics', 'shutdown'])
+
+    def test_the_stream_is_open_before_the_request_and_a_device_that_leaves_is_success(self):
+        status, events = self.run_it(asked=0, leaves=True)
+        self.assertEqual(status, 0)
+        self.assertEqual([e[0] for e in events], ['stream opened', 'asked', 'waited', 'stream closed'])
+        self.assertEqual(events[2], ('waited', shutdown.WAIT_S))
+
+    def test_a_refused_request_or_a_device_that_stays_is_a_failure(self):
+        status, events = self.run_it(asked=255, leaves=True)
+        self.assertEqual(status, 255)
+        self.assertNotIn('waited', [e[0] for e in events])
+        status, events = self.run_it(asked=0, leaves=False)
+        self.assertEqual(status, 1)
+        self.assertIn('stream killed', [e[0] for e in events])
+
+    def test_a_pull_ends_with_the_shutdown_hint(self):
+        self.assertIn('bazel run //tools/perf -- shutdown', shutdown.HINT)
 
 
 class ArchiveRootTest(unittest.TestCase):

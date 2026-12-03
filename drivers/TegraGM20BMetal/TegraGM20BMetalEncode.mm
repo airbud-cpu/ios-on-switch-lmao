@@ -534,13 +534,14 @@ bool SwitchMetalRangeEncode::borderHeaders(size_t from, size_t to)
 
 // An event between two encoders the range goes on across: a wait for a value its event holds, or a signal released into
 // its event's word where it stands. From the commit on the range holds no other (gm20bFoldReachedWaits, inlineSignals);
-// ahead of it the worker judges each as the commit's turn will, and a range the commit ends before where the worker
-// reached is given back (gm20bPipelineTake). Ahead, the commit's list of inlined signals is the committing thread's.
+// ahead of it the worker judges the run of events the event stands in as the commit's turn will
+// (gm20bEventsCrossAhead), and a range the commit ends before where the worker reached is given back
+// (gm20bPipelineTake). Ahead, the commit's list of inlined signals is the committing thread's.
 bool SwitchMetalRangeEncode::crossesEvent(size_t at, Op op) const
 {
-    if (op == OpWaitEvent)
-        return !ahead_ || gm20bWaitReached(cb_, at);
-    return ahead_ ? gm20bSignalInlinesAhead(cb_, at, ended_) : isInlineSignal(cb_, at);
+    if (ahead_)
+        return gm20bEventsCrossAhead(cb_, at, ended_);
+    return op == OpWaitEvent || isInlineSignal(cb_, at);
 }
 
 // What an encode ahead cannot take from [from, until): work it is not built for, or what only the commit makes final;
@@ -730,7 +731,7 @@ bool SwitchMetalRangeEncode::resume(size_t to, const char **why)
     why_ = why;
     to_ = to;
     ahead_ = false;
-    sampledShadows_ = cb_->_sampledShadows;
+    sampledShadows_ = bool(cb_->_sampledShadows);
     standIns_ = cb_->_standIns || !cb_->_xrStandIns.empty();
     if (!producersOrdered())
         return false;

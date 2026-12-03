@@ -268,8 +268,11 @@ bool SwitchMetalRangeEncode::command(size_t at, const SwitchMetalPlanOperation &
                               p, a, w);
         return fail(p, w, a);
     };
+    // The predication records are the recording thread's until the commit (`own`), and what is encoded ahead of a
+    // command buffer that records one is thrown away (its record vetoes the encode ahead whole)
     if (at == from_)  // a range begun inside a compute encoder (open) is inside that encoder's unit
-        unitWithheld_ = computeUnit_ && cb->_predicates.recorded() && gm20bComputeUnitWithheld(cb, at, serialCompute_);
+        unitWithheld_ =
+            computeUnit_ && own && cb->_predicates.recorded() && gm20bComputeUnitWithheld(cb, at, serialCompute_);
     if ((c.op == OpRender && !gm20bContinuesPass(cb, at)) || c.op == OpCompute || c.op == OpBlit) {
         encoder_ = at;
 #if SWITCH_METAL_DIAGNOSTICS
@@ -377,7 +380,7 @@ bool SwitchMetalRangeEncode::command(size_t at, const SwitchMetalPlanOperation &
         if (!computeUnit_ || serialCompute_ != (c.a == MTLDispatchTypeSerial)) {
             rc->endPredicationUnit();
             unitWithheld_ =
-                cb->_predicates.recorded() && gm20bComputeUnitWithheld(cb, at, c.a == MTLDispatchTypeSerial);
+                own && cb->_predicates.recorded() && gm20bComputeUnitWithheld(cb, at, c.a == MTLDispatchTypeSerial);
         }
         computeUnit_ = true;
         beginKernelShadows(at);
@@ -395,9 +398,11 @@ bool SwitchMetalRangeEncode::command(size_t at, const SwitchMetalPlanOperation &
         rc->endPredicationUnit();
         be_ = rc->blit();
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
-        for (const auto &o : cb->_probeOps)
-            if (o.at == at)
-                be_->probe(o.op, o.read ? &o.read->_raw : nullptr, o.written->_raw);
+        // the recording thread's until the commit, and a probe vetoes the encode ahead whole (VetoProbes)
+        if (own)
+            for (const auto &o : cb->_probeOps)
+                if (o.at == at)
+                    be_->probe(o.op, o.read ? &o.read->_raw : nullptr, o.written->_raw);
 #endif
         counters_->started(at, *be_);
         break;

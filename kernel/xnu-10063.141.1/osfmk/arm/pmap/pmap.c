@@ -3463,6 +3463,13 @@ pmap_reference(
 static uint64_t switch_hint_managed_bitmap[SWITCH_HINT_BITMAP_WORDS];
 static bool switch_hint_managed_overflow = false;
 
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_KPROF) && SWITCH_KPROF
+/* osfmk/kern/switch_kprof.c reports these: blocks folded, entered hinted, unfolded, and the unfolds reference or
+ * modify tracking caused; context switches that flushed the core's TLB for a different shared region. */
+uint64_t switch_hint_promoted, switch_hint_installed, switch_hint_unfolded, switch_hint_unfolded_aged;
+uint64_t switch_hint_region_flushes;
+#endif
+
 static inline uint64_t
 switch_hint_managed_blk_index(pmap_paddr_t pa)
 {
@@ -3596,6 +3603,9 @@ switch_pmap_hint_unfold_locked(pmap_t pmap, pt_entry_t *pte_p, vm_map_address_t 
 	bool unfolded = switch_pmap_hint_unfold_block(
 		(uint64_t *)block, block_va, &switch_pmap_hint_bbm_ops, &ctx);
 	switch_pmap_hint_unlock_block_pvs(pais, n);
+	if (unfolded) {
+		SWITCH_HINT_COUNT(switch_hint_unfolded);
+	}
 	return unfolded;
 }
 
@@ -3619,6 +3629,9 @@ switch_pmap_hint_promote_locked(pmap_t pmap, pt_entry_t *block, vm_map_address_t
 		}
 	}
 	switch_pmap_hint_unlock_block_pvs(pais, n);
+	if (promoted) {
+		SWITCH_HINT_COUNT(switch_hint_promoted);
+	}
 	return promoted;
 }
 
@@ -3820,7 +3833,10 @@ switch_pmap_pv_unfold_hints_ex(
 		}
 		if (pmap_try_lock(found_pmap, PMAP_LOCK_EXCLUSIVE)) {
 			pvh_unlock(pai);
-			switch_pmap_hint_unfold_locked(found_pmap, found_ptep, found_va);
+			if (switch_pmap_hint_unfold_locked(found_pmap, found_ptep, found_va) &&
+			    mode >= SWITCH_PV_UNFOLD_FF_CLEAR_REF) {
+				SWITCH_HINT_COUNT(switch_hint_unfolded_aged);
+			}
 			pmap_unlock(found_pmap, PMAP_LOCK_EXCLUSIVE);
 			pvh_lock(pai);
 			backoff = 1u;
@@ -5193,6 +5209,7 @@ pmap_switch_internal(
 	 * and will not be protected by the ASID.  It should also be cheaper to flush the
 	 * entire local TLB rather than to do a broadcast MMU flush by VA region. */
 	if (__improbable(do_shared_region_flush)) {
+		SWITCH_HINT_COUNT(switch_hint_region_flushes);
 #if __ARM_RANGE_TLBI__
 		uint64_t page_shift_prev = pt_attr_leaf_shift(last_nested_pmap_attr);
 		vm_map_offset_t npages_prev = last_nested_region_size >> page_shift_prev;
@@ -6744,17 +6761,13 @@ switch_pmap_enter_unmanaged_hint64(
 		pmap_unlock(pmap, PMAP_LOCK_EXCLUSIVE);
 		return KERN_FAILURE;
 	}
-	for (uint32_t i = 0; i < SWITCH_PMAP_HINT_HW_PTES; ++i) {
-		if (os_atomic_load(&pte_p[i], relaxed) != ARM_PTE_EMPTY) {
-			pmap_unlock(pmap, PMAP_LOCK_EXCLUSIVE);
-			return KERN_FAILURE;
-		}
+	switch_pmap_hint_bbm_ctx_t bbm_ctx = { .pmap = pmap };
+	if (!switch_pmap_hint_install_block((uint64_t *)pte_p, va, base_pte, &switch_pmap_hint_bbm_ops, &bbm_ctx)) {
+		pmap_unlock(pmap, PMAP_LOCK_EXCLUSIVE);
+		return KERN_FAILURE;
 	}
-	for (uint32_t i = 0; i < SWITCH_PMAP_HINT_HW_PTES; ++i) {
-		os_atomic_store(&pte_p[i], base_pte + ((pt_entry_t)i << SWITCH_PMAP_HINT_HW_SHIFT), relaxed);
-	}
-	FLUSH_PTE();
 	__builtin_arm_isb(ISB_SY);
+	SWITCH_HINT_COUNT(switch_hint_installed);
 
 	ptd_info_t *ptd_info = ptep_get_info(pte_p);
 	OSAddAtomic16((SInt16)vm_pages, (volatile int16_t *)&ptd_info->refcnt);
@@ -9365,6 +9378,7 @@ arm_fast_fault_internal(
 			pvh_lock(pai);
 			switch_pmap_pv_unfold_hints(pai);
 			pvh_unlock(pai);
+			SWITCH_HINT_COUNT(switch_hint_unfolded_aged);
 			return KERN_ABORTED;
 		}
 #endif
@@ -9434,6 +9448,7 @@ arm_fast_fault_internal(
 			pvh_lock(pai);
 			switch_pmap_pv_unfold_hints(pai);
 			pvh_unlock(pai);
+			SWITCH_HINT_COUNT(switch_hint_unfolded_aged);
 			return KERN_ABORTED;
 		}
 #endif

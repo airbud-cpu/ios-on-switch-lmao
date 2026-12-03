@@ -29,6 +29,7 @@ struct Features {
     bool wait = false;       // a wait between two elements for a shared event value reached before the frame
     bool waitFirst = false;  // such a wait before the frame's first encoder
     bool waitEach = false;   // and one before every element
+    bool border = false;     // a pass samples through a sampler of an opaque border
     // Core Animation's compute paths over imageblocks (24B119 compute_blur_surface, create_variable_blur_mip_surface):
     bool compute = false;       // one compute encoder of three dispatches between two elements
     bool computeChain = false;  // every element's downsamples and blurs are one compute encoder's dispatches
@@ -37,15 +38,13 @@ struct Features {
 struct Opened {
     id<MTLDevice> device;
     id<MTLRenderPipelineState> state;
-    id<MTLSamplerState> sampler;
+    id<MTLSamplerState> sampler, bordered;
     id<MTLComputePipelineState> kernel;
 };
 
 // The threads a threadgroup and the imageblock Core Animation's blur chain dispatches with
 constexpr uint32_t kBlock = 32;
 
-// The process's render server device over a pack whose state samples fragment texture 0 and that holds BGR10_XR's
-// conversion state, so a texture of that format gets its stand-in
 // A compute state of the blur kernel, each call's its own: a state learns the kernel of each shape it is dispatched in
 inline id<MTLComputePipelineState> blurState(id<MTLDevice> device)
 {
@@ -62,6 +61,8 @@ inline id<MTLComputePipelineState> blurState(id<MTLDevice> device)
                                                    error:&error];
 }
 
+// The process's render server device over a pack whose state samples fragment texture 0, that holds BGR10_XR's
+// conversion state, so a texture of that format gets its stand-in, and that holds the blur kernel
 inline const Opened &opened()
 {
     static const Opened made = [] {
@@ -84,8 +85,11 @@ inline const Opened &opened()
         id<MTLRenderPipelineState> state =
             [device newRenderPipelineStateWithDescriptor:harness::descriptor(library, MTLPixelFormatBGRA8Unorm)
                                                    error:&error];
+        MTLSamplerDescriptor *border = [MTLSamplerDescriptor new];
+        border.sAddressMode = border.tAddressMode = MTLSamplerAddressModeClampToBorderColor;
+        border.borderColor = MTLSamplerBorderColorOpaqueWhite;
         return Opened{device, state, [device newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]],
-                      blurState(device)};
+                      [device newSamplerStateWithDescriptor:border], blurState(device)};
     }();
     return made;
 }
@@ -162,10 +166,10 @@ inline Scene scene()
     return s;
 }
 
-// One pass into `target` (cleared, or loaded) of `draws` quads sampling `source` (nil: none), each by setBytes under a
-// scissor of its own, as Core Animation records them
+// One pass into `target` (cleared, or loaded) of `draws` quads sampling `source` (nil: none) through `sampler` (nil:
+// the plain one), each by setBytes under a scissor of its own, as Core Animation records them
 inline void pass(id<MTLCommandBuffer> cb, id<MTLTexture> target, bool clear, id<MTLTexture> source, int draws,
-                 uint32_t frame)
+                 uint32_t frame, id<MTLSamplerState> sampler = nil)
 {
     MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
     d.colorAttachments[0].texture = target;
@@ -175,7 +179,7 @@ inline void pass(id<MTLCommandBuffer> cb, id<MTLTexture> target, bool clear, id<
     [e setRenderPipelineState:opened().state];
     if (source) {
         [e setFragmentTexture:source atIndex:0];
-        [e setFragmentSamplerState:opened().sampler atIndex:0];
+        [e setFragmentSamplerState:sampler ?: opened().sampler atIndex:0];
     }
     for (int i = 0; i < draws; i++) {
         const float x = float((i * 37 + frame) % 97) / 97.0f - 0.5f, y = float(i * 13 % 89) / 89.0f;
@@ -235,6 +239,10 @@ inline void midway(id<MTLCommandBuffer> cb, Scene &s, const Features &features, 
         pass(cb, dest, false, s.xr, 1, frame);
         ended();
     }
+    if (features.border) {
+        pass(cb, dest, false, s.levels[0], 1, frame, opened().bordered);
+        ended();
+    }
     if (features.xrWritten) {
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
         [blit copyFromTexture:s.xrSource toTexture:s.xrCopy];
@@ -246,8 +254,8 @@ inline void midway(id<MTLCommandBuffer> cb, Scene &s, const Features &features, 
 }
 
 // Frame `frame` of `features` recorded on `cb`; `paced` runs after each encoder ends. Its encoders: two of the scene,
-// seven an element (three with computeChain: the copy, the compute encoder, the composite), one for each of mips, xr
-// and compute, two for xrWritten, then two over the scene and the framebuffer's.
+// seven an element (three with computeChain: the copy, the compute encoder, the composite), one for each of mips, xr,
+// border and compute, two for xrWritten, then two over the scene and the framebuffer's.
 // What a feature adds beside the elements comes halfway through them, so what it stops shows in the count.
 inline void record(id<MTLCommandBuffer> cb, Scene &s, const Features &features, uint32_t frame, void (^paced)(void))
 {

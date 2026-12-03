@@ -274,6 +274,70 @@ static uint32_t privateCompressedKindFromShape(const gm20b::shapes::TextureShape
     return gm20b::privateCompressedKind(facts);
 }
 
+namespace {
+
+// What a private heap's compressed texture of a shape is made with: each answer is the shape's and the kind probe's
+// alone, so a thread keeps those of the shapes it asked last and a texture of one skips its layout and the rules that
+// could refuse it
+struct HeapRecipe {
+    gm20b::shapes::TextureShape shape;
+    gm20b::TextureAsk ask;
+    uint64_t bytes = 0;
+    uint32_t kind = 0;  // its compressed kind; 0: not a texture the heap makes compressed
+    bool made = false;
+    bool probed = false;  // kindProbe() as the recipe found it
+};
+
+// comp.h probeMs4Cbr, the one runtime switch privateCompressedKind reads
+bool kindProbe()
+{
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+    return gm20b::probeMs4Cbr.load(std::memory_order_relaxed);
+#else
+    return false;
+#endif
+}
+
+constexpr size_t kHeapRecipes = 8;
+
+struct HeapRecipes {
+    HeapRecipe kept[kHeapRecipes];
+    size_t next = 0;
+};
+
+bool sameShape(const gm20b::shapes::TextureShape &a, const gm20b::shapes::TextureShape &b)
+{
+    return a.width == b.width && a.height == b.height && a.format == b.format && a.type == b.type &&
+           a.storage == b.storage && a.usage == b.usage && a.depth == b.depth && a.levels == b.levels &&
+           a.samples == b.samples && a.array == b.array && a.rotation == b.rotation;
+}
+
+const HeapRecipe &heapRecipe(const gm20b::shapes::TextureShape &shape)
+{
+    static thread_local HeapRecipes recipes;
+    const bool probed = kindProbe();
+    for (const HeapRecipe &r : recipes.kept)
+        if (r.made && r.probed == probed && sameShape(r.shape, shape))
+            return r;
+    HeapRecipe &r = recipes.kept[recipes.next++ % kHeapRecipes];
+    r = {};
+    r.shape = shape;
+    r.made = true;
+    r.probed = probed;
+    uint64_t align = 0;
+    if (!textureAskFromShape(shape, true, r.ask, true, &r.bytes, &align) || !r.bytes || r.ask.standIn ||
+        gm20b::decodedFormat(shape.format) || shape.format == uint32_t(MTLPixelFormatX32_Stencil8))
+        return r;
+    gm20b::shapes::TextureShape own = shape;
+    own.ownMemory = true;
+    if (!gm20b::shapes::metalRefusal(own) && !gm20b::shapes::identityRefusal(own, gm20b::answers::kThisKind) &&
+        !gm20b::shapes::hardwareRefusal(own))
+        r.kind = privateCompressedKindFromShape(shape);
+    return r;
+}
+
+}  // namespace
+
 static MTLSizeAndAlign heapTextureSizeAndAlignFromShape(gm20b::shapes::TextureShape s)
 {
     if (s.storage == uint32_t(MTLStorageModeMemoryless)) {
@@ -455,40 +519,31 @@ void gm20bHeapForget(SwitchMetalHeap *heap, uint64_t va)
     if (_descriptor.type == MTLHeapTypePlacement)
         return nil;
     const gm20b::shapes::TextureShape shape = textureShape(d);
+    const bool privateArena = _arena && _descriptor.storageMode == MTLStorageModePrivate;
+    if (const HeapRecipe *r = privateArena ? &heapRecipe(shape) : nullptr;
+        r && r->kind && matchingOptions(self, d.resourceOptions)) {
+        if (![self gm20bTake:r->bytes])
+            return nil;
+        SwitchMetalTexture *t = [SwitchMetalTexture new];
+        t->_device = _device;
+        t->_descriptor = [d copy];
+        t->_kind = SwitchMetalTexturePool;
+        if (gRM->raw->createHeapCompressedTexture(r->ask, r->kind, t->_raw)) {
+            t->_gm20bOk = true;
+            t->_heap = self;
+            t->_heapBytes = r->bytes;
+            const gm20b::Texture::StorageRange storage = t->_raw.storageRange();
+            gm20bHeapHold(self,
+                          {storage.bytes ? storage.va : t->_raw.va, storage.bytes ? storage.bytes : 1, false, false});
+            return swizzled((id<MTLTexture>)t, d.swizzle);
+        }
+        _used.fetch_sub(r->bytes, std::memory_order_relaxed);
+        return makeArenaTexture(self, d, r->ask);
+    }
     bool blockLinear = false;
     gm20b::TextureAsk ask;
-    uint64_t bytes = 0, align = 0;
-    if (_arena && arenaKind(_descriptor.storageMode, blockLinear) &&
-        textureAskFromShape(shape, blockLinear, ask, true, &bytes, &align)) {
-        if (blockLinear && matchingOptions(self, d.resourceOptions) && !gm20b::decodedFormat(shape.format) &&
-            shape.format != uint32_t(MTLPixelFormatX32_Stencil8) && !ask.standIn) {
-            if (const uint32_t compKind = privateCompressedKindFromShape(shape)) {
-                gm20b::shapes::TextureShape own = shape;
-                own.ownMemory = true;
-                if (bytes && !gm20b::shapes::metalRefusal(own) &&
-                    !gm20b::shapes::identityRefusal(own, gm20b::answers::kThisKind) &&
-                    !gm20b::shapes::hardwareRefusal(own)) {
-                    if (![self gm20bTake:bytes])
-                        return nil;
-                    SwitchMetalTexture *t = [SwitchMetalTexture new];
-                    t->_device = _device;
-                    t->_descriptor = [d copy];
-                    t->_kind = SwitchMetalTexturePool;
-                    if (gRM->raw->createHeapCompressedTexture(ask, compKind, t->_raw)) {
-                        t->_gm20bOk = true;
-                        t->_heap = self;
-                        t->_heapBytes = bytes;
-                        const gm20b::Texture::StorageRange storage = t->_raw.storageRange();
-                        gm20bHeapHold(self, {storage.bytes ? storage.va : t->_raw.va, storage.bytes ? storage.bytes : 1,
-                                             false, false});
-                        return swizzled((id<MTLTexture>)t, d.swizzle);
-                    }
-                    _used.fetch_sub(bytes, std::memory_order_relaxed);
-                }
-            }
-        }
+    if (_arena && arenaKind(_descriptor.storageMode, blockLinear) && textureAskFromShape(shape, blockLinear, ask, true))
         return makeArenaTexture(self, d, ask);
-    }
     const MTLSizeAndAlign need = heapTextureSizeAndAlignFromShape(shape);
     if (![self gm20bTake:need.size])
         return nil;

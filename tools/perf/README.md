@@ -111,9 +111,25 @@ A dossier also lists the frames swapped around the trigger. Each frame has the c
 and end on the GPU), then its vsync, present, the present's completion, flip, latch and the time it went on screen, and
 its render passes when the archive holds Apple's FrameUpdate signpost for that swap. GPU times come from the GPU's own
 stamps, placed on the CPU clock by the interrupt pass that saw each job end. The dossier also gives the CPU, GPU and
-memory clocks and whether interactive SFI was on at the window's start, and every change inside the window. A recorder
-kernel writes the timeline's tracepoints and stamps each job's start and end for this; the render thread pays one
-tracepoint per GPU submission and one per swap.
+memory clocks and the wait windows SFI held for (boot, launch, touch): their state at the window's start and every
+change inside it. It counts how often SFI parked a thread in the window, by class and by process, names the threads
+parked most with their ids, and says whether SpringBoard or backboardd was ever parked. A recorder kernel writes the
+timeline's tracepoints and stamps each job's start and end for this; the render thread pays one tracepoint per GPU
+submission and one per swap.
+
+On iOS 27 a dossier also says whether release-buffer notifications reach Core Animation, and when its vsync callback
+ran against its vsync time T. A display that publishes `SupportRelbufInfoCb` makes Core Animation's timer fire 500 us
+before T. The render thread then goes ahead at once if it has already heard a notification whose time is less than
+750 us before T, and otherwise waits until T or the next notification. The dossier counts the notifications the
+display sent and those the family failed to send, the ones Core Animation's callback heard, and its vsync callbacks,
+and gives how long each send took. It gives how long the render thread waited before each frame and whether the newest
+notification it had heard was fresh. When delivery works, sent, heard and vsync callbacks come out about equal, none
+fail, the render thread hardly waits, and the callback runs before T. A display that does not publish the key, as a
+J181 does not, reads "not offered": nothing is sent and the callback runs just after T.
+
+The report's Release-buffer info section reads the archive: the display's first send (debug kernels) and every
+"dropped release buffer info" line the family logged, with the most in one second. A drop every frame means the family
+is logging on the hot path.
 
 ## A session
 

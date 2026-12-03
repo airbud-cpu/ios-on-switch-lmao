@@ -265,7 +265,7 @@ bool admitComputeDispatch(SwitchMetalCommandBuffer *cb, size_t at,
             // that a write since reached (kernel_shadow.h KernelUse::derived)
             if (standIn) {
                 shadowSlots |= 1u << slot;
-                cb->_standIns = true;
+                cb->_standIns.raise();
                 if (t->_raw.xrPlanes)
                     cb->_xrStandIns.insert(t);
             }

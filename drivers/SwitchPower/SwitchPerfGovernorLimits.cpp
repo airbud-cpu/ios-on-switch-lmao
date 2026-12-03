@@ -24,7 +24,7 @@ constexpr uint64_t kBootFallbackUs = switchperf::kBootFallbackSeconds * 1000000U
 constexpr uint32_t kLpmCpuMaxKhz = 1224000u;
 
 uint32_t gFloorMv, gCapMv;  // the DFLL's thermal floor and cap last given to limits() (0: none)
-bool gCapped;               // one of L4T's DFLL cap trips in force
+bool gRungThermal;          // SwitchThermal's rung gate (SwitchThermalRungGate.h) open
 uint32_t gCltm = 0x10000u;  // thermalmonitord's CPU ceiling, a 16.16 share of the top clock (atomic: set before start)
 uint32_t gBudgetKhz;        // unified sustained thermal budget ceiling in kHz (0: none)
 bool gClipNoted;            // a thermal limit clipped the boot window: one line
@@ -70,7 +70,7 @@ Clip publishLimits(uint64_t now)
             hi = budgetIdx;
     }
     const bool rungOpen =
-        in.rung != top && hi == top && !gCapped && !lpm && share >= 0x10000u && budgetKhz >= in.khz[top];
+        in.rung != top && hi == top && gRungThermal && !lpm && share >= 0x10000u && budgetKhz >= in.khz[top];
     Clip clip = {};
     if (hi < top && now < __atomic_load_n(&switchperf::gBootUntil, __ATOMIC_RELAXED) && !gClipNoted) {
         gClipNoted = true;
@@ -121,7 +121,7 @@ void switchperf::startLimits(IOLock *lock, uint64_t now)
     __atomic_store_n(&gThreadLock, lock, __ATOMIC_SEQ_CST);
     IOLockLock(lock);
     gFloorMv = gCapMv = 0;
-    gCapped = true;  // until SwitchThermal's first limits(): the rung stays closed while the cap trip is unknown
+    gRungThermal = false;  // until SwitchThermal's first limits(): closed while its temperatures are unknown
     // The boot window, once per boot: up to System Boot Complete, at most to kBootFallbackUs of uptime.
     __atomic_store_n(&gBootUntil, __atomic_load_n(&gBootDone, __ATOMIC_SEQ_CST) ? 0 : absUs(kBootFallbackUs),
                      __ATOMIC_RELAXED);
@@ -147,7 +147,7 @@ bool switchperf::closeBootWindow(uint64_t now)
     return false;
 }
 
-void switchperf::limits(unsigned floorMv, unsigned capMv, bool capped)
+void switchperf::limits(unsigned floorMv, unsigned capMv, bool rungThermal)
 {
     if (!running())
         return;
@@ -155,7 +155,7 @@ void switchperf::limits(unsigned floorMv, unsigned capMv, bool capped)
     IOLockLock(gThreadLock);
     gFloorMv = floorMv;
     gCapMv = capMv;
-    gCapped = capped;
+    gRungThermal = rungThermal;
     const Clip clip = publishLimits(now);
     IOLockUnlock(gThreadLock);
     wakeIfMoved(now);

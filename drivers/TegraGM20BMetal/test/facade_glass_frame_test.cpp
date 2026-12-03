@@ -6,6 +6,7 @@
 // rows wait for the worker before the commit, so what they report is the code's and not the host's speed; paced rows
 // record a pass every 120 us as Core Animation does and are printed only. The table goes to glass_frame.txt.
 #include "glass_frame.h"
+#include "kernel_event_signals.h"
 #include "../TegraGM20BMetalInternal.h"
 #include "../frame_cpu_counts.h"
 
@@ -21,6 +22,15 @@
 #include <thread>
 #include <vector>
 
+// Predication, as MPSGraph encodes control flow with it
+@protocol GlassPredicatedEncoder
+- (void)encodeStartIf:(id<MTLBuffer>)buffer
+               offset:(NSUInteger)offset
+           comparison:(NSUInteger)comparison
+       referenceValue:(uint32_t)reference;
+- (BOOL)encodeEndIf;
+@end
+
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -29,24 +39,39 @@ using glass_frame::Features;
 constexpr int kFrames = 8, kWarm = 3;
 constexpr auto kPace = std::chrono::microseconds(120);
 
-std::atomic<pthread_t> gCommitter{nullptr}, gWorker{nullptr};
-std::atomic<uint64_t> gCommitterCalls{0}, gWorkerCalls{0}, gOtherCalls{0};
+std::atomic<pthread_t> gCommitter{nullptr};
+std::atomic<uint64_t> gCommitterCalls{0}, gOtherCalls{0}, gOtherPromiseCalls{0}, gEventCalls{0};
 
-// kernel_model::arriving: every call into the kernel, by the thread that made it: the committing thread, the submit
-// worker (the thread that promises and submits), or another (a new queue's first memory is made on one of the device's
-// own threads, in whichever frame that thread gets to it)
+// kernel_model::arriving: the promise and job calls into the kernel, by whether the committing thread made them. A
+// call of any other method (memory, a channel) is a one-off no frame owes. What the model's kernel cannot see is not
+// counted either: an event's signaledValue is IOSurface's own, so the wait rows' counts are a lower bound for the device.
+// An event's import and its word are counted apart, on any thread: the worker makes them as it crosses an event ahead,
+// once for an event and not again in a steady frame.
 int countCall(uint32_t method, const void *)
 {
-    const pthread_t self = pthread_self();
-    if (pthread_equal(self, gCommitter.load(std::memory_order_relaxed))) {
-        gCommitterCalls.fetch_add(1, std::memory_order_relaxed);
+    if (method == TegraGM20BMethodEventImport || method == TegraGM20BMethodEventWord)
+        gEventCalls.fetch_add(1, std::memory_order_relaxed);
+    if (method != TegraGM20BMethodSubmitJob && method != TegraGM20BMethodWriterPromise)
         return KERN_SUCCESS;
-    }
-    if (method == TegraGM20BMethodSubmitJob || method == TegraGM20BMethodWriterPromise)
-        gWorker.store(self, std::memory_order_relaxed);
-    (pthread_equal(self, gWorker.load(std::memory_order_relaxed)) ? gWorkerCalls : gOtherCalls)
-        .fetch_add(1, std::memory_order_relaxed);
+    const bool committer = pthread_equal(pthread_self(), gCommitter.load(std::memory_order_relaxed));
+    (committer ? gCommitterCalls : gOtherCalls).fetch_add(1, std::memory_order_relaxed);
+    if (!committer && method == TegraGM20BMethodWriterPromise)
+        gOtherPromiseCalls.fetch_add(1, std::memory_order_relaxed);
     return KERN_SUCCESS;
+}
+
+// The submissions the model's kernel refused kIOReturnNotReady and the driver made again, by the kernel's reason: a
+// job sent with the uses the kernel kept for its channel (TegraGM20BJobSameUses) after a bind or a buffer object of the
+// connection changed, or one naming a resource set generation that had ended. Each is a kernel call that made no job.
+// sentKept: the jobs the kernel took with its kept uses (none in a settled row: a frame's jobs differ in their uses).
+struct Refused {
+    unsigned keptUses = 0, endedSet = 0, sentKept = 0;
+};
+
+Refused refusedNow()
+{
+    std::lock_guard<std::mutex> l(kernel_model::callLock);
+    return {kernel_model::model.sameUseMisses, kernel_model::model.staleSets, kernel_model::model.sameUseHits};
 }
 
 struct Row {
@@ -63,7 +88,9 @@ struct Frame {
     uint32_t stopped = 0, veto = 0, givenBack = 0;
     int early = -1;  // gm20b::EarlyOutcome its queue head's try came out as
     size_t jobsRecording = 0, jobs = 0, promises = 0;
-    uint64_t committerCalls = 0, workerCalls = 0, otherCalls = 0;
+    uint64_t committerCalls = 0, otherCalls = 0, otherPromiseCalls = 0;
+    Refused refused;  // of its submissions
+    uint64_t eventCalls = 0;     // event imports and event words, from its first encoder to its completion
     uint64_t sleeps = 0;         // times that call slept for another thread
     bool handlerInside = false;  // its scheduled handler ran on the committing thread, inside that call
     // commitAndWaitUntilSubmitted, as backboardd's render thread calls it: its duration and its time on a core
@@ -121,6 +148,7 @@ Frame frame(id<MTLCommandQueue> queue, glass_frame::Scene &scene, const Features
         early0[k] = counts.early[k];
     Frame f;
     const size_t jobs0 = jobCount();
+    const uint64_t events0 = gEventCalls;
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     [cb enqueue];
     [cb addCompletedHandler:^(id<MTLCommandBuffer>){
@@ -138,7 +166,8 @@ Frame frame(id<MTLCommandQueue> queue, glass_frame::Scene &scene, const Features
     if (settled)
         (void)scale_frames::waitAhead(cb);
     const size_t jobs1 = jobCount(), promises0 = promiseMakes();
-    const uint64_t mine0 = gCommitterCalls, worker0 = gWorkerCalls, other0 = gOtherCalls;
+    const uint64_t mine0 = gCommitterCalls, other0 = gOtherCalls, otherPromises0 = gOtherPromiseCalls;
+    const Refused refused0 = refusedNow();
     const uint64_t sleeps0 = gRM->stats.scheduledWaits.load(std::memory_order_relaxed);
     const auto committing = Clock::now();
     const uint64_t onCore = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
@@ -151,8 +180,14 @@ Frame frame(id<MTLCommandQueue> queue, glass_frame::Scene &scene, const Features
     [cb waitUntilCompleted];
     EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted)
         << cb.error.description.UTF8String << " (" << [[(id)cb valueForKey:@"switchMetalPath"] UTF8String] << ")";
-    f.workerCalls = gWorkerCalls - worker0;
+    if (features.signal)
+        EXPECT_EQ(scene.signalled.signaledValue, scene.signals) << "frame " << number << "'s signal was not delivered";
     f.otherCalls = gOtherCalls - other0;
+    f.otherPromiseCalls = gOtherPromiseCalls - otherPromises0;
+    const Refused refused1 = refusedNow();
+    f.refused = {refused1.keptUses - refused0.keptUses, refused1.endedSet - refused0.endedSet,
+                 refused1.sentKept - refused0.sentKept};
+    f.eventCalls = gEventCalls - events0;
     f.jobsRecording = jobs1 - jobs0;
     f.jobs = jobCount() - jobs1;
     f.promises = promiseMakes() - promises0;
@@ -190,17 +225,24 @@ std::string line(const char *name, bool settled, const std::vector<Frame> &made)
         commit.push_back(each.commitUs);
         onCore.push_back(each.commitCpuUs);
     }
-    char out[640];
+    Refused row;
+    for (const Frame &each : made) {
+        row.keptUses += each.refused.keptUses;
+        row.endedSet += each.refused.endedSet;
+        row.sentKept += each.refused.sentKept;
+    }
+    char out[800];
     snprintf(out, sizeof out,
              "%-10s %-7s encoders %3d ahead %3d stopped %-8s veto %-8s given back %-8s early %-7s jobs %zu (+%zu "
-             "recording) promises %zu calls %llu committing %llu worker %llu other; commitAndWaitUntilSubmitted %.0f "
+             "recording) promises %zu calls %llu committing %llu worker %llu event; over its %zu frames %u jobs on kept "
+             "uses, refused %u kept uses %u ended set; commitAndWaitUntilSubmitted %.0f "
              "us, %.0f on a core (least %.0f; %llu sleeps), scheduled handler %s\n",
              name, settled ? "settled" : "paced", f.encoders, f.ahead, vetoNames(f.stopped).c_str(),
              vetoNames(f.veto).c_str(), vetoNames(f.givenBack).c_str(), f.early < 0 ? "none" : kEarly[f.early], f.jobs,
-             f.jobsRecording, f.promises, (unsigned long long)f.committerCalls, (unsigned long long)f.workerCalls,
-             (unsigned long long)f.otherCalls, median(commit), median(onCore),
-             *std::min_element(onCore.begin(), onCore.end()), (unsigned long long)f.sleeps,
-             f.handlerInside ? "in the call" : "on another thread");
+             f.jobsRecording, f.promises, (unsigned long long)f.committerCalls, (unsigned long long)f.otherCalls,
+             (unsigned long long)f.eventCalls, made.size(), row.sentKept, row.keptUses, row.endedSet,
+             median(commit), median(onCore), *std::min_element(onCore.begin(), onCore.end()),
+             (unsigned long long)f.sleeps, f.handlerInside ? "in the call" : "on another thread");
     return out;
 }
 
@@ -215,6 +257,8 @@ const Row kRows[] = {
     {"signal", {.signal = true}},
     {"wait", {.wait = true}},
     {"wait-first", {.waitFirst = true}},
+    // the worker reads the command buffer's border flag as it enters each encoder ahead (the sanitized run's row)
+    {"border", {.border = true}},
     {"waits", {.waitEach = true}},
     {"compute", {.compute = true}},
     {"compute-chain", {.computeChain = true}},
@@ -230,7 +274,18 @@ void expectWhole(const Frame &f, const std::string &text)
     EXPECT_LE(f.jobs, 2u) << text;
     EXPECT_EQ(f.promises, 1u) << text;
     EXPECT_EQ(f.committerCalls, 0u) << "the committing thread calls the kernel: " << text;
-    EXPECT_EQ(f.workerCalls, f.jobs + 1) << "the worker's promise and jobs: " << text;
+    // The worker's calls are its one promise and its submissions, and a submission either makes a job or is refused
+    // kIOReturnNotReady and made again (resource_set.cpp submitInSet): the job named a resource set generation that
+    // another thread of the connection ended between the worker's view of the set and the kernel's check (a member
+    // freed or unbound by the idle release or a kept pool, a CPU write lease released at a completion). No frame of
+    // an unchanged shape causes that itself, so the machine's load decides whether one lands in a frame: at most one,
+    // and none in the row's least (below).
+    const unsigned refused = f.refused.endedSet + f.refused.keptUses;
+    EXPECT_EQ(f.otherPromiseCalls, 1u) << "the worker's one promise call: " << text;
+    EXPECT_EQ(f.otherCalls - f.otherPromiseCalls, f.jobs + refused)
+        << "a submission that made no job and that the kernel did not refuse for its set or its kept uses: " << text;
+    EXPECT_LE(refused, 1u) << "more than one refused submission in a frame: " << text;
+    EXPECT_EQ(f.eventCalls, 0u) << "an event import or event word call in a steady frame: " << text;
 }
 
 uint64_t draws()
@@ -240,8 +295,10 @@ uint64_t draws()
 
 void withKernelEvents(bool on = true)
 {
+    if (on)
+        return kernel_event_signals::on();
     std::lock_guard<std::mutex> l(kernel_model::callLock);
-    kernel_model::model.kernelEvents = on;
+    kernel_model::model.kernelEvents = false;
 }
 
 TEST(GM20BFacadeGlassFrame, WhatAControlCenterShapedFrameMeets)
@@ -263,14 +320,22 @@ TEST(GM20BFacadeGlassFrame, WhatAControlCenterShapedFrameMeets)
             const std::string text = line(row.name, settled, made);
             report << text;
             printf("%s", text.c_str());
-            if (settled && row.whole)
+            if (settled && row.whole) {
                 for (const Frame &f : made)
                     expectWhole(f, text);
+                const Frame &least = *std::min_element(made.begin(), made.end(), [](const Frame &a, const Frame &b) {
+                    return a.otherCalls - a.jobs < b.otherCalls - b.jobs;
+                });
+                EXPECT_EQ(least.otherCalls, least.jobs + 1) << "the row's least is its promise and its jobs: " << text;
+            }
         }
     char rates[4096];
     const size_t n = metal_frame_rates(rates, sizeof rates);
     printf("%.*s\n", int(n), rates);
     kernel_model::arriving.store(nullptr);
+    // the rows with an event made these calls in their first frames: zero in a steady frame is a count that counts
+    EXPECT_GT(gEventCalls.load(), 0u) << "no event import or event word call was seen at all";
+    printf("event imports and event words over every row's frames: %llu\n", (unsigned long long)gEventCalls.load());
 }
 
 // A state asks for the kernel of a shape it has not been dispatched in on the store's queue, where the pack is read
@@ -403,6 +468,34 @@ TEST(GM20BFacadeGlassFrame, AnEncodeAheadPastAnEventTheCommitKeepsIsGivenBack)
         EXPECT_NE([p[@"given_back"] unsignedIntValue] & VetoOps, 0u) << [[p description] UTF8String];
         EXPECT_EQ([p[@"pipelined"] intValue], 0) << [[p description] UTF8String];
     }
+}
+
+// A predication record can withhold dispatches recorded before it, which the worker may have encoded already: a
+// command buffer that records one is encoded whole at its commit, nothing of it kept from the encode ahead.
+TEST(GM20BFacadeGlassFrame, APredicationRecordVetoesTheEncodeAheadWhole)
+{
+    ASSERT_TRUE(glass_frame::opened().device != nil);
+    id<MTLCommandQueue> queue = [glass_frame::opened().device newCommandQueue];
+    glass_frame::Scene scene = glass_frame::scene();
+    id<MTLBuffer> word = [glass_frame::opened().device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    for (int p = 0; p < 16; p++) {
+        if (p == 8) {
+            id<MTLComputeCommandEncoder, GlassPredicatedEncoder> compute =
+                (id<MTLComputeCommandEncoder, GlassPredicatedEncoder>)[cb computeCommandEncoder];
+            [compute encodeStartIf:word offset:0 comparison:0 referenceValue:1];
+            [compute encodeEndIf];
+            [compute endEncoding];
+        }
+        glass_frame::pass(cb, scene.offscreen, p == 0, nil, 4, 0);
+    }
+    (void)scale_frames::waitAhead(cb);
+    [cb commit];
+    [cb waitUntilCompleted];
+    EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted) << cb.error.description.UTF8String;
+    NSDictionary *p = ((NSDictionary * (*)(id, SEL)) objc_msgSend)((id)cb, sel_registerName("switchMetalPipelined"));
+    EXPECT_EQ([p[@"pipelined"] intValue], 0) << [[p description] UTF8String];
+    EXPECT_NE([p[@"veto"] unsignedIntValue] & VetoOps, 0u) << [[p description] UTF8String];
 }
 
 // A command buffer too short to be handed to the worker that begins with a reached wait: its one range, the wait's

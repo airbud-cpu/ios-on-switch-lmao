@@ -368,8 +368,9 @@ Device::~Device()
         std::unique_lock<gm20b::Mutex> l(lock_);
         stopping_ = true;
         closing_ = true;
+        serverStatesStop_.store(true, std::memory_order_relaxed);
         packWindowCv_.wait(l, [&] {
-            return packInitDone_.load(std::memory_order_acquire);
+            return openWorkEnded();
         });
     }
     transfers_.close(k_, lock_);
@@ -499,6 +500,44 @@ void Device::waitPackWindow() const
     });
 }
 
+void Device::endOpenWork(std::atomic<bool> &done)
+{
+    std::lock_guard<gm20b::Mutex> l(lock_);
+    done.store(true, std::memory_order_release);
+    packWindowCv_.notify_all();
+}
+
+void Device::waitOpenWork() const
+{
+    std::unique_lock<gm20b::Mutex> l(lock_);
+    packWindowCv_.wait(l, [&] {
+        return openWorkEnded();
+    });
+}
+
+// Utility, not the committers' priority: it takes no lock a committer waits for, and it must not take a core from a
+// frame. Core Animation's first creations come seconds after the window (boot 5860740C: 3.8 s, the home screen's 43 s).
+void Device::startServerStates()
+{
+    serverStatesDone_.store(false, std::memory_order_release);
+    dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), this, [](void *ctx) {
+        Device *d = static_cast<Device *>(ctx);
+#if SWITCH_METAL_DIAGNOSTICS
+        const uint64_t began = mach_absolute_time();
+#endif
+        const uint32_t placed = d->placeServerStates(d->serverStatesStop_);
+#if SWITCH_METAL_DIAGNOSTICS
+        mach_timebase_info_data_t tb = {};
+        mach_timebase_info(&tb);
+        os_log(gm20b::log(), "SwitchMetal: %u of the render server's states placed ahead in %llu ms", placed,
+               (unsigned long long)(tb.denom ? (mach_absolute_time() - began) * tb.numer / tb.denom / 1000000 : 0));
+#else
+        (void)placed;
+#endif
+        d->endOpenWork(d->serverStatesDone_);
+    });
+}
+
 void Device::runAsyncPackWindow()
 {
     std::string packErr;
@@ -513,13 +552,11 @@ void Device::runAsyncPackWindow()
         warmServer = ok && role_ == Role::RenderServer && !closing_;
     }
     packWindowCv_.notify_all();
-    if (warmServer)
+    if (warmServer) {
         warmRenderServer();
-    {
-        std::lock_guard<gm20b::Mutex> l(lock_);
-        packInitDone_.store(true, std::memory_order_release);
+        startServerStates();
     }
-    packWindowCv_.notify_all();
+    endOpenWork(packInitDone_);
 }
 
 bool Device::finishPackWindow(std::string &err)
@@ -611,7 +648,6 @@ bool Device::init(std::string &err, bool asyncPackWindow)
     memset(tsc_.cpu, 0, tsc_.bytes);
     memset(root_.cpu, 0, root_.bytes);
     memset(zero_.cpu, 0, zero_.bytes);
-    memset(tickets_.cpu, 0, tickets_.bytes);
     colorTableWords(reinterpret_cast<uint32_t *>(colorTable_.cpu));
     static constexpr uint16_t kSrgbEncode[kSrgbEncodeEntries] = {
 #include "pack/srgb_encode.h"

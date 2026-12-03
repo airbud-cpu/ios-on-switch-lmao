@@ -5,7 +5,7 @@
 //   * the table, built by start() and swapped whole (gConfig[gGeneration & 1]);
 //   * each CPU's load slot (SwitchCpuLoad.h), written by that CPU's context-switch callout;
 //   * each boost's deadline: the touch filter's, the display gate's, and exec's in the slot of the CPU it ran on with
-//     interrupts masked;
+//     interrupts masked; a foreground role's launch bound the same way;
 //   * the tick's stepping state and its published decision: XNU runs deadline_passed on one CPU at a time;
 //   * the thermal floor and caps, thermalmonitord's ceiling, the budget, Low Power Mode and the boot window: the thread
 //     side under gThreadLock, which publishes them to the callouts as one limits word (with whether the interaction
@@ -18,8 +18,8 @@
 #include <stdint.h>
 #include "SwitchCpuLoad.h"
 #include "SwitchGovernor.h"
-#include "SwitchInteractiveSfi.h"
 #include "SwitchPerfGovernor.h"
+#include "SwitchWaitWindows.h"
 
 namespace switchperf {
 
@@ -32,8 +32,8 @@ struct Config {
     uint32_t mv[SWITCH_GOV_MAX_OPPS];
     unsigned count, top, rung, start, cpus;
     switch_gov_tunables tunables;
-    switch_interactive_sfi_tunables sfiTunables;
-    uint64_t window, logWindow, touchHold, frameHold, launchHold, rungTouch;
+    switch_wait_tunables waitTunables;
+    uint64_t window, logWindow, touchHold, frameHold, launchHold, launchWait, rungTouch;
 };
 
 extern Config gConfig[2];
@@ -61,9 +61,15 @@ struct alignas(64) Boost {
 
 extern Boost gTouch, gFrame, gLaunch[kCpus];
 
+// The launch wait window's bound (SwitchWaitWindows.h), from a foreground role in the slot of the CPU it ran on, and
+// whether SpringBoard has started: exec's store, once.
+extern uint64_t gLaunchWaitUntil[kCpus];
+extern bool gShellStarted;
+
 extern IOLock *gThreadLock;
 alignas(64) extern uint32_t gLimits;  // lo | hi << 8 | rung open << 16
 extern uint64_t gBootUntil;           // the boot window's end, 0 once it closed
+extern uint64_t gContactFloor;        // start() and stop(): touch stamps at or before it never open the rung
 extern bool gBootDone;                // read from any context; written under gThreadLock
 extern bool gLowPowerMode;
 extern bool gLowLatencyAudio;
@@ -73,8 +79,8 @@ alignas(64) extern uint32_t gApplied;
 extern uint32_t gAppliedKhz;
 
 alignas(64) extern uint32_t gDecided;  // the tick's index | gGeneration << 8
-extern bool gSfiWanted;
-extern bool gSfiApplied;
+extern uint32_t gWaitWanted;           // SWITCH_WAIT_*: the tick's
+extern uint32_t gWaitApplied;          // what the owner last handed to XNU
 
 #if SWITCH_STATS_POWER
 extern uint32_t gBootHints;  // under gThreadLock
@@ -107,10 +113,16 @@ inline bool limitsRungOpen(uint32_t limits)
 
 // The latest boost deadline of any source.
 uint64_t boostUntil();
+// The latest of the touch's and the missed frame's boosts, and of the launch wait bounds.
+uint64_t touchUntil();
+uint64_t launchWaitUntil();
 
 // Whether the owner runs the interaction rung now: `limits` leave it open, the boot window has ended, a boost holds
 // until `until`, and the touch screen interrupted within the config's rungTouch.
 bool rungNow(const Config &in, uint32_t limits, uint64_t until, uint64_t now);
+
+// When the rung rungNow() allows stops being due on its own: its boost's end or its touch window's, the earlier.
+uint64_t rungEnd(const Config &in, uint64_t until);
 
 // What the owner applies now: the tick's decision, the sustained top while a boost runs, inside the limits published
 // last; the interaction rung while rungNow().

@@ -250,6 +250,20 @@ static inline unsigned switch_gov_cpu_rung(const uint32_t *khz, const uint32_t *
     return rows;
 }
 
+// The sustained table `khz`/`mv` (`count` points) with the interaction rung appended where switch_gov_cpu_rung finds it
+// in the DFLL's rows and the table has room. Returns the new count: count + 1 with a rung, count without one.
+static inline unsigned switch_gov_append_rung(uint32_t *khz, uint32_t *mv, unsigned count, unsigned cap,
+                                              const uint32_t *row_khz, const uint32_t *row_mv, unsigned rows,
+                                              uint32_t rung_khz, uint32_t max_mv)
+{
+    const unsigned rung = switch_gov_cpu_rung(row_khz, row_mv, rows, rung_khz, max_mv);
+    if (!rung_khz || rung >= rows || count >= cap || (count && row_khz[rung] <= khz[count - 1]))
+        return count;
+    khz[count] = row_khz[rung];
+    mv[count] = row_mv[rung];
+    return count + 1;
+}
+
 #ifdef __cplusplus
 }
 #endif

@@ -231,6 +231,22 @@ public:
     // The same of a tier-0 state, placed as a tier-0 hit is (no lock, no page read), or nullptr: its record is not in tier
     // 0, takes the device lock to place, or has a storage form's twin (variantPipeline places those)
     Pipeline *variantPipelineLockFree(const PackRun &run, const std::string &name, bool caTransform);
+    // The render server's own launch-set states (PipelineQuartzCore: every form and variant record) placed as a tier-0
+    // hit places them, before Core Animation asks: its first use of one is then a hand-back, not a build on the render
+    // thread inside a frame. No lock is taken: a record that needs the device lock is left to its first use, and one
+    // asked for meanwhile is placed by whichever thread gets there. `stop` ends it between two records. How many it
+    // placed.
+    uint32_t placeServerStates(const std::atomic<bool> &stop);
+    // Until an open that works off the opening thread has ended that work, the render server's placing ahead included
+    void waitOpenWork() const;
+    // A state's pipeline where a creation found its record placed with the other transform: the render server places by
+    // the linker's mark, read off the record's key, and a creation reads the vertex function's own name and framework,
+    // which is the state's. Its launch-set records are placed again with `caTransform`. Nothing has drawn with what
+    // they replace (every creation of the state comes through here first), which is kept until the device goes: a twin
+    // may still name it.
+    Pipeline *pipelineOfTransform(const PackRun &run, uint64_t keyHash, bool caTransform);
+    // How many creations found their record placed with the other transform
+    std::atomic<uint32_t> transformMismatches{0};
     // A state the runtime made a record of (record.h), drawn from then on as the pack's are; null: its programs find no room
     // in the heap or its samplers none in the header pool (`why`)
     Pipeline *addRecord(const RuntimeRecord &r, bool caTransform, std::string &why, bool *retry = nullptr);
@@ -1836,6 +1852,22 @@ private:
 
     void waitPackWindow() const;
     void runAsyncPackWindow();
+    // The render server's placeServerStates on a utility thread once its pack window is in; the destructor stops it
+    void startServerStates();
+    Pipeline *placeTier0LockFree(uint32_t recIndex, bool caTransform);
+    Pipeline *placeTier0Again(uint32_t recIndex, bool caTransform);
+    std::vector<std::unique_ptr<Pipeline>> replacedTier0_;  // pipelineLock_
+    std::atomic<bool> serverStatesStop_{false}, serverStatesDone_{true};
+
+    // serverStatesDone_ goes false before packInitDone_ goes true, so the two never read true between them
+    bool openWorkEnded() const
+    {
+        return packInitDone_.load(std::memory_order_acquire) && serverStatesDone_.load(std::memory_order_acquire);
+    }
+
+    // The last thing a piece of the open's work does. It wakes the destructor while it holds lock_: woken after, the
+    // destructor could read both flags set and free the device before the wake had run.
+    void endOpenWork(std::atomic<bool> &done);
 
     void ensurePackWindow() const
     {
@@ -1993,13 +2025,18 @@ private:
     // Surface imports no texture holds, kept for the surface's next texture: Core Animation makes a texture over its
     // pooled surface every frame after it drops the last, and an import made again is bound, untiled, cleaned and laid
     // out again (boot 21: 3.4-4 ms of each app-close frame). Oldest first, at most kKeptImports and kKeptImportBytes;
-    // trim (idle, memory pressure) gives them all back. Each holds its surface (Import::owner) until then.
+    // trim (idle, memory pressure) gives them all back. Each holds its surface (Import::owner) and wires its pages, so
+    // a client never keeps a surface no one else holds: Metal holds a surface only while a resource over it lives, and
+    // its pages stay charged to its creator's footprint while we hold them (wired pages count as non-volatile even when
+    // the surface is volatile). keepImport looks at kKeptSweep of the kept ones for such a surface each time.
     static constexpr size_t kKeptImports = 256;
     static constexpr uint64_t kKeptImportBytes = 64ull << 20;
     static constexpr size_t kClientKeptImports = 16;
     static constexpr uint64_t kClientKeptImportBytes = 16ull << 20;
+    static constexpr size_t kKeptSweep = 4;
     std::vector<Import *> keptImports_;
     uint64_t keptImportBytes_ = 0;
+    size_t keptSweep_ = 0;
     std::vector<std::unique_ptr<NativeSurface>> nativeSurfaces_;
     uint64_t nativeGeneration_ = 0;
     const Texture *nativeRead(const Texture &source, NativeSurface *&owner, int &error);
@@ -2466,6 +2503,7 @@ private:
     void keepImport(Import *i, DeferredFrees &deferred);
     void dropImport(Import *i, DeferredFrees &deferred, bool wasKept = false);
     Trimmed dropKeptImports(DeferredFrees &deferred);
+    size_t dropOrphanedKept(DeferredFrees &deferred, size_t most);
     static bool surfaceVolatile(const Import *i);
     // lock_ held (alias.cpp): a hold on a span's lease, made at its first alias; the last drop frees what the lease holds
     Lease *leaseSpan(Lease *&lease, const Span &span, Memory from);
@@ -2546,9 +2584,9 @@ private:
     // compThread_ started where it is not: it trims what an idle process holds when it turns stale (compDeadline)
     void compStart();
     void compRearmIdle(uint64_t dueNs);
+    void compLookNow();
     bool compRearm_ = false;  // shared plain memory was made: compThread_ takes its deadline (lock_)
-    bool compWaiting_ = false;
-    uint64_t compArmedDeadline_ = 0;
+    CompIdleSleep compIdle_;  // (lock_)
 #if SWITCH_METAL_DIAGNOSTICS
     uint64_t reclaimAhead_ = 0;  // lock_: how far ahead of the clock the next trimBackings judges (reclaimIdleNow)
 #endif

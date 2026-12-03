@@ -44,6 +44,12 @@
 #   xnu_sched_watch_test     kernel/switch/sched/watch.h and commit.h: a committing or touch-sending thread's stretch to
 #                            each event, one per burst, its cause and line; a commit through the render server to the
 #                            display thread's wake; nothing under the thread lock that locks or logs
+#   xnu_cluster_hint_source_test  both trees' vm_object.c: a page-in carrying a 64 KiB block hint grows to whole blocks
+#                            (or forward over the shared region pager's hint) through absent pages only, under the
+#                            chunk alignment's limits
+#   switch_resident_test     kernel/switch/include/switch/resident.h: when the scan passes over a page of the
+#                            resident set, its budget and how it gives way; both trees' hooks and where they clear
+#                            the page bit
 #   xnu_diag_pagein_test     kernel/switch/diag/pagein.h: a window's file pager reads and busy-page waits by process
 #                            and file, a file named by a read, full tables counted, the line; both trees' file pager
 #                            and page sleep reporting to it
@@ -1137,6 +1143,19 @@ host_test(
 )
 
 host_test(
+    name = "xnu_cluster_hint_source_test",
+    srcs = ["xnu_cluster_hint_source_test.cpp"],
+    data = [
+        "//kernel/xnu-10063.141.1/osfmk:vm/vm_fault.c",
+        "//kernel/xnu-10063.141.1/osfmk:vm/vm_object.c",
+        "//kernel/xnu-10063.141.1/osfmk:vm/vm_shared_region_pager.c",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_fault.c",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_object.c",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_shared_region_pager.c",
+    ],
+)
+
+host_test(
     name = "xnu_vm_protect_unnest_source_test",
     srcs = ["xnu_vm_protect_unnest_source_test.cpp"],
     data = [
@@ -1578,7 +1597,10 @@ host_test(
     data = [
         "//kernel/switch:shutdown/shutdown.c",
         "//kernel/switch:vm/prefetch.c",
+        "//kernel/switch:vm/prefetch_load.c",
+        "//kernel/switch:vm/prefetch_pace.h",
         "//kernel/switch:vm/prefetch_save.c",
+        "//kernel/switch:vm/prefetch_user.c",
         "//kernel/switch:vm/prefetch_vnode.c",
         "//kernel/switch:vm/prefetch_vm.c",
         "//kernel/xnu-10063.141.1/bsd:kern/kern_exec.c",
@@ -1603,6 +1625,48 @@ host_test(
         "//kernel/xnu-12377.121.6/osfmk:vm/vm_pageout.c",
         "//kernel/xnu-12377.121.6/osfmk:vm/vm_resident.c",
         "//kernel/xnu-12377.121.6/osfmk:vm/vm_upl.c",
+    ],
+    includes = ["."],
+)
+
+# --- kernel/switch/include/switch/resident.h, kernel/switch/vm/resident_line.h -------------------------------------
+copy_file(
+    name = "switch_resident_hdr",
+    src = "//kernel/switch:include/switch/resident.h",
+    out = "switch/resident.h",
+)
+
+copy_file(
+    name = "switch_resident_line_hdr",
+    src = "//kernel/switch:vm/resident_line.h",
+    out = "switch/resident_line.h",
+)
+
+host_test(
+    name = "switch_resident_test",
+    srcs = [
+        "switch/resident.h",
+        "switch/resident_line.h",
+        "switch_resident_test.cpp",
+    ],
+    data = [
+        "//kernel/switch:include/switch/resident.h",
+        "//kernel/switch:objects.bzl",
+        "//kernel/switch:vm/resident.c",
+        "//kernel/xnu-10063.141.1/osfmk:vm/bsd_vm.c",
+        "//kernel/xnu-10063.141.1/osfmk:vm/vm_fault.c",
+        "//kernel/xnu-10063.141.1/osfmk:vm/vm_object.c",
+        "//kernel/xnu-10063.141.1/osfmk:vm/vm_page.h",
+        "//kernel/xnu-10063.141.1/osfmk:vm/vm_pageout.c",
+        "//kernel/xnu-10063.141.1/osfmk:vm/vm_phantom_cache.c",
+        "//kernel/xnu-10063.141.1/osfmk:vm/vm_resident.c",
+        "//kernel/xnu-12377.121.6/osfmk:vm/bsd_vm.c",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_fault.c",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_object.c",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_page_internal.h",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_pageout.c",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_phantom_cache.c",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_resident.c",
     ],
     includes = ["."],
 )
@@ -2475,6 +2539,19 @@ host_test(
 )
 
 host_test(
+    name = "xnu_madvise_reusable_source_test",
+    srcs = ["xnu_madvise_reusable_source_test.cpp"],
+    data = [
+        "//kernel/xnu-10063.141.1/bsd:vm/vm_unix.c",
+        "//kernel/xnu-10063.141.1/osfmk:arm/pmap/pmap.c",
+        "//kernel/xnu-10063.141.1/osfmk:vm/vm_object.c",
+        "//kernel/xnu-12377.121.6/bsd:vm/vm_unix.c",
+        "//kernel/xnu-12377.121.6/osfmk:arm/pmap/pmap.c",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_object.c",
+    ],
+)
+
+host_test(
     name = "xnu_unnest_source_test",
     srcs = ["xnu_unnest_source_test.cpp"],
     data = [
@@ -2787,20 +2864,31 @@ copy_file(
     out = "switch/sfi_overlay.h",
 )
 
+copy_file(
+    name = "switch_wait_windows",
+    src = "//kernel/switch:include/switch/wait_windows.h",
+    out = "switch/wait_windows.h",
+)
+
 host_test(
     name = "switch_sfi_overlay_test",
     srcs = [
         "switch/sfi_overlay.h",
+        "switch/wait_windows.h",
         "switch_sfi_overlay_test.cpp",
     ],
     data = [
+        "//kernel/xnu-10063.141.1/bsd:kern/kern_memorystatus_notify.c",
         "//kernel/xnu-10063.141.1/osfmk:kern/sched_prim.c",
         "//kernel/xnu-10063.141.1/osfmk:kern/sfi.c",
         "//kernel/xnu-10063.141.1/osfmk:kern/sfi.h",
+        "//kernel/xnu-10063.141.1/osfmk:kern/thread_group.c",
         "//kernel/xnu-10063.141.1/osfmk:kern/thread_policy.c",
+        "//kernel/xnu-12377.121.6/bsd:kern/kern_memorystatus_notify.c",
         "//kernel/xnu-12377.121.6/osfmk:kern/sched_prim.c",
         "//kernel/xnu-12377.121.6/osfmk:kern/sfi.c",
         "//kernel/xnu-12377.121.6/osfmk:kern/sfi.h",
+        "//kernel/xnu-12377.121.6/osfmk:kern/thread_group.c",
         "//kernel/xnu-12377.121.6/osfmk:kern/thread_policy.c",
     ],
     includes = ["."],

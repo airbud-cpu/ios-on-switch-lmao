@@ -426,8 +426,11 @@ void gm20bEndEncoder(__unsafe_unretained SwitchMetalCommandBuffer *cb)
         _directIneligible = true;
         gm20bPipelineStop(self, VetoVariant);
     }
+    // A record anywhere in a compute unit can withhold the dispatches recorded before it, in this encoder and in the
+    // unit's earlier ones (gm20bComputeUnitWithheld), which the worker may already have encoded: the whole command
+    // buffer is encoded at its commit, from the whole tape
     if (cmd.op == OpPredicate)
-        gm20bPipelineStop(self, VetoOps);
+        gm20bPipelineVeto(self, VetoOps);
     if (!_directIneligible &&
         ((!_encOpen && cmd.op != OpRender) ||
          (cmd.op != OpDraw && cmd.op != OpDrawIndexed && cmd.op != OpRender && cmd.op != OpEnd &&

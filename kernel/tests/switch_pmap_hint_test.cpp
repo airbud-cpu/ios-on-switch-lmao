@@ -362,6 +362,52 @@ TEST(SwitchPmapHint, UnfoldFullAndSubrangeAndSetNgLifecycle)
     EXPECT_NE(h.ptes[0] & SWITCH_PMAP_PTE_NG_BIT, 0ULL);
 }
 
+TEST(SwitchPmapHint, InstallInvalidatesTheEmptySlotsBeforeMakingThem)
+{
+    const uint64_t kVa = 0x280010000ULL;
+    const uint64_t kBase = 0x90040000ULL | kAttrRoNxNonGlobal | SWITCH_PMAP_HINT_BIT;
+
+    BbmHarness h;
+    h.resetLog(true);
+    ASSERT_TRUE(switch_pmap_hint_install_block(h.ptes, kVa, kBase, &BbmHarness::kOps, &h));
+    EXPECT_FALSE(h.conflict_detected);
+    EXPECT_EQ(h.phases, kExpectedBbmPhases);
+    EXPECT_EQ(h.tlbi_count, 1u);
+    EXPECT_EQ(h.last_tlbi_va, kVa);
+    EXPECT_EQ(h.make_writes, SWITCH_PMAP_HINT_HW_PTES);
+    EXPECT_TRUE(switch_pmap_hint_block_valid_hinted(h.ptes, nullptr));
+    for (uint32_t i = 0; i < SWITCH_PMAP_HINT_HW_PTES; ++i) {
+        EXPECT_EQ(h.ptes[i], kBase + ((uint64_t)i << SWITCH_PMAP_HINT_HW_SHIFT));
+    }
+
+    BbmHarness occupied;
+    occupied.resetLog(true);
+    occupied.ptes[5] = 0x90045000ULL | kAttrRoNxNonGlobal;
+    EXPECT_FALSE(switch_pmap_hint_install_block(occupied.ptes, kVa, kBase, &BbmHarness::kOps, &occupied));
+    EXPECT_TRUE(occupied.phases.empty());
+    EXPECT_EQ(occupied.ptes[0], SWITCH_PMAP_PTE_EMPTY);
+
+    BbmHarness bad;
+    bad.resetLog(true);
+    EXPECT_FALSE(switch_pmap_hint_install_block(bad.ptes, kVa, kBase & ~SWITCH_PMAP_HINT_BIT, &BbmHarness::kOps, &bad));
+    EXPECT_FALSE(switch_pmap_hint_install_block(bad.ptes, kVa, kBase + 0x4000ULL, &BbmHarness::kOps, &bad));
+    EXPECT_TRUE(bad.phases.empty());
+}
+
+TEST(SwitchPmapHintSource, HintedInstallGoesThroughTheTransitionInBothTrees)
+{
+    for (const char *tree : {"../xnu-12377.121.6", "../xnu-10063.141.1"}) {
+        SCOPED_TRACE(tree);
+        const std::string pmapC = SourceText(std::string(tree) + "/osfmk/arm/pmap/pmap.c");
+        const std::string install = Between(
+            pmapC, "(void)pmap; (void)va; (void)pa; (void)prot; (void)attr; (void)wired;", "#endif /* !XNU_MONITOR */");
+        ASSERT_FALSE(install.empty());
+        EXPECT_NE(install.find("switch_pmap_hint_install_block("), std::string::npos);
+        EXPECT_EQ(install.find("os_atomic_store("), std::string::npos);
+        EXPECT_EQ(install.find("write_pte"), std::string::npos);
+    }
+}
+
 TEST(SwitchPmapHintSource, DualXnuAndSwitchWiring)
 {
     for (const char *tree : {"../xnu-12377.121.6", "../xnu-10063.141.1"}) {

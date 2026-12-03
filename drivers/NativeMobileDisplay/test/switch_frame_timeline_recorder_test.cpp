@@ -38,3 +38,17 @@ TEST(SwitchFrameTimelineRecorder, EveryPresentFeedsThePacingTriggers)
         ++presents;
     EXPECT_EQ(presents, 3u) << "every notePresent feeds both";
 }
+
+// The frame-miss hint and the pacing triggers judge a finger doing something: SwitchTouch's stamp of a contact that went
+// down, moved or lifted in a parsed report, never the interrupt alone (a resting finger, or a controller interrupting
+// with nothing on it).
+TEST(SwitchFrameTimelineRecorder, TouchMotionReadsAContactsChange)
+{
+    const std::string display = SourceText("../NativeLegacyDisplay.cpp");
+    EXPECT_TRUE(Block(display, "static bool touchMotion(uint64_t stamp)").has("switch_touch_last_contact_change()"));
+    const std::string touch = SourceText("../../SwitchTouch/SwitchTouch.cpp");
+    EXPECT_FALSE(Block(touch, "bool SwitchTouch::filterInterrupt(").has("gLastContactChange"));
+    EXPECT_TRUE(Block(touch, "void SwitchTouch::finishIrqRead()")
+                    .has("if (shown && contactChanged) {\n        __atomic_store_n(&gLastContactChange, reportStamp, "
+                         "__ATOMIC_RELEASE);\n        switch_perf_contact();"));
+}
