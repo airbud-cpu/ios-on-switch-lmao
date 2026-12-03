@@ -5980,6 +5980,19 @@ BUDGET_BUILDS = RECORD_COST_BUILDS + [
     plugin = "_host" + suffix,
 ) for suffix, extra in BUDGET_BUILDS]
 
+# The budget of a compute dispatch beside a render pass (frame_budget_compute_test.cpp), in the same three builds
+[facade_test(
+    name = "frame_budget_compute" + suffix.replace("_o2", "") + "_test",
+    srcs = [
+        "facade_compute.h",
+        "frame_budget.h",
+        "frame_budget_compute_test.cpp",
+    ],
+    copts = extra,
+    plugin = "_host" + suffix,
+    deps = ["//kits/SwitchGM20B:classes"],
+) for suffix, extra in BUDGET_BUILDS]
+
 # The budget of a render state's first use (frame_budget_states_test.cpp), in the same three builds: a test of its own
 # because the kernel model's header defines its calls, so one test holds it in one source file
 [facade_test(
