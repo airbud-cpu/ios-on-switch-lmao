@@ -463,6 +463,26 @@ py_test(
     deps = [":pack"],
 )
 
+# pack/ca/cacapture.py: the backdrop capture's kernel in the states a capture asks for, made from layer states' names.
+py_binary(
+    name = "cacapture",
+    srcs = ["pack/ca/cacapture.py"],
+    main = "pack/ca/cacapture.py",
+    deps = [":pack"],
+)
+
+py_test(
+    name = "cacapture_test",
+    srcs = ["pack/ca/cacapture_test.py"],
+    data = [
+        "pack/ca/drawn-24B119.txt",
+        "pack/ca/qc-24B119.json",
+        "precompile/ca-names/24B119.txt",
+    ],
+    main = "pack/ca/cacapture_test.py",
+    deps = [":pack"],
+)
+
 # pack/ca/closure.py and caname.py: QuartzCore's names written back as it writes them, and every known content in every
 # context the build's table gives (context-24B119.json, demand-24B119.json) among the pack's corpus lines.
 py_test(
