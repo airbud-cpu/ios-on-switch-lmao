@@ -8,6 +8,7 @@
 #include "../../kits/SwitchGM20B/SwitchGM20B.h"
 #include "../../kits/SwitchGM20BEmit/SwitchGM20BEmitPredicate.h"
 #include "kit.h"
+#include "level_view.h"
 #include "level_zero.h"
 #include "compute_visibility.h"
 #include "dispatch_bands.h"
@@ -129,7 +130,7 @@ const ComputeState *placeCompute(Device &dev, const ComputeRecord &r)
         for (uint32_t i = 0; i < c.placed.entries; i++) {
             PackKernelEntry &e = c.placed.entry[i];
             uint32_t index = 0;
-            if (e.kind != KernelSampler || !(e.slot & kConstexprSampler))
+            if (kernelEntryKind(e) != KernelSampler || !(e.slot & kConstexprSampler))
                 continue;
             if ((e.slot & ~kConstexprSampler) >= r.samplers.size() ||
                 !dev.constexprSampler(r.samplers[e.slot & ~kConstexprSampler], index) || index >= kConstexprSampler)
@@ -160,7 +161,7 @@ void Device::bindKernelArguments(ComputeState &c, const PackKernel &k)
 {
     const PackKernelEntry *end = k.entry + std::min<uint32_t>(k.entries, kKernelEntries);
     const bool tables = std::any_of(k.entry, end, [](const PackKernelEntry &e) {
-        return e.kind == KernelTextureTable || e.kind == KernelSamplerTable;
+        return kernelEntryKind(e) == KernelTextureTable || kernelEntryKind(e) == KernelSamplerTable;
     });
     if (!k.rootTableWord && !k.statusWord && !k.heapArrays && !tables)
         return;
@@ -528,7 +529,7 @@ bool ComputeEncoder::prepareDescriptors(const char **why)
     uint8_t map = 0;
     bool levelZero = false, other = false;
     for (uint32_t i = 0; i < r.entries; i++)
-        if (r.entry[i].kind == KernelTexture && kernelTextureSlot(r.entry[i]) < 31 &&
+        if (kernelEntryKind(r.entry[i]) == KernelTexture && kernelTextureSlot(r.entry[i]) < 31 &&
             textures_[kernelTextureSlot(r.entry[i])]) {
             const Texture &t = *textures_[kernelTextureSlot(r.entry[i])];
             map = std::max(map, t.addressMap);
@@ -542,7 +543,7 @@ bool ComputeEncoder::prepareDescriptors(const char **why)
         const PackKernelEntry &e = r.entry[i];
         const bool writes = kernelEntryWrites(r, i);
         uint32_t *at = set + e.offset / 4;
-        if (e.kind == KernelBuffer) {
+        if (kernelEntryKind(e) == KernelBuffer) {
             const Bound &b = bufs_[e.slot];
             if (b.buffer) {
                 cb_.use(*b.buffer, writes);
@@ -568,7 +569,7 @@ bool ComputeEncoder::prepareDescriptors(const char **why)
             at[1] = uint32_t(base >> 32);
             at[2] = b.va ? desc.range : 0;
             at[3] = 0;
-        } else if (e.kind == KernelTexture || e.kind == KernelTexturePlane) {
+        } else if (kernelEntryKind(e) == KernelTexture || kernelEntryKind(e) == KernelTexturePlane) {
             const uint8_t slot = kernelTextureSlot(e);
             const Texture *bound = slot < 31 ? textures_[slot] : nullptr;
             const Texture *t = writes ? bound : cb_.readTexture(bound);
@@ -587,8 +588,8 @@ bool ComputeEncoder::prepareDescriptors(const char **why)
             }
             // a two-plane texture's color words at the slot's own entry, its alpha bytes at its plane entry
             if (t && t->xrPlanes && t->luma && t->chroma) {
-                t = e.kind == KernelTexturePlane ? t->chroma : t->luma;
-            } else if (t && e.kind == KernelTexturePlane) {
+                t = kernelEntryKind(e) == KernelTexturePlane ? t->chroma : t->luma;
+            } else if (t && kernelEntryKind(e) == KernelTexturePlane) {
                 *why = "a kernel record's alpha plane at a texture held in one image";
                 return false;
             }
@@ -606,6 +607,13 @@ bool ComputeEncoder::prepareDescriptors(const char **why)
             uint32_t tic = t ? t->tic : 0;
             const bool cubeAsArray =
                 t && kernelTextureArray(e) && (t->type == fx::kTexCube || t->type == fx::kTexCubeArray);
+            const int level = kernelTextureLevel(e);
+            const bool oneLevel = t && bindsOneLevel(*t, level);
+            if (oneLevel)
+                if (const char *refusal = levelViewRefusal(*t, bound, uint32_t(level), kernelTextureArray(e))) {
+                    *why = refusal;
+                    return false;
+                }
             if (const FormatInfo *f = t ? formatInfo(t->format) : nullptr) {
                 const uint32_t own = swizzledWord0(f->tic0, t->swizzle);
                 const SlotView view = slotView(e.window, f->tic0, own, f->bpp, blockCompressed(f), f->srgb);
@@ -613,9 +621,16 @@ bool ComputeEncoder::prepareDescriptors(const char **why)
                     *why = "a kernel m2v binds a view of another texel size at a texture slot";
                     return false;
                 }
-                if (view == SlotView::View) {
-                    const uint32_t word0 = kernelTextureWord0(e.window);
-                    const uint32_t targetWord0 = word0 == f->tic0 ? own : word0;
+                const uint32_t word0 = kernelTextureWord0(e.window);
+                const uint32_t targetWord0 = view == SlotView::Own || word0 == f->tic0 ? own : word0;
+                if (oneLevel) {
+                    if (!(tic =
+                              dev_.levelViewTic(*t, uint32_t(level), targetWord0, view == SlotView::Own && f->srgb))) {
+                        *why = "no texture header left for a kernel's view of one level";
+                        failure_ = ComputeFailure::OutOfMemory;
+                        return false;
+                    }
+                } else if (view == SlotView::View) {
                     if (!(tic = dev_.viewTic(*t, targetWord0, ViewAccess::Texture, cubeAsArray))) {
                         *why = "no texture header left for a kernel's view of another format";
                         failure_ = ComputeFailure::OutOfMemory;
@@ -632,12 +647,13 @@ bool ComputeEncoder::prepareDescriptors(const char **why)
                 return false;
             }
             at[0] |= tic;
-        } else if (e.kind == KernelSpillTable) {
+        } else if (kernelEntryKind(e) == KernelSpillTable) {
             continue;
-        } else if (e.kind != KernelSampler && e.kind != KernelTextureTable && e.kind != KernelSamplerTable) {
+        } else if (kernelEntryKind(e) != KernelSampler && kernelEntryKind(e) != KernelTextureTable &&
+                   kernelEntryKind(e) != KernelSamplerTable) {
             *why = "a kernel record entry of a kind the driver does not bind";
             return false;
-        } else if (e.kind == KernelTextureTable || e.kind == KernelSamplerTable) {
+        } else if (kernelEntryKind(e) == KernelTextureTable || kernelEntryKind(e) == KernelSamplerTable) {
             curUnknownRead_ = curUnknownWrite_ = true;
             tableDescriptor(dev_, e, at);
         } else if (kernelSamplerPairsKnown(e)) {
@@ -666,7 +682,7 @@ bool ComputeEncoder::prepareDescriptors(const char **why)
             const Sampler *s = e.slot < 16 ? samplers_[e.slot] : nullptr;
             const Texture *sampled = nullptr;
             for (uint32_t j = 0; s && s->desc.border && j < r.entries; j++)
-                if (r.entry[j].kind == KernelTexture && r.entry[j].offset == e.offset &&
+                if (kernelEntryKind(r.entry[j]) == KernelTexture && r.entry[j].offset == e.offset &&
                     kernelTextureSlot(r.entry[j]) < 31)
                     sampled = textures_[kernelTextureSlot(r.entry[j])];
             const uint8_t sampledMap = levelZero ? kLevelZeroMap : map;
@@ -748,7 +764,8 @@ const char *ComputeEncoder::icbRefusal(const ComputeState &k)
     const PackKernel &r = *k.rec;
     for (uint32_t i = 0; i < r.entries; i++) {
         const PackKernelEntry &e = r.entry[i];
-        if (e.kind == KernelBuffer && spilledWord(kernelResidualWord(e)) && (!r.spillEntry || r.spillEntry > r.entries))
+        if (kernelEntryKind(e) == KernelBuffer && spilledWord(kernelResidualWord(e)) &&
+            (!r.spillEntry || r.spillEntry > r.entries))
             return "a kernel whose bind offset spills past its push window into no argument table";
     }
     return nullptr;
@@ -762,7 +779,7 @@ bool ComputeEncoder::icbArgumentTables(Device &dev, const ComputeState &k)
 void ComputeEncoder::tableDescriptor(const Device &dev, const PackKernelEntry &e, uint32_t *at)
 {
     const HeapTables &tables = dev.heapTables_;
-    const bool textures = e.kind == KernelTextureTable;
+    const bool textures = kernelEntryKind(e) == KernelTextureTable;
     const uint64_t va = textures ? tables.textureTableVa() : tables.samplerTableVa();
     at[0] = uint32_t(va);
     at[1] = uint32_t(va >> 32);
@@ -794,7 +811,7 @@ bool ComputeEncoder::icbBinds(const ComputeState &k, uint64_t va, std::vector<ic
     const uint64_t rootVa = va + icb::kComputeQmdBytes, setVa = rootVa + icb::kComputeRootBytes;
     for (uint32_t i = 0; i < r.entries; i++) {
         const PackKernelEntry &e = r.entry[i];
-        if (e.kind != KernelBuffer || e.slot >= 31)
+        if (kernelEntryKind(e) != KernelBuffer || e.slot >= 31)
             continue;
         if (e.offset < kInlineUboBytes && (e.offset % 16) == 0 && (uboMask >> (e.offset / 16) & 1u)) {
             *why = "an indirect command buffer inheriting a kernel's constant-buffer uniform";

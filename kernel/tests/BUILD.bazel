@@ -89,7 +89,10 @@
 #                            0x68, the one every scale's screen falls through to; the switcher's landscape-only card
 #                            scale keeping the shipped calls and exit; both copies of WidgetKit's placeholder deadline;
 #                            WidgetKit's archived image limit at 2x; the scroll edge keyline's two ladders sending every
-#                            scale but 3 to the 2x row; only the grid and WidgetKit's two applied at scale 1
+#                            scale but 3 to the 2x row; only the grid and WidgetKit's two applied at scale 1;
+#                            QuartzCore's two imageblock compute sites: the instructions each must find, none
+#                            of them one the offline translation rewrites, the property's answer and the variable
+#                            blur level's test left to Apple's own switch
 #   xnu_motion_caps_24B119_test  the CoreMotion site of switch_ui_scale_sites_24B119.h: the hardware type 225 case run
 #                            from its shipped bytes loads J181's capability word and from its patched bytes that word
 #                            without the motion coprocessor's bits; 21H461's table has no such site
@@ -936,11 +939,19 @@ host_test(
     includes = ["."],
 )
 
+# The offline translator's instruction classifier: what a translated cache page holds in place of Apple's word
+host_library(
+    name = "a64x_classify",
+    srcs = ["//translate/arm64e:a64x/a64x_classify.c"],
+    hdrs = ["//translate/arm64e:a64x/a64x.h"],
+)
+
 host_test(
     name = "xnu_ui_scale_sites_24B119_test",
     srcs = _UI_SCALE_SITES_HDRS + ["xnu_ui_scale_sites_24B119_test.cpp"],
     data = _UI_SCALE_SITES_DATA,
     includes = ["."],
+    deps = [":a64x_classify"],
 )
 
 host_test(

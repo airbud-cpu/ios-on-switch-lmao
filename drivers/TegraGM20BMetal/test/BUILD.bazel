@@ -1085,6 +1085,12 @@ device_test(
     deps = [":mme_simulator"],
 )
 
+device_test(
+    name = "device_level_views_test",
+    srcs = ["device_level_views_test.cpp"],
+    deps = [":mme_simulator"],
+)
+
 host_test(
     name = "shared_events_test",
     srcs = [
@@ -5644,6 +5650,7 @@ facade_test(
     name = "facade_glass_frame" + suffix + "_test",
     size = "medium",
     srcs = [
+        "facade_compute.h",
         "facade_glass_frame_test.cpp",
         "glass_frame.h",
         "kernel_event_signals.h",
@@ -5672,6 +5679,7 @@ facade_test(
     name = "facade_events_ahead_test",
     size = "medium",
     srcs = [
+        "facade_compute.h",
         "facade_events_ahead_test.cpp",
         "glass_frame.h",
         "kernel_event_signals.h",
@@ -6009,6 +6017,19 @@ BUDGET_BUILDS = RECORD_COST_BUILDS + [
         "//drivers/TegraGM20BMetal:TegraGM20BMetalRenderEncoder.mm",
     ],
     plugin = "_host" + suffix,
+) for suffix, extra in BUDGET_BUILDS]
+
+# The budget of a compute dispatch beside a render pass (frame_budget_compute_test.cpp), in the same three builds
+[facade_test(
+    name = "frame_budget_compute" + suffix.replace("_o2", "") + "_test",
+    srcs = [
+        "facade_compute.h",
+        "frame_budget.h",
+        "frame_budget_compute_test.cpp",
+    ],
+    copts = extra,
+    plugin = "_host" + suffix,
+    deps = ["//kits/SwitchGM20B:classes"],
 ) for suffix, extra in BUDGET_BUILDS]
 
 # The budget of a render state's first use (frame_budget_states_test.cpp), in the same three builds: a test of its own
@@ -7024,6 +7045,28 @@ facade_test(
     deps = ["//kits/SwitchGM20B:classes"],
 )
 
+# A compute encoder's imageblock size (setImageblockWidth:height:) is part of which kernel its dispatches run
+facade_test(
+    name = "facade_imageblock_test",
+    srcs = [
+        "facade_compute.h",
+        "facade_imageblock_test.cpp",
+    ],
+    deps = ["//kits/SwitchGM20B:classes"],
+)
+
+# Core Animation's variable blur pyramid, call for call: one mipmapped texture read and stored a level at a time
+facade_test(
+    name = "facade_pyramid_test",
+    srcs = [
+        "NativeMetalComputeArtifact.h",
+        "facade_compute.h",
+        "facade_pyramid_test.cpp",
+        "reflection_blob_writer.h",
+    ],
+    deps = ["//kits/SwitchGM20B:classes"],
+)
+
 # Indirect command buffers of dispatches: slots grown past eight launches, a blit's copy and reset run by the model GPU,
 # a pipeline variant made again once memory is back for a command outside an earlier execute
 facade_test(
@@ -7347,6 +7390,27 @@ objcxx_units(
         [],
         [],
         {},
+    ),
+    (
+        "compiler_ca_compute_test",
+        "medium",
+        ["pack"],
+        [],
+        select({
+            # the kernels are QuartzCore 24B119's: 21H461's library has its own
+            "//ipsw:24B119": ["-DSWITCH_CA_COMPUTE_KERNELS=1"],
+            "//conditions:default": ["-DSWITCH_CA_COMPUTE_KERNELS=0"],
+        }),
+        [
+            "testdata/ca_compute_24B119.corpus",
+            "//drivers/TegraGM20BMetal:precompile/corpus.log",
+            "//gpu/seed:pack",
+        ],
+        {
+            "SWITCH_CA_COMPUTE": "$(rootpath testdata/ca_compute_24B119.corpus)",
+            "SWITCH_CORPUS": "$(rootpath //drivers/TegraGM20BMetal:precompile/corpus.log)",
+            "SWITCH_PACK": "$(rootpath //gpu/seed:pack)/pack.bin",
+        },
     ),
     (
         "compiler_transient_test",

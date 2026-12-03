@@ -107,6 +107,12 @@ bool kernelKey(Prepared &p, const std::vector<std::map<std::string, gm20b::AirHa
         return why = std::string("a kernel request whose key names another dispatch mode than its dispatch's (") +
                      (k.regionMode ? "regions" : "one grid") + "): its key " + key_difference::excerpt(r.key, 0),
                false;
+    uint32_t imageblock[2];
+    if (!gm20b::parseComputeImageblock(r.key, imageblock) || memcmp(imageblock, k.imageblock, sizeof imageblock))
+        return why = "a kernel request whose key names another imageblock size than its dispatch's (" +
+                     std::to_string(k.imageblock[0]) + " by " + std::to_string(k.imageblock[1]) + "): its key " +
+                     key_difference::excerpt(r.key, 0),
+               false;
     p.packKey = r.key.substr(sizeof kKernelPrefix - 1);
     p.key = gm20b::kernelCacheKey(stack, p.packKey);
     return true;

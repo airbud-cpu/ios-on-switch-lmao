@@ -650,12 +650,34 @@ enum PackKernelEntryKind : uint8_t {
 // header index or a sampler's (tic | tsc << 20, either alone in a word or both)
 struct PackKernelEntry {
     uint16_t offset;
-    uint8_t kind;  // PackKernelEntryKind
+    // PackKernelEntryKind in bits 0-3 (kernelEntryKind). A KernelTexture entry that is m2v's view of one level of its
+    // texture alone (an element of a storage slot's level views, through which a kernel stores into the level it
+    // chooses) holds that level + 1 in bits 4-7 (kernelTextureLevel); 0 there: the texture's own header, every level
+    uint8_t kindLevel;
     uint8_t slot;
     // buffers: kernelBufferWindow, kernelResidualWord; textures: header word 0 (bits 0-30) and kKernelWindowSrgb
     // (bit 31: m2v's view format is sRGB); samplers: kernelSamplerPairs (v26)
     uint32_t window;
 };
+
+inline PackKernelEntryKind kernelEntryKind(const PackKernelEntry &e)
+{
+    return PackKernelEntryKind(e.kindLevel & 0xF);
+}
+
+constexpr uint32_t kKernelLevelViews = 15;  // fx::kMaxLevels: no chain holds more
+
+// The kindLevel of a texture entry that views `level` (under kKernelLevelViews) alone
+constexpr uint8_t kernelLevelView(uint32_t level)
+{
+    return uint8_t(KernelTexture | (level + 1) << 4);
+}
+
+// The level a texture entry views alone, -1: its texture's own header
+inline int kernelTextureLevel(const PackKernelEntry &e)
+{
+    return int(e.kindLevel >> 4) - 1;
+}
 
 // Texture entries use slots 0-30, so bit 7 marks a 2D-array view (m2v cube_as_array).
 constexpr uint8_t kKernelTextureArray = 0x80;

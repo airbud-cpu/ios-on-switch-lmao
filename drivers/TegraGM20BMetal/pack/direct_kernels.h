@@ -32,6 +32,7 @@ inline void dispatchOf(const Shape &s, const uint32_t threads[3], NSArray<MTLTex
         local[2] = 1;
     }
     out = std::make_unique<gm20b::KernelDispatch>(local, memory, s.regionMode);
+    out->imageblock(s.imageblock[0], s.imageblock[1]);
     for (size_t i = 0; i < s.textures.size(); i++) {
         MTLTextureDescriptor *d = [MTLTextureDescriptor new];
         d.pixelFormat = bound[i].pixelFormat;

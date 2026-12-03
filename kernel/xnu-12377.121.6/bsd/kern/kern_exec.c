@@ -6965,11 +6965,23 @@ switch_bootstrap_environment(struct image_params *imgp, int pointer_size)
     return 0;
 }
 
+/*
+ * Core Animation's compute paths over imageblocks are its to take (switch_ui_scale_sites_24B119.h, QuartzCore), and
+ * each is held off by Apple's own switch for it until it runs here:
+ * - the blur chain (CA_DISABLE_COMPUTE_BLUR): it also runs into extended-range surfaces, which no device has yet
+ *   seen its kernels store or the pack hold their lines for;
+ * - the backdrop capture (CA_DISABLE_BACKDROP_COMPUTE): its kernel is one function specialised by a layer state's
+ *   function constants as a fragment state is, and nothing makes those states for the pack.
+ * drivers/TegraGM20BMetal/test/compiler_ca_compute_test.cpp holds each fact: a switch goes when its test says so.
+ * The variable blur's mips are built by compute (CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR is not set).
+ */
 static const char *const native_switch_bluetoothd_environment[] = {
-	"BT_HCI_TRANSPORT=H4BC:POSIX:com.apple.uart.bluetooth,3000000", "CA_DISABLE_GENERIC_SHADERS=1", NULL
+	"BT_HCI_TRANSPORT=H4BC:POSIX:com.apple.uart.bluetooth,3000000", "CA_DISABLE_GENERIC_SHADERS=1",
+	"CA_DISABLE_COMPUTE_BLUR=1", "CA_DISABLE_BACKDROP_COMPUTE=1", NULL
 };
 static const char *const native_switch_backboardd_environment[] = {
-	"CA_DISABLE_DETACHED=1", "CA_DISABLE_GENERIC_SHADERS=1", NULL
+	"CA_DISABLE_DETACHED=1", "CA_DISABLE_GENERIC_SHADERS=1",
+	"CA_DISABLE_COMPUTE_BLUR=1", "CA_DISABLE_BACKDROP_COMPUTE=1", NULL
 };
 /*
  * Every process that renders Core Animation draws its specialised states, never the catch-all Core Animation draws while
@@ -6977,7 +6989,8 @@ static const char *const native_switch_backboardd_environment[] = {
  * which holds the closed set, and one the pack lacks is named (TegraGM20BMetalStatesMiss.mm).
  */
 static const char *const native_switch_ca_environment[] = {
-	"CA_DISABLE_GENERIC_SHADERS=1", NULL
+	"CA_DISABLE_GENERIC_SHADERS=1",
+	"CA_DISABLE_COMPUTE_BLUR=1", "CA_DISABLE_BACKDROP_COMPUTE=1", NULL
 };
 /* Whether the environment strings [env, end) already name `entry`'s variable: a process that passes its own environ on
  * (a shell) keeps one copy, the first, which getenv reads */

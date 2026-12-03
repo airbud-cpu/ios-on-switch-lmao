@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-// ca_pass_log.h: Core Animation's per-pass log options found by name in a QuartzCore's table, wherever that build put
-// them, and switched together or not at all.
+// ca_pass_log.h: Core Animation's per-pass log options, and the options of its compute paths, found by name in a
+// QuartzCore's table, wherever that build put them, and switched together or not at all.
 #include <cstring>
 #include <utility>
 #include <vector>
@@ -16,6 +16,7 @@ struct Table {
     std::vector<std::pair<unsigned, bool>> sets;
     unsigned asked = 0;
 };
+
 Table *gTable;
 
 const char *nameOf(unsigned index)
@@ -33,13 +34,22 @@ const CADebugOptions kCalls = {nameOf, setOption};
 
 // 24B119's order around the two options (31 and 138 there), shortened
 const std::vector<const char *> k24B119 = {
-    "CA_COLOR_FLUSH", "CA_PRINT_SHADERS", "CA_PRINT_OFFSCREENS", "CA_PRINT_DETACHING",
-    "CA_DISABLE_50HZ", "CA_PRINT_MEMORYLESS_OFFSCREENS", "CA_EXPORT_COMPATIBLE_CONTENTS",
+    "CA_COLOR_FLUSH",
+    "CA_PRINT_SHADERS",
+    "CA_PRINT_OFFSCREENS",
+    "CA_PRINT_DETACHING",
+    "CA_DISABLE_50HZ",
+    "CA_PRINT_MEMORYLESS_OFFSCREENS",
+    "CA_EXPORT_COMPATIBLE_CONTENTS",
 };
 
 struct CAPassLog : testing::Test {
     Table table;
-    void SetUp() override { gTable = &table; }
+
+    void SetUp() override
+    {
+        gTable = &table;
+    }
 };
 
 TEST_F(CAPassLog, AnOptionIsFoundByItsNameAtWhateverIndexTheBuildGaveIt)
@@ -71,6 +81,21 @@ TEST_F(CAPassLog, ATableLackingEitherOptionSetsNothing)
     EXPECT_TRUE(table.sets.empty());
 }
 
+TEST_F(CAPassLog, TheComputeBlurChainIsSwitchedByApplesOwnOptionAndNoOtherPathIs)
+{
+    table.names = {"CA_COLOR_FLUSH", "CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR", "CA_DISABLE_BACKDROP_COMPUTE",
+                   "CA_DISABLE_COMPUTE_BLUR"};
+    ASSERT_TRUE(caComputeBlur(kCalls, true));
+    EXPECT_EQ(table.sets, (std::vector<std::pair<unsigned, bool>>{{3, false}}));
+    table.sets.clear();
+    ASSERT_TRUE(caComputeBlur(kCalls, false));
+    EXPECT_EQ(table.sets, (std::vector<std::pair<unsigned, bool>>{{3, true}}));
+    table.sets.clear();
+    table.names = {"CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR", "CA_DISABLE_BACKDROP_COMPUTE"};
+    EXPECT_FALSE(caComputeBlur(kCalls, true));
+    EXPECT_TRUE(table.sets.empty());
+}
+
 TEST(CAPassLine, APassLineOpensWithItsRenderNumberAndItsKind)
 {
     EXPECT_TRUE(caPassLine("[7][RENDER] s:framebuffer\n"));
@@ -94,6 +119,18 @@ TEST_F(CAPassLog, ATableThatNeverEndsIsReadNoFurtherThanTheLimit)
     const CADebugOptions calls = {endless, setOption};
     EXPECT_EQ(caDebugOption(calls, "CA_PRINT_OFFSCREENS"), kNoCADebugOption);
     EXPECT_EQ(table.asked, kCADebugOptionLimit);
+}
+
+// The driver's own lines in a capture, as tools/devicerun/ca_passes.py reads them (FACT_TEXTURE, FACT_DISPATCH)
+TEST_F(CAPassLog, TheDriversFactsAreTheLinesTheReportReads)
+{
+    char line[256];
+    caPassTextureFact(line, sizeof line, 115, 4, 320, 180, 0x10005);
+    EXPECT_STREQ(line, "[switch] texture format 115 levels 4 size 320x180 usage 0x10005");
+    caPassDispatchFact(line, sizeof line, "variable_blur_copy_base_mip_compute", 550, 1, 115, 4);
+    EXPECT_STREQ(line, "[switch] dispatch variable_blur_copy_base_mip_compute source format 550 levels 1 into format "
+                       "115 levels 4");
+    EXPECT_FALSE(caPassLine(line)) << "not one of QuartzCore's pass lines";
 }
 
 }  // namespace

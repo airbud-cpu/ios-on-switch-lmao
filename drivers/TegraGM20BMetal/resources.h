@@ -195,6 +195,9 @@ struct TextureAsk {
     uint8_t type = 0;
     bool tiled = false, view2d = false, sampled = false;
     bool standIn = false;  // an extended-range Plain one's stand-in (createStandIn) beside it
+    // Mips: a kernel may store it (kernel_texture.h kernelMayStore), so each level's storage view has its header made
+    // with the chain (Texture::Chain::levelStoreTic): no dispatch makes one
+    bool storeViews = false;
     // Mips, Array or Multisample with no arena: compressed memory of this kind where some of its size is ready
     // (private_comp.h), else plain
     uint32_t compressKind = 0;
@@ -359,6 +362,11 @@ struct Texture {
         uint32_t fmt2d = 0;  // the 2D engine's surface format (fx::twodChainFormat); 0: it makes none of its steps
         uint32_t levelTic[fx::kMaxLevels] = {};  // a view of each level alone (Device::levelTic), made on first use
         uint32_t levelCodesTic[fx::kMaxLevels] = {};  // the same of an sRGB chain's codes, with no sRGB conversion
+        // The view m2v stores each level through (level_view.h storeViewWord0: word 0 `storeWord0`, no sRGB
+        // conversion), made with the chain where a kernel may store it (TextureAsk::storeViews) and never after: read
+        // with no lock. 0: none, and a dispatch makes the level's view at its first bind.
+        uint32_t storeWord0 = 0;
+        uint32_t levelStoreTic[fx::kMaxLevels] = {};
     } *chain = nullptr;
 
     // Block-linear (TegraGM20BLayout.h): a chain level as a render target (chainLevelTarget: no memory or header of its own,

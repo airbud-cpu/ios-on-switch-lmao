@@ -109,7 +109,7 @@ static MTLPixelFormat kernelFormat(SwitchMetalTexture *t, SwitchMetalComputeStat
         return MTLPixelFormat(f->stored);
     if (heldInPlanes(t))
         return t->_descriptor.pixelFormat;
-    const bool storable = t->_descriptor.usage & MTLTextureUsageShaderWrite;
+    const bool storable = gm20b::kernelMayStore(t->_descriptor.usage);
     const gm20b::XrForm form = gm20b::xrForm(uint32_t(t->_descriptor.pixelFormat));
     const bool xrSrgbImage = (form == gm20b::XrForm::Bgra10Srgb || form == gm20b::XrForm::Bgr10Srgb) &&
                              t->_raw.type != gm20b::fx::kTexOneDBuffer;
@@ -247,6 +247,14 @@ static MTLTextureDescriptor *kernelDescriptor(SwitchMetalTexture *t, SwitchMetal
     [_cb record:m];
 }
 
+// The size a kernel's explicit imageblock is compiled for: the translator places it in the threadgroup's shared memory
+// (m2v lower/access/imageblock.rs), so the dispatch's kernel is the one made at this size (compute_key.h)
+- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height
+{
+    if (_specialization.bindImageblock(uint32_t(width), uint32_t(height)))
+        _kernelCurrent = false;
+}
+
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage
 {
     if (resource && ![(id)resource isKindOfClass:[SwitchMetalObject class]])
@@ -321,6 +329,9 @@ static MTLTextureDescriptor *kernelDescriptor(SwitchMetalTexture *t, SwitchMetal
         failCommandBuffer(_cb, reason, MTLCommandBufferErrorInvalidResource);
     }
     const bool refused = invalid || unaddressable;
+    if (gm20bCAPassCapture() && _textures[1])
+        gm20bCAPassDispatch(_state->_libraryName, _textures[0] ? _textures[0]->_descriptor : nil,
+                            _textures[1]->_descriptor);
     bool sameShape = _shape.count == dispatch.count && _shape.multi == dispatch.multi;
     for (uint8_t i = 0; sameShape && i < dispatch.count; ++i)
         sameShape = _shape.regions[i].local == dispatch.regions[i].local;
@@ -345,6 +356,7 @@ static MTLTextureDescriptor *kernelDescriptor(SwitchMetalTexture *t, SwitchMetal
                                                               specialization.memory.end());
                     auto ask = std::make_shared<gm20b::KernelDispatch>(specialization.threads.data(), memory,
                                                                        specialization.regionMode);
+                    ask->imageblock(specialization.imageblock[0], specialization.imageblock[1]);
                     for (uint32_t slot = 0; slot < 31; ++slot)
                         if (_textures[slot])
                             ask->texture(slot, kernelDescriptor(_textures[slot], _state, slot, !_unfetchedSamplers),
@@ -359,7 +371,7 @@ static MTLTextureDescriptor *kernelDescriptor(SwitchMetalTexture *t, SwitchMetal
                         const auto key =
                             gm20b::computeKey(state->_air, state->_constants, state->_maxThreads,
                                               state->_multipleOfWidth, specialization.threads.data(), text.memory,
-                                              text.textures, text.samplers, specialization.regionMode);
+                                              text.textures, text.samplers, specialization.regionMode, text.imageblock);
                         run.result.state = gm20b::computeState(*gRM->raw, gm20b::computeKeyHash(key));
                         if (run.result.state) {
                             run.result.retry = false;

@@ -25,6 +25,8 @@ public:
     // `planes`: an RGB10A8_2P_XR10 texture held in Metal's two planes (BoundTexture::planes)
     void texture(uint32_t slot, MTLTextureDescriptor *d, bool planes = false);
     void sampler(uint32_t slot, MTLSamplerDescriptor *d);
+    // The encoder's imageblock size (setImageblockWidth:height:), which a kernel's explicit imageblock is compiled for
+    void imageblock(uint32_t width, uint32_t height);
     const NmbDirectDispatch &dispatch();
 
 private:

@@ -3710,6 +3710,8 @@ fn slice<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, s: &Slice) -> BR
         (true, ImageRef::Heap { group, handle }) => Some(heap_twin(cx, fb, group, handle)?),
         _ => None,
     };
+    // A two-plane texture's plane image, loaded once, outside the loop.
+    let plane_img = plane_image(cx, fb, &s.image)?;
     let body: LoopFn<'_, EmitCx<'c>> = Box::new(move |fb, cx, lc| {
         let k = fb.load(counter, MemAccess::default())?;
         let done = fb.binary(BinOp::UGreaterThanEqual, k, n)?;
@@ -3732,8 +3734,22 @@ fn slice<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, s: &Slice) -> BR
             conv: s.texel.conv,
             lanes: 4,
         };
-        let test = NanTest::for_modes(&cx.plan.families.arith.modes);
-        let texel = to_image(fb, &decl, form, held, cx.decl.families.arith.srgb, test)?;
+        // An extended-range texel's raw code, encoded as Metal writes it.
+        let texel = match s.extended {
+            Some(xr) => {
+                let table = extended_table(cx, xr)?;
+                crate::lower::arith::extended_range::encode(fb, xr, held, table)?
+            }
+            None => {
+                let test = NanTest::for_modes(&cx.plan.families.arith.modes);
+                to_image(fb, &decl, form, held, cx.decl.families.arith.srgb, test)?
+            }
+        };
+        // A two-plane texture's alpha byte, stored into its plane image beside the color word.
+        let plane = match plane_img {
+            Some(p) => Some((p, fb.vector_shuffle(texel, texel, &[1, 1, 1, 1])?)),
+            None => None,
+        };
         let twin = match twin {
             Some((is_bits, img)) => Some(TwinWrite {
                 is_bits,
@@ -3762,10 +3778,10 @@ fn slice<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, s: &Slice) -> BR
         if !s.guard {
             // A level the texture lacks drops the slice, as the null heap element does.
             let Some(within) = within else {
-                return store(fb, (img, at, texel), mem, (twin, None));
+                return store(fb, (img, at, texel), mem, (twin, plane));
             };
             let then: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, _| {
-                store(fb, (img, at, texel), mem, (twin, None))?;
+                store(fb, (img, at, texel), mem, (twin, plane))?;
                 Ok(ArmEnd::FallThrough(Vec::new()))
             });
             fb.if_(cx, within, then, None)?;
@@ -3778,7 +3794,7 @@ fn slice<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, s: &Slice) -> BR
             inb = fb.binary(BinOp::LogicalAnd, inb, within)?;
         }
         let then: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, _| {
-            store(fb, (img, at, texel), mem, (twin, None))?;
+            store(fb, (img, at, texel), mem, (twin, plane))?;
             Ok(ArmEnd::FallThrough(Vec::new()))
         });
         fb.if_(cx, inb, then, None)?;

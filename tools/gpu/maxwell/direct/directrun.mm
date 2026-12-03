@@ -151,7 +151,8 @@ NSDictionary *kernelJson(const gm20b::ComputeRecord &r)
     const gm20b::PackKernel &k = r.kernel;
     NSMutableArray *entries = [NSMutableArray array];
     for (uint32_t i = 0; i < k.entries; i++)
-        [entries addObject:@[ @(k.entry[i].offset), @(k.entry[i].kind), @(k.entry[i].slot), @(k.entry[i].window) ]];
+        [entries
+            addObject:@[ @(k.entry[i].offset), @(k.entry[i].kindLevel), @(k.entry[i].slot), @(k.entry[i].window) ]];
     NSMutableArray *strides = [NSMutableArray array];
     for (const auto &s : k.stageInStride)
         [strides addObject:@[ @(s[0]), @(s[1]) ]];

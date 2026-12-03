@@ -57,6 +57,7 @@ inline NSMutableDictionary *computeRow(const std::string &line, uint64_t stack, 
         }
     }
     gm20b::KernelDispatch dispatch(shape.threads, memory, shape.regionMode);
+    dispatch.imageblock(shape.imageblock[0], shape.imageblock[1]);
     for (const auto &texture : shape.textures) {
         MTLTextureDescriptor *descriptor = [MTLTextureDescriptor new];
         descriptor.pixelFormat = MTLPixelFormat(texture.pixelFormat);

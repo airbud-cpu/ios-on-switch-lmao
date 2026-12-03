@@ -178,7 +178,8 @@ Frame frame(id<MTLCommandQueue> queue, glass_frame::Scene &scene, const Features
     f.sleeps = gRM->stats.scheduledWaits.load(std::memory_order_relaxed) - sleeps0;
     f.committerCalls = gCommitterCalls - mine0;
     [cb waitUntilCompleted];
-    EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted) << cb.error.description.UTF8String;
+    EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted)
+        << cb.error.description.UTF8String << " (" << [[(id)cb valueForKey:@"switchMetalPath"] UTF8String] << ")";
     if (features.signal)
         EXPECT_EQ(scene.signalled.signaledValue, scene.signals) << "frame " << number << "'s signal was not delivered";
     f.otherCalls = gOtherCalls - other0;
@@ -259,6 +260,8 @@ const Row kRows[] = {
     // the worker reads the command buffer's border flag as it enters each encoder ahead (the sanitized run's row)
     {"border", {.border = true}},
     {"waits", {.waitEach = true}},
+    {"compute", {.compute = true}},
+    {"compute-chain", {.computeChain = true}},
     {"all",
      {.heap = true, .backdrop = true, .mips = true, .xr = true, .signal = true, .wait = true, .waitFirst = true}},
 };
@@ -304,6 +307,9 @@ TEST(GM20BFacadeGlassFrame, WhatAControlCenterShapedFrameMeets)
     ASSERT_TRUE(glass_frame::opened().device != nil);
     ASSERT_TRUE(((SwitchMetalTexture *)glass_frame::scene().xr)->_raw.standIn != nullptr)
         << "the pack's conversion state gives BGR10_XR its stand-in";
+    ASSERT_TRUE(glass_frame::opened().kernel != nil);
+    ASSERT_TRUE(gRM->completion->settleTwins(uint64_t(5) * NSEC_PER_SEC))
+        << "the forms the states' creation asks the store for, whose kernel calls are no frame's";
     gCommitter.store(pthread_self());
     kernel_model::arriving.store(countCall);
     const char *at = getenv("TEST_UNDECLARED_OUTPUTS_DIR");
@@ -330,6 +336,33 @@ TEST(GM20BFacadeGlassFrame, WhatAControlCenterShapedFrameMeets)
     // the rows with an event made these calls in their first frames: zero in a steady frame is a count that counts
     EXPECT_GT(gEventCalls.load(), 0u) << "no event import or event word call was seen at all";
     printf("event imports and event words over every row's frames: %llu\n", (unsigned long long)gEventCalls.load());
+}
+
+// A state asks for the kernel of a shape it has not been dispatched in on the store's queue, where the pack is read
+// first (TegraGM20BMetalCompute.mm): until that answers, the dispatch is one whose kernel is not made yet, which the
+// encode ahead stops at and the early schedule refuses. So the first frame a state is dispatched in may lose both from
+// the dispatch on, whether or not the answer came before its commit; every later frame is whole.
+TEST(GM20BFacadeGlassFrame, AStatesFirstDispatchInAShapeIsAskedOnceAndLaterFramesAreWhole)
+{
+    withKernelEvents();
+    ASSERT_TRUE(glass_frame::opened().device != nil);
+    ASSERT_TRUE(gRM->completion->settleTwins(uint64_t(5) * NSEC_PER_SEC));
+    id<MTLCommandQueue> queue = [glass_frame::opened().device newCommandQueue];
+    glass_frame::Scene scene = glass_frame::scene();
+    scene.kernel = glass_frame::blurState(glass_frame::opened().device);
+    ASSERT_TRUE(scene.kernel != nil);
+    const Features features{.compute = true};
+    const Frame first = frame(queue, scene, features, 0, true);
+    EXPECT_EQ(first.encoders, 118);
+    printf("a state's first dispatch: ahead %d of %d, stopped %s, early %s, jobs %zu\n", first.ahead, first.encoders,
+           vetoNames(first.stopped).c_str(), first.early < 0 ? "none" : kEarly[first.early], first.jobs);
+    EXPECT_TRUE(first.ahead == first.encoders - 2 || (first.stopped & VetoOps)) << vetoNames(first.stopped);
+    for (uint32_t n = 1; n < 4; n++) {
+        const Frame later = frame(queue, scene, features, n, true);
+        EXPECT_EQ(later.ahead, later.encoders - 2) << n;
+        EXPECT_EQ(later.stopped | later.veto | later.givenBack, 0u) << n;
+        EXPECT_EQ(later.early, int(gm20b::EarlyOutcome::Made)) << n;
+    }
 }
 
 // A wait for a value its event does not hold yet stops the encode ahead and holds what follows it: nothing after it is

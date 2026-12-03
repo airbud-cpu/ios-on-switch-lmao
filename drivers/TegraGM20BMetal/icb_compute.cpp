@@ -86,7 +86,7 @@ bool ComputeEncoder::icbRegion(Device &dev, const ComputeState &k, const Compute
     for (uint32_t i = 0; i < r.entries; i++) {
         const PackKernelEntry &e = r.entry[i];
         uint32_t *at = set + e.offset / 4;
-        if (e.kind == KernelBuffer) {
+        if (kernelEntryKind(e) == KernelBuffer) {
             const IcbBuffer &b = e.slot < 31 ? buffers[e.slot] : IcbBuffer{};
             const bool ubo = e.offset < kInlineUboBytes && (e.offset % 16) == 0 && (uboMask >> (e.offset / 16) & 1u);
             BufferDescriptor desc;
@@ -101,9 +101,9 @@ bool ComputeEncoder::icbRegion(Device &dev, const ComputeState &k, const Compute
             at[0] = uint32_t(base);
             at[1] = uint32_t(base >> 32);
             at[2] = b.va ? desc.range : 0;
-        } else if (e.kind == KernelTextureTable || e.kind == KernelSamplerTable) {
+        } else if (kernelEntryKind(e) == KernelTextureTable || kernelEntryKind(e) == KernelSamplerTable) {
             tableDescriptor(dev, e, at);
-        } else if (e.kind == KernelSampler) {
+        } else if (kernelEntryKind(e) == KernelSampler) {
             uint32_t tsc = dev.neutralTsc_;
             if (e.slot & kConstexprSamplerSlot) {
                 const uint32_t index = e.slot & ~kConstexprSamplerSlot;
