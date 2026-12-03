@@ -254,6 +254,8 @@ TEST(XnuRecorder, TheHeaderFitsItsPlaceAndReadsBackAsItsSlot)
     h.shot_us = h.ring_us = h.tod_s = h.shot_bytes = h.ring_bytes = h.deflate_bytes = h.tid = h.value = UINT64_MAX;
     h.tod_us = 999999;
     h.ask = h.on_ms = h.blocked_ms = h.runnable_ms = h.ring_lost = UINT32_MAX;
+    for (uint64_t &clock : h.clocks)
+        clock = UINT64_MAX;
     ASSERT_TRUE(switch_recorder_header(text, &h)) << "the widest header fits";
     EXPECT_EQ(text[SWITCH_RECORDER_HEADER - 1], '\n');
     EXPECT_EQ(std::strncmp(text, "SwitchRecorder 2 boot=2693043C", 30), 0);
@@ -274,7 +276,7 @@ TEST(XnuRecorder, TheHeaderIsTheLineToolsPerfReads)
         "3A seq=3 ask=41 reason=hang tid=514 value=320 at=4340000000 shot_at=4340057600 frozen_at=4340096000 "
         "done_at=4340672000 shot_us=3000 ring_us=30000 tod=1795548000.250000 shot=19536 ring=23552 deflate=90"
         "00 ring_lost=0"
-        " on_ms=20 blocked_ms=145 runnable_ms=98";
+        " on_ms=20 blocked_ms=145 runnable_ms=98 cpu_khz=1785000 gpu_khz=768000 emc_khz=1600000 sfi=1";
     switch_recorder_head h{};
     char text[SWITCH_RECORDER_HEADER];
 
@@ -299,6 +301,10 @@ TEST(XnuRecorder, TheHeaderIsTheLineToolsPerfReads)
     h.on_ms = 20;
     h.blocked_ms = 145;
     h.runnable_ms = 98;
+    h.clocks[SWITCH_RECORDER_CLOCK_CPU] = 1785000;
+    h.clocks[SWITCH_RECORDER_CLOCK_GPU] = 768000;
+    h.clocks[SWITCH_RECORDER_CLOCK_EMC] = 1600000;
+    h.clocks[SWITCH_RECORDER_CLOCK_SFI] = 1;
     ASSERT_TRUE(switch_recorder_header(text, &h));
     std::string line(text, sizeof(text));
     line.erase(line.find_last_not_of(" \n") + 1);

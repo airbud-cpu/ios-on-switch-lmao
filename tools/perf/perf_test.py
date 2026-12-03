@@ -205,7 +205,7 @@ REC_HEADER = (
     '3A seq=3 ask=41 reason=hang tid=514 value=320 at=4340000000 shot_at=4340057600 frozen_at=4340096000 '
     'done_at=4340672000 shot_us=3000 ring_us=30000 tod=1795548000.250000 shot=19536 ring=23552 deflate=90'
     '00 ring_lost=0'
-    ' on_ms=20 blocked_ms=145 runnable_ms=98'
+    ' on_ms=20 blocked_ms=145 runnable_ms=98 cpu_khz=1785000 gpu_khz=768000 emc_khz=1600000 sfi=1'
 )
 TESTDATA = Path(__file__).resolve().parent / 'testdata'
 

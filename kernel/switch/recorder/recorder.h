@@ -11,6 +11,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../include/switch/recorder_clock.h"
+
 enum switch_recorder_reason {
     SWITCH_RECORDER_NONE = 0,
     SWITCH_RECORDER_LATE_FRAME, /* the display: a present six periods or more after the one before */
@@ -366,6 +368,7 @@ struct switch_recorder_head {
     uint64_t shot_bytes, ring_bytes, deflate_bytes;
     uint32_t ring_lost; /* 0, or why the capture has no ring: 1 the ring was another process's, 2 no memory for it */
     uint32_t on_ms, blocked_ms, runnable_ms; /* the ask's */
+    uint64_t clocks[SWITCH_RECORDER_CLOCKS]; /* each clock's value when the ring was frozen, 0: never reported */
 };
 
 /* The header text, padded with spaces to SWITCH_RECORDER_HEADER and ended by a newline; false when it does not fit. */
@@ -375,13 +378,15 @@ static inline bool switch_recorder_header(char *out, const struct switch_recorde
         out, SWITCH_RECORDER_HEADER,
         "SwitchRecorder %u boot=%s kernel=%s seq=%u ask=%u reason=%s tid=%llu value=%llu at=%llu shot_at=%llu "
         "frozen_at=%llu done_at=%llu shot_us=%llu ring_us=%llu tod=%llu.%06llu shot=%llu ring=%llu deflate=%llu "
-        "ring_lost=%u on_ms=%u blocked_ms=%u runnable_ms=%u",
+        "ring_lost=%u on_ms=%u blocked_ms=%u runnable_ms=%u cpu_khz=%llu gpu_khz=%llu emc_khz=%llu sfi=%llu",
         SWITCH_RECORDER_VERSION, h->boot, h->kernel, h->seq, h->ask, switch_recorder_reason_name(h->reason),
         (unsigned long long)h->tid, (unsigned long long)h->value, (unsigned long long)h->at,
         (unsigned long long)h->shot_at, (unsigned long long)h->frozen_at, (unsigned long long)h->done_at,
         (unsigned long long)h->shot_us, (unsigned long long)h->ring_us, (unsigned long long)h->tod_s,
         (unsigned long long)h->tod_us, (unsigned long long)h->shot_bytes, (unsigned long long)h->ring_bytes,
-        (unsigned long long)h->deflate_bytes, h->ring_lost, h->on_ms, h->blocked_ms, h->runnable_ms);
+        (unsigned long long)h->deflate_bytes, h->ring_lost, h->on_ms, h->blocked_ms, h->runnable_ms,
+        (unsigned long long)h->clocks[0], (unsigned long long)h->clocks[1], (unsigned long long)h->clocks[2],
+        (unsigned long long)h->clocks[3]);
 
     if (n < 0 || (unsigned)n >= SWITCH_RECORDER_HEADER - 1) {
         return false;
