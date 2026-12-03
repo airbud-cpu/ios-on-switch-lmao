@@ -65,9 +65,8 @@ TEST(SdQueueSource, MergeChains)
     // Worker passes any active slot's LBA range to pickLocked so writes check overlap against active work.
     const std::string worker = body("void NativeSwitchBlock::worker(");
     EXPECT_THAT(worker, HasSubstr("activeRange = {self->pipe.active->lba, self->pipe.active->sectors};"));
-    EXPECT_THAT(
-        worker,
-        HasSubstr("self->pickLocked(&cand->batch.sectors, &cand->batch.count, &activeRange, hwActive ? 1u : 0u)"));
+    EXPECT_TRUE(Search(worker, R"(self->pickLocked\(&cand->batch\.sectors, &cand->batch\.count, &cand->batch\.owes,\s*)"
+                               R"(&activeRange, hwActive \? 1u : 0u\))"));
     // Every request starts unchained.
     EXPECT_TRUE(Search(source, R"(klass,\s*direction == kIODirectionOut,\s*false,\s*false,)"));
 }
@@ -216,4 +215,19 @@ TEST(SdQueueSource, InteractiveIsolationDemotesNonFocalDirectBlockIo)
     EXPECT_THAT(io, HasSubstr("switch_sfi_should_demote_io(current_thread())"));
     EXPECT_THAT(io, HasSubstr("switchSdInteractiveDemote("));
     EXPECT_LT(Index(io, "switchSdInteractiveDemote("), Index(io, "owner->submit(spec)"));
+}
+
+// The pick's shares are settled in card time (SwitchSdPick.h), so every chain that reached the card reports its time:
+// stamped by the interrupt in every build, by the worker when it had to finish the command itself.
+TEST(SdQueueSource, EveryChainReportsItsCardTimeToThePick)
+{
+    const std::string done = body("void NativeSwitchBlock::completeSlot(");
+    EXPECT_THAT(done, HasSubstr("slot.irqAt > slot.issuedAt && !slot.irqDone ? slot.irqAt : switch_now_ns()"));
+    EXPECT_THAT(done, HasSubstr("switchSdNoteServed(&pickState, b.write, b.owes, wireNs)"));
+    EXPECT_LT(Index(done, "switchSdNoteServed("), Index(done, "finishDirect("));
+    const std::string irq = body("void NativeSwitchBlock::interruptHandler(");
+    EXPECT_TRUE(Search(irq, R"(#else\s*sample\.nowNs = switch_now_ns\(\);\s*#endif)"));
+    const std::string prep = body("void NativeSwitchBlock::prepareAndPublishSlot(");
+    EXPECT_THAT(prep, HasSubstr("slot.issuedAt = 0;"));
+    EXPECT_THAT(body("Request *NativeSwitchBlock::pickLocked("), HasSubstr("*owes = picked.owes;"));
 }

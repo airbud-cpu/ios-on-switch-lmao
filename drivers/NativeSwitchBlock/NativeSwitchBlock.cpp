@@ -397,6 +397,7 @@ struct Batch {
     bool cmd23;  // r14-sdcq: framed with Auto CMD23 (a multi-block ADMA2 command while that is on for its direction)
     uint32_t gapSectors;  // r14-sdcq: of `sectors`, those in gaps between the requests (read and discarded)
     SwitchAdmaRefusal why;
+    uint8_t owes;   // the pick's SwitchSdPicked::owes
     int issueStep;  // issue()'s result when the command never reached the card
 #if SWITCH_SD_STATS
     uint64_t beganNs;  // when beginBatch started
@@ -648,7 +649,9 @@ class NativeSwitchBlock : public IOService {
     ClassWait waits[kClasses] = {};        // r6-lows: per class since the last throughput line, under queueLock
     uint64_t passed = 0, passedTotal = 0;  // r6-lows: reads taken before older requests (this line, since boot)
 #endif
-    SwitchSdPickState pickState = {};  // under queueLock
+    // The worker's: its picks (under queueLock) and its chains' reports (completeSlot, without). Reset only once the
+    // worker has stopped (drainQueueLocked).
+    SwitchSdPickState pickState = {};
 #if SWITCH_STATS_IO
     // Raises since boot, under queueLock: XNU's (doSetPriority) and SwitchCryptex's (switch_block_raise), each as calls
     // and the queued requests they raised.
@@ -824,7 +827,7 @@ class NativeSwitchBlock : public IOService {
     void enqueueLocked(Request *request);
     Request *drainQueueLocked();
     void releaseRequestPool();
-    Request *pickLocked(uint32_t *sectors, uint32_t *count, const SwitchLbaRange *inFlight = nullptr,
+    Request *pickLocked(uint32_t *sectors, uint32_t *count, uint8_t *owes, const SwitchLbaRange *inFlight = nullptr,
                         unsigned inFlightCount = 0);
     Request *pickReadLocked(uint32_t *sectors, uint32_t *count);
     void takenLocked(Request *first, uint32_t count, uint64_t pickNs);
@@ -1259,6 +1262,8 @@ void NativeSwitchBlock::interruptHandler(OSObject *owner, void *, IOService *, i
     }
 #if SWITCH_STATS_IO
     sample.nowNs = now;
+#else
+    sample.nowNs = switch_now_ns();
 #endif
     const SwitchSdIrqAction action = self->pipe.onIrq(self->bus, sample, INT_ERRORS, R1_ERRORS, R1_STOP_ERRORS,
                                                       INT_ADMA_ERROR, [self](PipeSlot &next) {
@@ -2460,6 +2465,8 @@ void NativeSwitchBlock::prepareAndPublishSlot(PipeSlot &slot)
     slot.fastIssued = false;
     slot.issueStep = 0;
     slot.irqStatus = 0;
+    slot.issuedAt = 0;
+    slot.irqAt = 0;
     slot.frame = switchSdBlockFrame(sectors, b.write, b.cmd23);
 
     PipeSlot &other = (&slot == &slots[0]) ? slots[1] : slots[0];
@@ -2536,6 +2543,13 @@ void NativeSwitchBlock::completeSlot(PipeSlot &slot, int step)
 {
     Batch &b = slot.batch;
     IOReturn result = kIOReturnSuccess;
+    if (b.direct && slot.issuedAt) {
+        // The interrupt's stamp when the command ended cleanly there; a command the worker had to finish (DAT0 still
+        // busy, an error) ends now.
+        const uint64_t ended = slot.irqAt > slot.issuedAt && !slot.irqDone ? slot.irqAt : switch_now_ns();
+        const uint64_t wireNs = ended > slot.issuedAt ? ended - slot.issuedAt : 0;
+        switchSdNoteServed(&pickState, b.write, b.owes, wireNs);
+    }
     if (b.direct) {
 #if SWITCH_STATS_IO
         if (!step && slot.irqAt && slot.issuedAt) {
@@ -2948,8 +2962,8 @@ int NativeSwitchBlock::controlCommand(uint32_t index, uint32_t argument, uint32_
 
 // The next chain off the queue (queueLock held, queue not empty), unlinked: the head, or a passing read (r6-lows), and the
 // queued requests that continue it on the card.
-Request *NativeSwitchBlock::pickLocked(uint32_t *chainSectors, uint32_t *chainCount, const SwitchLbaRange *inFlight,
-                                       unsigned inFlightCount)
+Request *NativeSwitchBlock::pickLocked(uint32_t *chainSectors, uint32_t *chainCount, uint8_t *owes,
+                                       const SwitchLbaRange *inFlight, unsigned inFlightCount)
 {
     const uint64_t pickNs = switch_now_ns();
 #if SWITCH_RECORDER || SWITCH_STATS_IO
@@ -3063,6 +3077,7 @@ Request *NativeSwitchBlock::pickLocked(uint32_t *chainSectors, uint32_t *chainCo
     takenLocked(first, count, pickNs);
     *chainSectors = sectors;
     *chainCount = count;
+    *owes = picked.owes;
     return first;
 }
 
@@ -3570,8 +3585,8 @@ void NativeSwitchBlock::worker(void *context, wait_result_t)
                 ++self->chainsSinceUnmap;
             PipeSlot *cand = !self->slots[0].inUse ? &self->slots[0] : &self->slots[1];
             cand->batch = {};
-            cand->batch.first =
-                self->pickLocked(&cand->batch.sectors, &cand->batch.count, &activeRange, hwActive ? 1u : 0u);
+            cand->batch.first = self->pickLocked(&cand->batch.sectors, &cand->batch.count, &cand->batch.owes,
+                                                 &activeRange, hwActive ? 1u : 0u);
 #if SWITCH_STATS_IO
             cand->batch.wokeFromIdle = wokeFromIdle;
             wokeFromIdle = false;

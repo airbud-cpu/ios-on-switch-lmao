@@ -4,6 +4,9 @@
 // before starts (worker()). Chains complete in pick order. A "fault" is SpringBoard's main thread taking a page fault: a
 // 4 KiB APFS metadata read, then the 16 KiB data read, each issued 0.3 ms after the previous one completes.
 //
+// slowWrites() puts the card in the state boots 28A64A48 and 15709E9E recorded with its cache full (captures 5, 6 and
+// 28): a write chain holds the card 5.4 ms plus 30 us per KiB, and every fourth one 22 ms.
+//
 // Synchronizes are modelled as SwitchSdWriteFence does them: a barrier of one window begins at a set time with the
 // window's submitted writes as its target, waits while the window has completed fewer, and must not end before every
 // write submitted ahead of it has completed.
@@ -103,6 +106,8 @@ struct Result {
     uint64_t uiWorstNs = 0;     // one UI request, queued to done
     uint64_t lowerWorstNs = 0;  // one request of the background, queued to done
     uint64_t worstByClass[4] = {};
+    uint64_t worstReadByClass[4] = {};  // background reads only
+    uint64_t worstWriteNs = 0;  // one write, queued to done
     uint64_t replayWorstNs = 0;  // one boot replay read, queued to done
     uint64_t syncWorstNs = 0;    // one synchronize barrier, began to completed
     uint64_t endNs = 0;
@@ -154,6 +159,11 @@ public:
         awaitAll = true;
     }
 
+    void slowWrites()
+    {
+        slow = true;
+    }
+
     // pickLocked after a chain did not fit: requests merge only with the requests right behind them.
     void mergeOnlyBehind()
     {
@@ -201,6 +211,10 @@ private:
     bool fencing = false;
     bool anywhere = true;
     bool awaitAll = false;
+    bool slow = false;
+    unsigned slowWritesDone = 0;
+    uint8_t pickedOwes = 0, activeOwes = 0, preparedOwes = 0;
+    uint64_t activeBeganNs = 0;
     uint64_t wakeNs = 0;
     std::vector<Sync> planned;
     size_t plannedAt = 0;
@@ -306,23 +320,38 @@ private:
         }
         if (active.empty()) {
             active = pick();
-            activeEnd = now + chainNs(active);
+            activeOwes = pickedOwes;
+            start();
         }
-        if (prepared.empty())
+        if (prepared.empty()) {
             prepared = pick();
+            preparedOwes = pickedOwes;
+        }
+    }
+
+    void start()
+    {
+        activeBeganNs = now;
+        activeEnd = now + chainNs(active);
     }
 
     void finishActive()
     {
         now = activeEnd;
         const std::vector<Request *> done = active;
+        if (rule == Rule::kNew)
+            switchSdNoteServed(&state, done.front()->write, activeOwes, now - activeBeganNs);
         active = prepared;
+        activeOwes = preparedOwes;
         prepared.clear();
-        if (active.empty())
+        if (active.empty()) {
             active = pick();
+            activeOwes = pickedOwes;
+        }
         if (!active.empty())
-            activeEnd = now + chainNs(active);
+            start();
         prepared = pick();
+        preparedOwes = pickedOwes;
         for (Request *r : done)
             complete(r);
         if (!done.empty() && done.front()->write) {
@@ -351,9 +380,13 @@ private:
         r->doneNs = now;
         r->done = true;
         const uint64_t latency = now - r->queuedNs;
+        if (r->write)
+            result.worstWriteNs = std::max(result.worstWriteNs, latency);
         if (!r->ui) {
             result.lowerWorstNs = std::max(result.lowerWorstNs, latency);
             result.worstByClass[r->klass] = std::max(result.worstByClass[r->klass], latency);
+            if (!r->write)
+                result.worstReadByClass[r->klass] = std::max(result.worstReadByClass[r->klass], latency);
             if (r->replay)
                 result.replayWorstNs = std::max(result.replayWorstNs, latency);
             return;
@@ -370,13 +403,17 @@ private:
         }
     }
 
-    static uint64_t chainNs(const std::vector<Request *> &chain)
+    uint64_t chainNs(const std::vector<Request *> &chain)
     {
         if (chain.empty())
             return 0;
         const uint64_t low = chain.front()->lba;
         const uint64_t high = chain.back()->lba + chain.back()->sectors;
-        return serviceNs(static_cast<uint32_t>(high - low), chain.front()->write);
+        const auto sectors = static_cast<uint32_t>(high - low);
+        if (!slow || !chain.front()->write)
+            return serviceNs(sectors, chain.front()->write);
+        const uint64_t base = ++slowWritesDone % 4 == 0 ? 22 * kMs : 5400 * kUs;
+        return base + static_cast<uint64_t>(sectors) * kSector / 1024 * 30 * kUs;
     }
 
     // pickLocked's fallback: `first` and the requests right behind it that continue it on the card, in its window and
@@ -436,6 +473,7 @@ private:
 
     std::vector<Request *> pick()
     {
+        pickedOwes = 0;
         if (!head)
             return {};
         Request *prev = nullptr;
@@ -452,6 +490,7 @@ private:
                 switchSdPick(head, awaitedBeforeNs, now, &state, urgentBeforeNs, syncBeganNs);
             first = picked.first;
             prev = picked.prev;
+            pickedOwes = picked.owes;
         }
         for (const Request *older = head; first->write && older != first; older = older->next)
             result.writesFirst = result.writesFirst && !older->write;
