@@ -56,8 +56,8 @@ inline uint64_t threadNamed(const char *name)
     for (mach_msg_type_number_t i = 0; i < count; ++i) {
         thread_extended_info_data_t info{};
         mach_msg_type_number_t size = THREAD_EXTENDED_INFO_COUNT;
-        if (!found && thread_info(list[i], THREAD_EXTENDED_INFO, reinterpret_cast<thread_info_t>(&info), &size) ==
-                          KERN_SUCCESS &&
+        if (!found &&
+            thread_info(list[i], THREAD_EXTENDED_INFO, reinterpret_cast<thread_info_t>(&info), &size) == KERN_SUCCESS &&
             strcmp(info.pth_name, name) == 0) {
             thread_identifier_info_data_t ident{};
             mach_msg_type_number_t identSize = THREAD_IDENTIFIER_INFO_COUNT;

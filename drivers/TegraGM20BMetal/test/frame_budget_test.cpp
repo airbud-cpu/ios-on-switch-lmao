@@ -13,6 +13,9 @@
 #import <IOSurface/IOSurface.h>
 
 #include <gtest/gtest.h>
+
+#include "bazel/testing/source_text.h"
+
 #include <cstdio>
 #include <fstream>
 #include <string>
@@ -90,8 +93,7 @@ struct Meter {
     }
 };
 
-template <typename Call>
-void step(Meter &m, Step s, Call &&call)
+template <typename Call> void step(Meter &m, Step s, Call &&call)
 {
     const uint64_t before = instructions();
     call();
@@ -223,7 +225,8 @@ void pass(Meter &m, id<MTLCommandBuffer> cb, id<MTLTexture> target, bool clear, 
         [e setRenderPipelineState:o.state];
     });
     for (int i = 0; i < draws; i++) {
-        const float transform[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, float((frame + uint32_t(i)) % 7) * 0.01f, 0, 0, 1};
+        const float transform[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, float((frame + uint32_t(i)) % 7) * 0.01f,
+                                     0, 0, 1};
         const float colour[4] = {float(i % 5) / 5, 0.25f, 0.5f, 1};
         const NSUInteger offset = NSUInteger(i % 64) * 64;
         if (!i)
@@ -280,8 +283,10 @@ void lightFrame(Meter &m, id<MTLCommandBuffer> cb, int passes, int draws, uint32
 // Control Center's shape: two passes of the scene, sixteen glass elements of seven passes each (a copy of the scene, a
 // downsample chain, two blurs and the composite back) whose five intermediates come from the heap and go back to it,
 // two more over the scene, then the framebuffer's: 117 passes, 129 draws, 80 heap textures. Without `heap` the
-// intermediates are textures kept across frames; `draws`: each element pass's
-void glassFrame(Meter &m, id<MTLCommandBuffer> cb, uint32_t frame, bool heap = true, int draws = 1)
+// intermediates are textures kept across frames; `draws`: each element pass's; `keptSources`: its passes draw into the
+// heap's textures and sample the kept ones
+void glassFrame(Meter &m, id<MTLCommandBuffer> cb, uint32_t frame, bool heap = true, int draws = 1,
+                bool keptSources = false)
 {
     Scene &s = scene();
     id<MTLTexture> dest = s.targets[0];
@@ -293,12 +298,13 @@ void glassFrame(Meter &m, id<MTLCommandBuffer> cb, uint32_t frame, bool heap = t
             step(m, HeapTexture, [&] {
                 levels[size_t(level)] = [s.heap newTextureWithDescriptor:s.levels[size_t(level)]];
             });
+        const std::vector<id<MTLTexture>> &from = keptSources ? s.kept : levels;
         pass(m, cb, levels[0], true, dest, draws, frame);
         for (int level = 1; level < kLevels; level++)
-            pass(m, cb, levels[size_t(level)], true, levels[size_t(level - 1)], draws, frame);
-        pass(m, cb, levels[kLevels], true, levels[kLevels - 1], draws, frame);
-        pass(m, cb, levels[kLevels - 1], true, levels[kLevels], draws, frame);
-        pass(m, cb, dest, false, levels[kLevels - 1], draws, frame);
+            pass(m, cb, levels[size_t(level)], true, from[size_t(level - 1)], draws, frame);
+        pass(m, cb, levels[kLevels], true, from[kLevels - 1], draws, frame);
+        pass(m, cb, levels[kLevels - 1], true, from[kLevels], draws, frame);
+        pass(m, cb, dest, false, from[kLevels - 1], draws, frame);
         for (int level = 0; heap && level <= kLevels; level++)
             step(m, HeapTextureFree, [&] {
                 [levels[size_t(level)] makeAliasable];
@@ -312,7 +318,7 @@ void glassFrame(Meter &m, id<MTLCommandBuffer> cb, uint32_t frame, bool heap = t
 
 struct Shape {
     int passes, draws;  // passes 0: the glass frame, of `draws` draws an element pass (-1: one)
-    bool heap = true;
+    bool heap = true, keptSources = false;
 };
 
 // What one frame cost: the recording thread by step, the submit worker's instructions less the model's, and the kernel
@@ -347,7 +353,7 @@ Cost frame(const Shape &shape, uint32_t number, uint64_t workerTid, uint64_t hou
         if (shape.passes)
             lightFrame(c.meter, cb, shape.passes, shape.draws, number);
         else
-            glassFrame(c.meter, cb, number, shape.heap, shape.draws < 0 ? 1 : shape.draws);
+            glassFrame(c.meter, cb, number, shape.heap, shape.draws < 0 ? 1 : shape.draws, shape.keptSources);
         step(c.meter, Commit, [&] {
             [cb commit];
         });
@@ -440,7 +446,9 @@ TEST(GM20BFrameBudget, EachStepOfAFrameUnderItsCeiling)
     const Cost light = fewest({15, 90}, worker, housekeeping), morePasses = fewest({30, 90}, worker, housekeeping),
                moreDraws = fewest({15, 180}, worker, housekeeping), glass = fewest({0, -1}, worker, housekeeping),
                keptGlass = fewest({0, -1, false}, worker, housekeeping),
-               emptyGlass = fewest({0, 0}, worker, housekeeping);
+               emptyGlass = fewest({0, 0}, worker, housekeeping),
+               emptyKeptGlass = fewest({0, 0, false}, worker, housekeeping),
+               keptSourceGlass = fewest({0, -1, true, true}, worker, housekeeping);
     const char *at = getenv("TEST_UNDECLARED_OUTPUTS_DIR");
     std::ofstream report(std::string(at ? at : harness::dir().c_str()) + "/frame_budget.txt");
     char line[512];
@@ -485,6 +493,14 @@ TEST(GM20BFrameBudget, EachStepOfAFrameUnderItsCeiling)
              (unsigned long long)emptyGlass.worker, double(emptyGlass.worker) / 117);
     put(line);
     snprintf(line, sizeof line,
+             "frame budget: the worker's instructions a glass frame by what its element passes draw into and sample: "
+             "fresh into fresh %llu, kept into kept %llu, kept sources into fresh targets %llu; drawing nothing: fresh "
+             "%llu, kept %llu\n",
+             (unsigned long long)glass.worker, (unsigned long long)keptGlass.worker,
+             (unsigned long long)keptSourceGlass.worker, (unsigned long long)emptyGlass.worker,
+             (unsigned long long)emptyKeptGlass.worker);
+    put(line);
+    snprintf(line, sizeof line,
              "frame budget: the housekeeping thread's most instructions in a frame: light %llu, glass %llu\n",
              (unsigned long long)light.housekeeping, (unsigned long long)glass.housekeeping);
     put(line);
@@ -519,51 +535,70 @@ TEST(GM20BFrameBudget, EachObjectAFrameMakesUnderItsCeiling)
         id (^make)(void);
     };
 
-    const Object objects[] = {
-        {"new memoryless texture", 2, 5900,
-         ^id {
-             return [o.device newTextureWithDescriptor:memoryless];
-         }},
-        {"new texture view", 2, 5900,
-         ^id {
-             return [s.targets[0] newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
-         }},
-        {"new texture over a known surface", 3, 10500,
-         ^id {
-             return [o.device newTextureWithDescriptor:over iosurface:surface plane:0];
-         }},
-        {"new render state the pack holds", 3, 42000,
-         ^id {
-             return [o.device newRenderPipelineStateWithDescriptor:o.descriptor error:nil];
-         }},
-    };
-    const char *at = getenv("TEST_UNDECLARED_OUTPUTS_DIR");
-    std::ofstream report(std::string(at ? at : harness::dir().c_str()) + "/frame_budget_objects.txt");
-    for (const Object &object : objects) {
-        uint64_t makes = UINT64_MAX, frees = UINT64_MAX;
-        for (int round = 0; round < kWarm + kRounds; round++)
-            @autoreleasepool {
-                const uint64_t a = instructions();
-                id made = object.make();
-                const uint64_t b = instructions();
-                ASSERT_NE(made, nil) << object.name;
-                const uint64_t c = instructions();
-                made = nil;
-                const uint64_t d = instructions();
-                if (round >= kWarm) {
-                    makes = std::min(makes, b - a - std::min(b - a, readCost()));
-                    frees = std::min(frees, d - c - std::min(d - c, readCost()));
-                }
+    const Object objects[] = {{"new memoryless texture", 2, 5900,
+                               ^id{
+                                   return [o.device newTextureWithDescriptor:memoryless];
+}
+}
+
+, {"new texture view", 2, 5900,
+   ^id{
+       return [s.targets[0] newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
+}
+}
+, {"new texture over a known surface", 3, 10500,
+   ^id{
+       return [o.device newTextureWithDescriptor:over iosurface:surface plane:0];
+}
+}
+, {"new render state the pack holds", 3, 42000,
+   ^id{
+       return [o.device newRenderPipelineStateWithDescriptor:o.descriptor error:nil];
+}
+}
+,
+}
+;
+const char *at = getenv("TEST_UNDECLARED_OUTPUTS_DIR");
+std::ofstream report(std::string(at ? at : harness::dir().c_str()) + "/frame_budget_objects.txt");
+for (const Object &object : objects) {
+    uint64_t makes = UINT64_MAX, frees = UINT64_MAX;
+    for (int round = 0; round < kWarm + kRounds; round++)
+        @autoreleasepool {
+            const uint64_t a = instructions();
+            id made = object.make();
+            const uint64_t b = instructions();
+            ASSERT_NE(made, nil) << object.name;
+            const uint64_t c = instructions();
+            made = nil;
+            const uint64_t d = instructions();
+            if (round >= kWarm) {
+                makes = std::min(makes, b - a - std::min(b - a, readCost()));
+                frees = std::min(frees, d - c - std::min(d - c, readCost()));
             }
-        char line[256];
-        snprintf(line, sizeof line,
-                 "frame budget: %-34s | %8llu instructions (%.1f us at 1785 a us), its release %llu (%.1f us) | "
-                 "target %.0f us\n",
-                 object.name, (unsigned long long)makes, double(makes) / kInstructionsPerUs,
-                 (unsigned long long)frees, double(frees) / kInstructionsPerUs, object.targetUs);
-        report << line;
-        fputs(line, stdout);
-        EXPECT_LE(makes, object.ceiling) << object.name;
+        }
+    char line[256];
+    snprintf(line, sizeof line,
+             "frame budget: %-34s | %8llu instructions (%.1f us at 1785 a us), its release %llu (%.1f us) | "
+             "target %.0f us\n",
+             object.name, (unsigned long long)makes, double(makes) / kInstructionsPerUs, (unsigned long long)frees,
+             double(frees) / kInstructionsPerUs, object.targetUs);
+    report << line;
+    fputs(line, stdout);
+    EXPECT_LE(makes, object.ceiling) << object.name;
+}
+}
+
+// A debug build's recording thread does what a release one's does: no call of an encoder compiles work for
+// diagnostics alone. A count only the rates line prints is a stats build's (SWITCH_METAL_STAT, off by default).
+TEST(GM20BFrameBudget, AnEncodersCallsCarryNoDiagnosticOnlyWork)
+{
+    for (const char *file : {"../TegraGM20BMetalRenderEncoder.mm", "../TegraGM20BMetalBindings.mm"}) {
+        const std::string source = switch_ios::test::SourceText(file);
+        ASSERT_FALSE(source.empty()) << file;
+        EXPECT_EQ(source.find("SWITCH_METAL_DIAGNOSTIC("), std::string::npos) << file;
+        EXPECT_EQ(source.find("#if SWITCH_METAL_DIAGNOSTICS"), std::string::npos) << file;
+        EXPECT_EQ(source.find("defined(SWITCH_DEBUG) || SWITCH_DEBUG"), std::string::npos) << file;
     }
 }
 

@@ -5806,6 +5806,21 @@ RECORD_COST_BUILDS = [
     ),
 ]
 
+# And as the console runs a debug build by default: its diagnostics, none of the opt-in stats or profile
+# (--//bazel:stats_gpu), which every other host build of the plugin has on
+BUDGET_BUILDS = RECORD_COST_BUILDS + [
+    (
+        "_o2_console",
+        [
+            "-O2",
+            "-DSWITCH_STATS_GPU=0",
+            "-DSWITCH_PROF_GPU=0",
+            "-Wno-macro-redefined",
+            "-Wno-error",
+        ],
+    ),
+]
+
 # The facade and runtime at the plugin's -O2 (gpu/defs.bzl _PLUGIN_CFLAGS), as debug builds have them and with
 # SWITCH_DEBUG=0 as release builds do: what record_cost_test times the recording thread over
 [host_library(
@@ -5825,7 +5840,7 @@ RECORD_COST_BUILDS = [
     cxx_std = "c++17",
     sanitize = False,
     deps = METAL_HOST_DEPS,
-) for suffix, extra in RECORD_COST_BUILDS]
+) for suffix, extra in BUDGET_BUILDS]
 
 [host_library(
     name = "runtime_plugin_host" + suffix,
@@ -5834,7 +5849,7 @@ RECORD_COST_BUILDS = [
     cxx_std = "c++17",
     sanitize = False,
     deps = METAL_HOST_DEPS + ["//kits/SwitchGM20BEmit:emit_ndebug"],
-) for suffix, extra in RECORD_COST_BUILDS]
+) for suffix, extra in BUDGET_BUILDS]
 
 # What recording a compositor scale frame costs the recording thread through the facade over the kernel model
 # (record_cost_test.cpp): with the plugin's debug diagnostics, and without them
@@ -5850,7 +5865,8 @@ RECORD_COST_BUILDS = [
 ) for suffix, extra in RECORD_COST_BUILDS]
 
 # The frame path's budget (frame_budget_test.cpp): instructions a call on the recording thread, the submit worker's a
-# pass and a draw, and a frame's kernel calls, each under a ceiling; as debug builds have the plugin and as release does
+# pass and a draw, and a frame's kernel calls, each under a ceiling; with every diagnostic on, as release has the plugin
+# and as the console's default debug build has it. The last two differ by what exists only because of SWITCH_DEBUG.
 [facade_test(
     name = "frame_budget" + suffix.replace("_o2", "") + "_test",
     srcs = [
@@ -5858,8 +5874,12 @@ RECORD_COST_BUILDS = [
         "frame_budget_test.cpp",
     ],
     copts = extra,
+    data = [
+        "//drivers/TegraGM20BMetal:TegraGM20BMetalBindings.mm",
+        "//drivers/TegraGM20BMetal:TegraGM20BMetalRenderEncoder.mm",
+    ],
     plugin = "_host" + suffix,
-) for suffix, extra in RECORD_COST_BUILDS]
+) for suffix, extra in BUDGET_BUILDS]
 
 facade_test(
     name = "facade_open_test",

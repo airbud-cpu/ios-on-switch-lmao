@@ -904,6 +904,7 @@ extern "C" kern_return_t IOConnectCallStructMethod(mach_port_t connection, uint3
     if (const auto hook = kernel_model::arriving.load(std::memory_order_acquire))
         if (const int kr = hook(method, input); kr != KERN_SUCCESS)
             return kr;
+
     struct Returned {
         uint32_t method;
 
@@ -913,6 +914,7 @@ extern "C" kern_return_t IOConnectCallStructMethod(mach_port_t connection, uint3
                 hook(method);
         }
     } returned{method};
+
     kernel_model::Model &model = kernel_model::connected(connection);
     std::unique_lock<std::mutex> hold(kernel_model::callLock, std::defer_lock);
     if (method != TegraGM20BMethodWaitFence && method != kernel_model::kMethodCompileWait)
