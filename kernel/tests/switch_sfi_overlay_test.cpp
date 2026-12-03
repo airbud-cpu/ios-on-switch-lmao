@@ -37,7 +37,15 @@ TEST(SwitchSfiOverlay, FocalKernelOptedOutAndUiHelperClassesAreNeverThrottled)
     EXPECT_EQ(switch_sfi_interactive_offtime(SWITCH_SFI_CLASS_RUNAWAY_MITIGATION), SWITCH_SFI_OFFTIME_BG_USECS);
     EXPECT_EQ(switch_sfi_interactive_offtime(SWITCH_SFI_CLASS_UTILITY), SWITCH_SFI_OFFTIME_UTILITY_USECS);
     EXPECT_EQ(switch_sfi_interactive_offtime(SWITCH_SFI_CLASS_MANAGED_NONFOCAL), SWITCH_SFI_OFFTIME_MANAGED_USECS);
-    EXPECT_GE(SWITCH_SFI_WINDOW_USECS - SWITCH_SFI_OFFTIME_BG_USECS, 20000u);
+}
+
+TEST(SwitchSfiOverlay, NoClassIsOffForAWholeRefreshPeriodAndEachKeepsAThirdOfTheWindow)
+{
+    for (uint32_t i = 0; i < kMaxClass; ++i) {
+        const uint64_t off = switch_sfi_interactive_offtime(i);
+        EXPECT_LT(off, SWITCH_SFI_REFRESH_USECS) << "class " << i;
+        EXPECT_GE((SWITCH_SFI_WINDOW_USECS - off) * 3, SWITCH_SFI_WINDOW_USECS) << "class " << i;
+    }
 }
 
 TEST(SwitchSfiOverlay, ComposePassthroughWhenInteractiveOff)
@@ -133,13 +141,10 @@ TEST(SwitchSfiOverlay, BothKernelsGuardPromotionsAndDemoteNonFocalIo)
         EXPECT_THAT(demoteIo, HasSubstr("THREAD_QOS_UTILITY")) << tree;
         EXPECT_THAT(demoteIo, HasSubstr("tep_sfi_managed")) << tree;
 
+        // Apple's code counts an SFI un-throttle as an interrupt wakeup of its task; ours does the same.
         const std::string threadUnblock = Body(spC, "\nthread_unblock(");
         ASSERT_FALSE(threadUnblock.empty()) << tree;
-        const size_t sfiGuard = threadUnblock.find("thread->sfi_wait_class == SFI_CLASS_UNSPECIFIED");
-        const size_t calloutWake = threadUnblock.find("cthread->callout_woke_thread = TRUE;");
-        ASSERT_NE(sfiGuard, std::string::npos) << tree;
-        ASSERT_NE(calloutWake, std::string::npos) << tree;
-        EXPECT_LT(sfiGuard, calloutWake) << tree;
+        EXPECT_THAT(threadUnblock, testing::Not(HasSubstr("sfi_wait_class"))) << tree;
 
         const std::string userPromo = Body(tpC, "\nthread_recompute_user_promotion_locked(");
         ASSERT_FALSE(userPromo.empty()) << tree;

@@ -31,10 +31,15 @@ enum {
     SWITCH_SFI_CLASS_RUNAWAY_MITIGATION = 0x11,
 };
 
-#define SWITCH_SFI_WINDOW_USECS          50000ULL
-#define SWITCH_SFI_OFFTIME_BG_USECS      30000ULL
-#define SWITCH_SFI_OFFTIME_UTILITY_USECS 25000ULL
-#define SWITCH_SFI_OFFTIME_MANAGED_USECS 20000ULL
+/*
+ * Every off-time stays under one 60 Hz refresh period: a UI thread that waits on a throttled thread through a
+ * semaphore or condition variable, which promotes nobody, then loses one frame at most.
+ */
+#define SWITCH_SFI_REFRESH_USECS         16666ULL
+#define SWITCH_SFI_WINDOW_USECS          26000ULL
+#define SWITCH_SFI_OFFTIME_BG_USECS      16000ULL
+#define SWITCH_SFI_OFFTIME_UTILITY_USECS 13000ULL
+#define SWITCH_SFI_OFFTIME_MANAGED_USECS 10000ULL
 
 /*
  * Only throttle background, utility, and SFI-managed non-focal classes, matching

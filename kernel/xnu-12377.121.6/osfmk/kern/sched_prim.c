@@ -972,22 +972,15 @@ thread_unblock(
 	} else if (thread_get_tag_internal(cthread) & THREAD_TAG_CALLOUT) {
 		/* TODO: what about an interrupt that does a wake taken on a callout thread? */
 		if (cthread->callout_woken_from_icontext) {
-#if CONFIG_SCHED_SFI
-			/* SFI on-timer runs on a callout thread; un-throttling a deferred thread is not an interrupt wakeup of its task. */
-			if (thread->sfi_wait_class == SFI_CLASS_UNSPECIFIED) {
-#endif
-				ledger_credit_sched(thread, thread->t_ledger,
-				    task_ledgers.interrupt_wakeups, 1);
-				thread->thread_callout_interrupt_wakeups++;
+			ledger_credit_sched(thread, thread->t_ledger,
+			    task_ledgers.interrupt_wakeups, 1);
+			thread->thread_callout_interrupt_wakeups++;
 
-				if (cthread->callout_woken_from_platform_idle) {
-					ledger_credit_sched(thread, thread->t_ledger,
-					    task_ledgers.platform_idle_wakeups, 1);
-					thread->thread_callout_platform_idle_wakeups++;
-				}
-#if CONFIG_SCHED_SFI
+			if (cthread->callout_woken_from_platform_idle) {
+				ledger_credit_sched(thread, thread->t_ledger,
+				    task_ledgers.platform_idle_wakeups, 1);
+				thread->thread_callout_platform_idle_wakeups++;
 			}
-#endif
 
 			cthread->callout_woke_thread = TRUE;
 		}
