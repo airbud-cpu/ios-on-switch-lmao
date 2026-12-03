@@ -525,16 +525,17 @@ TEST(SdPick, SlowWritesAreSharedByCardTimeNotByChains)
 
 // The same stretch for the requests nothing is waiting on by name: a tier-2 reader may hold a user-space lock the UI
 // wants (capture 6: the Objective-C runtime lock, behind a page-in; capture 5's head waited 5.3 s). Their bound is what
-// a fifth of the card gives them: tier 0 keeps the rest (ALowerTierStreamTakesAtMostAFifthOfTheCardFromTierZero).
+// one chain in nine or one in 50 ms gives them, served without fail: tier 0 keeps the rest
+// (ALowerTierStreamCostsTierZeroNoMoreThanBefore).
 TEST(SdPick, AStarvedBacklogDrainsWhileWritesAreSlow)
 {
     const Result after = runSlow(flusherUnderPageIns(), 0);
     std::printf("slow writes under page-ins: worst tier-2 read %.1f ms\n", after.worstReadByClass[2] / 1e6);
-    EXPECT_LT(after.worstReadByClass[2], 750 * kMs);
+    EXPECT_LT(after.worstReadByClass[2], 1400 * kMs);
 }
 
-// A queue the card can only just serve: tier-0 reads take 87% of it and 200 tier-2 reads wait. Past 200 ms the backlog
-// drains on a fifth of the card, and the tier-0 reads, short of 7% of it meanwhile, queue up to 34 ms.
+// A queue the card can only just serve: tier-0 reads take 87% of it and 200 tier-2 reads wait. The backlog drains on
+// one chain in nine, which the tier-0 reads can spare: they wait no longer than they would alone.
 TEST(SdPick, AStarvedBacklogDrainsUnderATierZeroFlood)
 {
     std::vector<Arrival> load;
@@ -546,8 +547,8 @@ TEST(SdPick, AStarvedBacklogDrainsUnderATierZeroFlood)
     const Result after = run(Rule::kNew, load, false, 0);
     std::printf("tier-0 flood over 200 tier-2 reads: worst tier-2 read %.1f ms, worst tier-0 read %.1f ms\n",
                 after.worstReadByClass[2] / 1e6, after.worstReadByClass[0] / 1e6);
-    EXPECT_LT(after.worstReadByClass[2], 1000 * kMs);
-    EXPECT_LT(after.worstReadByClass[0], 45 * kMs);
+    EXPECT_LT(after.worstReadByClass[2], 1200 * kMs);
+    EXPECT_LT(after.worstReadByClass[0], 5 * kMs);
 }
 
 namespace {
@@ -576,20 +577,32 @@ Result runStreams(unsigned tier0, unsigned tier2)
 
 }  // namespace
 
-// More asked of the card than it has, for as long as the test runs: every later head of the tier-2 stream has waited
-// 200 ms too, so whatever share the starved head has is tier 0's loss for good. It is a fifth of the card's time.
-// Tier 0 asking for less than the other four fifths waits no longer than it would alone; the stream's wait grows with
-// the overload, which is the side that gives.
-TEST(SdPick, ALowerTierStreamTakesAtMostAFifthOfTheCardFromTierZero)
+// More asked of the card than it has, for as long as the test runs: every later head of the tier-2 stream is starved
+// too, so whatever share the starved head has is tier 0's loss for good. Tier 0 must lose no more to it than it did on
+// the rules before the shares were settled in card time (e16947b3d, whose flaw was a head that could go unserved, not
+// one served too often). `base` is what those rules give for the same arrivals: worst tier-0 read, worst UI request.
+// The stream's wait grows with the overload, which is the side that gives.
+TEST(SdPick, ALowerTierStreamCostsTierZeroNoMoreThanBefore)
 {
     const Result under = runStreams(57, 25);
     EXPECT_LT(under.worstReadByClass[0], 5 * kMs);
     EXPECT_LT(under.worstReadByClass[2], 50 * kMs);
-    for (const unsigned tier0 : {57u, 65u, 75u}) {
-        const Result over = runStreams(tier0, 49);
-        EXPECT_LT(over.worstReadByClass[0], 10 * kMs);
-        EXPECT_LT(over.uiWorstNs, 10 * kMs);
-        EXPECT_LT(over.uiTotalNs, 150 * kMs);
+
+    struct {
+        unsigned tier0;
+        uint64_t baseTier0Us, baseUiUs;
+    } const loads[] = {{57, 2600, 2700}, {65, 3400, 3400}, {75, 5100, 4900},
+                       {80, 7500, 7100}, {85, 11400, 10800}, {90, 41400, 33700}};
+    constexpr uint64_t kSlackUs = 100;  // the base figures were read to a tenth of a millisecond
+    for (const auto &load : loads) {
+        const Result over = runStreams(load.tier0, 49);
+        EXPECT_LE(over.worstReadByClass[0], (load.baseTier0Us + kSlackUs) * kUs) << "tier 0 at " << load.tier0 << "%";
+        EXPECT_LE(over.uiWorstNs, (load.baseUiUs + kSlackUs) * kUs) << "tier 0 at " << load.tier0 << "%";
+        if (load.tier0 <= 75) {
+            EXPECT_LT(over.worstReadByClass[0], 10 * kMs);
+            EXPECT_LT(over.uiWorstNs, 10 * kMs);
+            EXPECT_LT(over.uiTotalNs, 150 * kMs);
+        }
     }
 }
 
@@ -618,24 +631,24 @@ TEST(SdPick, TheHeadsTurnsOweOnTheirOwnAccount)
     SwitchSdPickState state = {};
     const uint8_t headTurn = kSwitchSdOweHead | kSwitchSdOweHeadTurn;
     switchSdNoteServed(&state, false, headTurn, 750 * kUs);
-    EXPECT_EQ(state.headOwedNs, 3 * kMs);
+    EXPECT_EQ(state.headOwedNs, 6 * kMs);
     EXPECT_EQ(state.readOwedNs, 0u);
     EXPECT_FALSE(state.slowShares);
     switchSdNoteServed(&state, true, kSwitchSdOweUrgent, kSwitchSdShareChainNs + 2 * kMs);
     EXPECT_EQ(state.readOwedNs, kMs);
-    EXPECT_EQ(state.headOwedNs, 3 * kMs);
+    EXPECT_EQ(state.headOwedNs, 6 * kMs);
     switchSdNoteServed(&state, false, 0, kSwitchSdReadFloorNs + 2 * kMs);
     EXPECT_EQ(state.readOwedNs, 0u);
-    EXPECT_EQ(state.headOwedNs, kMs);
+    EXPECT_EQ(state.headOwedNs, 4 * kMs);
     switchSdNoteServed(&state, false, headTurn, 100 * kMs);
     EXPECT_EQ(state.headOwedNs, kSwitchSdHeadOwedCapNs);
 
     std::vector<Request> q(2);
     q[0] = {&q[1], 0, 8, 3, false, false, 0, 0, false, 0};
     q[1] = {nullptr, 200, 8, 0, false, false, 0, 1, false, 0};
-    const uint64_t now = kSwitchSdStarveUrgentNs + kMs;
+    const uint64_t now = kSwitchSdStarveNs + kMs;
     state.lowerDueNs = now + kSwitchSdShareNs;
-    state.passes = 1;
+    state.passes = kSwitchSdShareChains;
     EXPECT_EQ(switchSdPick(q.data(), kNoSync, now, &state).first, &q[1]);
     state.headOwedNs = 0;
     EXPECT_EQ(switchSdPick(q.data(), kNoSync, now, &state).first, &q[0]);
@@ -720,10 +733,10 @@ TEST(SdPick, AnAgedWriteShareDoesNotKeepTheStarvedHeadOut)
     q[0] = {&q[1], 0, 8, 3, false, false, 0, 0, false, 0};
     q[1] = {&q[2], 100, 8, 0, true, false, 0, 1, false, 0};
     q[2] = {nullptr, 200, 8, 0, false, false, 0, 2, false, 0};
-    const uint64_t now = kSwitchSdStarveUrgentNs + kSwitchSdMetaWriteUrgentNs;
+    const uint64_t now = kSwitchSdStarveNs + kSwitchSdMetaWriteUrgentNs;
     SwitchSdPickState state = {};
     state.lowerDueNs = now + kSwitchSdShareNs;
-    state.passes = 1;
+    state.passes = kSwitchSdShareChains;
     state.shareWentLast = true;
     SwitchSdPicked<Request> picked = switchSdPick(q.data(), kNoSync, now, &state);
     EXPECT_EQ(picked.first, &q[0]);

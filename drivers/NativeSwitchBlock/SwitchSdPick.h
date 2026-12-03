@@ -19,7 +19,7 @@
 // 6 ms (17 to 22 ms every third or fourth, 30 to 45 ms for 1 MiB) where a read takes 0.6 ms. Two aged writes for each
 // read was then 12 ms of writes per read chain, and tier-0 page-ins 15 deep waited 200 ms. So a chain taken ahead of a
 // better read owes the reads card time: an aged write's share what it took beyond an ordinary chain's, the starved
-// head's turn four times all of it. The worker reports each chain's time on the card (switchSdNoteServed) and no
+// head's turn eight times all of it. The worker reports each chain's time on the card (switchSdNoteServed) and no
 // further share or turn is taken until the reads have had theirs back.
 #pragma once
 
@@ -30,11 +30,7 @@
 constexpr unsigned kSwitchSdPickClasses = 4;
 constexpr uint64_t kSwitchSdStarveNs = 100000000;  // 100 ms
 constexpr uint64_t kSwitchSdShareNs = 50000000;    // 50 ms
-// A head passed over for this long may go after every read chain, not one in kSwitchSdShareChains: the queue cannot
-// see a user-space lock, and a low-tier reader holding one stalls the UI for as long as its read waits. What its turns
-// owe (kSwitchSdOweHeadTurn) is what holds it back.
-constexpr uint64_t kSwitchSdStarveUrgentNs = 200000000;  // 200 ms
-constexpr uint64_t kSwitchSdReadOwedCapNs = 20000000;    // 20 ms
+constexpr uint64_t kSwitchSdReadOwedCapNs = 20000000;  // 20 ms
 // What the chain counts already allow a share's chain: a read of up to 128 KiB, or a write the card's cache takes.
 constexpr uint64_t kSwitchSdShareChainNs = 2000000;  // 2 ms
 // The least a read command takes on the card, credited when the read is picked: the pick runs up to two chains ahead
@@ -44,14 +40,16 @@ constexpr uint64_t kSwitchSdReadFloorNs = 500000;  // 0.5 ms
 // escalated one half, an urgent one a third (the chain counts kSwitchSdSyncShareChains and kSwitchSdWriteBurstLimit set
 // for writes that cost what a read does).
 constexpr uint8_t kSwitchSdOweEarly = 4, kSwitchSdOweEven = 2, kSwitchSdOweUrgent = 1;
-// Set beside kSwitchSdOweHeadTurn for the starved head's turn, whose debt is kept apart from the write shares'. A
-// head's turn owes the reads four times the whole of its card time, whatever its size: under a stream of lower-tier
-// requests every later head has waited as long as the first, so the head's share is tier 0's loss for as long as the
-// stream lasts, and it is held to a fifth of the card. The requests that give are the lower tiers', whose wait then
-// grows with the overload.
+// Set beside kSwitchSdOweHeadTurn for the starved head's turn, whose debt is kept apart from the write shares'. The
+// head goes no more often than one chain in kSwitchSdShareChains, or once in kSwitchSdShareNs: under a stream of
+// lower-tier requests every later head is starved too, so its share is tier 0's loss for as long as the stream lasts,
+// and the UI must lose no more than that. Its turn also owes the reads eight times the whole of its card time, so
+// that a head whose chain is long (reads merged to 1 MiB, a slow write) is held to the same ninth of the card that
+// eight chains for one give a short one. The requests that give are the lower tiers', whose wait grows with the
+// overload. What the head is owed in return is that nothing keeps it out: see the pick's last lines.
 constexpr uint8_t kSwitchSdOweHead = 0x80;
-constexpr uint8_t kSwitchSdOweHeadTurn = 8;
-constexpr uint64_t kSwitchSdHeadOwedCapNs = 200000000;  // 200 ms: four times the longest chain seen on the card
+constexpr uint8_t kSwitchSdOweHeadTurn = 16;
+constexpr uint64_t kSwitchSdHeadOwedCapNs = 400000000;  // 400 ms: eight times the longest chain seen on the card
 constexpr uint32_t kSwitchSdShareChains = 8;
 constexpr uint64_t kSwitchSdSyncGraceNs = 40000000;      // 40 ms
 constexpr uint64_t kSwitchSdSyncEscalateNs = 120000000;  // 120 ms
@@ -208,8 +206,6 @@ inline void switchSdNoteWriteShare(SwitchSdPickState *state, uint64_t now, uint6
     if (wasHead) {
         state->lowerDueNs = now + kSwitchSdShareNs;
         state->passes = 0;
-    } else {
-        ++state->passes;
     }
 }
 
@@ -398,9 +394,8 @@ inline SwitchSdPicked<Request> switchSdPick(Request *head, const uint64_t awaite
          (state->turn == SwitchSdPickTurn::kOpen && (now >= state->syncDueNs || state->syncPasses >= shareChains)));
 
     const uint64_t headWaited = now >= head->queuedNs ? now - head->queuedNs : 0;
-    const uint32_t headEvery = headWaited >= kSwitchSdStarveUrgentNs ? 1u : kSwitchSdShareChains;
-    const bool headDue =
-        state->lowerDueNs == 0 || (state->passes > 0 && now >= state->lowerDueNs) || state->passes >= headEvery;
+    const bool headDue = state->lowerDueNs == 0 || (state->passes > 0 && now >= state->lowerDueNs) ||
+                         state->passes >= kSwitchSdShareChains;
     const bool readTurnBlocksHead = !first->write && state->turn != SwitchSdPickTurn::kOpen;
     const bool takeHead = first != head && !readTurnBlocksHead && headWaited >= kSwitchSdStarveNs && headDue &&
                           !(owed && head->write) && state->headOwedNs == 0;
