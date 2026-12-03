@@ -46,6 +46,7 @@
 #include "view.h"
 #include "depth_bias.h"
 #include "sampler_map.h"
+#include "made_ahead.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -2279,6 +2280,7 @@ private:
     struct TiledWant {
         std::vector<Chunk> *chunks;
         uint32_t kind;
+        ReleaseEpoch::Stamp asked;
     };
 
     std::vector<TiledWant> tiledWanted_;
@@ -2399,12 +2401,16 @@ private:
     // the pool's growth ahead of need (lock_): free bytes of its shared chunks, a chunk being made by the grower thread
     uint64_t poolFree_ = 0;
     bool growing_ = false, stopping_ = false, closing_ = false;
+    // the chunks' releases (trim), and the one the shared chunk being grown was asked for after
+    ReleaseEpoch chunkReleases_;
+    ReleaseEpoch::Stamp growAsked_ = 0;
     uint32_t offLockChunkOps_ = 0;
     gm20b::CondVar grow_, grown_, chunkReady_;
     std::thread grower_;
     uint32_t clientStalls_ = 0;
     bool newChunk(uint64_t size, bool dedicated, std::unique_lock<gm20b::Mutex> &l, uint32_t &index);
     void growLoop();
+    void giveBackGrown(std::vector<Chunk> &chunks, uint32_t index, bool shared, std::unique_lock<gm20b::Mutex> &l);
     void startGrower();
     void clientStalled();
     uint64_t growChunk(const std::vector<Chunk> &chunks, uint64_t cap, uint64_t align) const;
