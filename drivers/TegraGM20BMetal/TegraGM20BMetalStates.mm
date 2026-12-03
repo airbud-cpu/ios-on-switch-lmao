@@ -187,7 +187,7 @@ SwitchMetalPipeline *gm20bPipelineShell(SwitchMetalDevice *device, MTLRenderPipe
     SwitchMetalPipeline *p = [SwitchMetalPipeline new];
     p->_device = device;
     p.label = d.label;
-    SWITCH_METAL_DIAGNOSTIC(p->_caCatchAll = gm20b::caCatchAll(d.label.UTF8String));
+    SWITCH_METAL_STAT(p->_caCatchAll = gm20b::caCatchAll(d.label.UTF8String));
     p->_alphaControl = gm20b::alphaControl(d.alphaToCoverageEnabled, d.alphaToOneEnabled);
     SwitchMetalFunction *vf = [(id)d.vertexFunction isKindOfClass:[SwitchMetalFunction class]]
                                   ? (SwitchMetalFunction *)d.vertexFunction
