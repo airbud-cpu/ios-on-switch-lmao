@@ -71,13 +71,19 @@ inline gm20b::PackKernel kernelRecord(uint32_t i, uint32_t maxThreads)
     return k;
 }
 
-// Kernel `i`'s compute state's answers as the pack holds them (PackComputeFacts), so its creation asks no compiler
-inline gm20b::PackComputeFacts kernelFacts(uint32_t i, uint32_t maxThreads)
+// Kernel `i`'s state key's hash: what the pack holds its facts and its reflection by
+inline uint64_t kernelStateHash(uint32_t i, uint32_t maxThreads)
 {
     gm20b::AirHash air;
     air.fill(uint8_t(kKernelSeed + i));
     const std::string key = gm20b::computeStateKey(air, "", maxThreads, false);
-    return {gm20b::Pack::fnv(key.data(), key.size()), 1024, 32, 0, 0};
+    return gm20b::Pack::fnv(key.data(), key.size());
+}
+
+// Kernel `i`'s compute state's answers as the pack holds them (PackComputeFacts), so its creation asks no compiler
+inline gm20b::PackComputeFacts kernelFacts(uint32_t i, uint32_t maxThreads)
+{
+    return {kernelStateHash(i, maxThreads), 1024, 32, 0, 0};
 }
 
 // Kernel 0's record as Core Animation's compute blur dispatches a kernel: `threads` a threadgroup, made for a `block`
@@ -103,18 +109,25 @@ inline gm20b::PackKernel blurRecord(uint32_t maxThreads, const uint32_t threads[
     return k;
 }
 
+// What a pyramid kernel's record is keyed and bound over: the source's and the pyramid's formats as the facade keys them,
+// and the header word 0 the record's view of each names (PackKernelEntry::window; 0: the texture's own header)
+struct PyramidFormats {
+    uint64_t source = MTLPixelFormatBGRA8Unorm, pyramid = MTLPixelFormatBGRA8Unorm;
+    uint32_t sourceWindow = 0, viewWindow = 0;
+};
+
 // Kernel `i`'s record as Core Animation's variable blur dispatches a kernel over its pyramid of `levels` levels (24B119
-// create_variable_blur_mip_surface): `threads` a threadgroup, made for a `block` imageblock, reading BGRA8 texture 0
-// (of `sourceLevels` levels: the base copy's source of one, the downsample's pyramid) and storing BGRA8 texture 1's
-// levels, each through a view of its own (pack.h kernelLevelView)
+// create_variable_blur_mip_surface): `threads` a threadgroup, made for a `block` imageblock, reading texture 0 (of
+// `sourceLevels` levels: the base copy's source of one, the downsample's pyramid) and storing texture 1's levels, each
+// through a view of its own (pack.h kernelLevelView)
 inline gm20b::PackKernel pyramidRecord(uint32_t i, uint32_t maxThreads, const uint32_t threads[3],
-                                       const uint32_t block[2], uint32_t sourceLevels, uint32_t levels)
+                                       const uint32_t block[2], uint32_t sourceLevels, uint32_t levels,
+                                       const PyramidFormats &f = {})
 {
     gm20b::AirHash air;
     air.fill(uint8_t(kKernelSeed + i));
-    const gm20b::BoundTexture bound[2] = {
-        {0, MTLPixelFormatBGRA8Unorm, MTLTextureType2D, sourceLevels, 1, {2, 3, 4, 5}},
-        {1, MTLPixelFormatBGRA8Unorm, MTLTextureType2D, levels, 1, {2, 3, 4, 5}}};
+    const gm20b::BoundTexture bound[2] = {{0, f.source, MTLTextureType2D, sourceLevels, 1, {2, 3, 4, 5}},
+                                          {1, f.pyramid, MTLTextureType2D, levels, 1, {2, 3, 4, 5}}};
     gm20b::PackKernel k = {};
     k.keyHash = gm20b::computeKeyHash(gm20b::computeKey(air, "", maxThreads, false, threads, "",
                                                         gm20b::computeTextures(bound, 2), "", false,
@@ -124,9 +137,9 @@ inline gm20b::PackKernel pyramidRecord(uint32_t i, uint32_t maxThreads, const ui
     k.qmd[kThreadsWord + 1] = threads[1] | threads[2] << 16;
     k.entries = uint8_t(1 + levels);
     k.setBytes = uint16_t(16 + 4 * levels);
-    k.entry[0] = {0, uint8_t(gm20b::KernelTexture), 0, 0};
+    k.entry[0] = {0, uint8_t(gm20b::KernelTexture), 0, f.sourceWindow};
     for (uint32_t level = 0; level < levels; ++level)
-        k.entry[1 + level] = {uint16_t(16 + 4 * level), gm20b::kernelLevelView(level), 1, 0};
+        k.entry[1 + level] = {uint16_t(16 + 4 * level), gm20b::kernelLevelView(level), 1, f.viewWindow};
     k.readOnlyEntries = 1u << 0;
     return k;
 }

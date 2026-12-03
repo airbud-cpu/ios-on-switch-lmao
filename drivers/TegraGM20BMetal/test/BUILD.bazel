@@ -7020,8 +7020,10 @@ facade_test(
 facade_test(
     name = "facade_pyramid_test",
     srcs = [
+        "NativeMetalComputeArtifact.h",
         "facade_compute.h",
         "facade_pyramid_test.cpp",
+        "reflection_blob_writer.h",
     ],
     deps = ["//kits/SwitchGM20B:classes"],
 )
