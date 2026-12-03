@@ -9,8 +9,8 @@ Guard rails (every command):
   * the target is the one partition target.py selects (any size the kernel takes), Linux-data or APFS typed, not the
     FAT, not emuMMC; no other APFS or iOS entry on the card (the kernel takes the only one);
   * the hybrid MBR may list the target only as the whole partition (hekate lists l4t), never part of it.
-Writes on the FAT go only to switchroot/ios/*, bootloader/ini/ios.ini and bootloader/res/icon_ios_hue.bmp (by name), and
-remove a copy of this boot
+Writes on the FAT go only to switchroot/ios/*, bootloader/ini/ios.ini, bootloader/res/icon_ios_hue.bmp and the empty
+NEVER_INDEX file at its root (by name), and remove a copy of this boot
 entry under the project's former names (renamed.py) and the icon's former name (FORMER_ICONS); on the iPad volumes only
 to the paths the caller names.
 """
@@ -38,6 +38,11 @@ INI = 'bootloader/ini/ios.ini'
 ICON = 'bootloader/res/icon_ios_hue.bmp'
 # The menu icon before Nyx tinted it (an untinted tile): hekate never reads it once the ini names ICON.
 FORMER_ICONS = ('bootloader/res/icon_ios.bmp',)
+# Spotlight's own mark on a volume it must leave alone. Without it iPadOS's index agent has UserFS search the whole
+# FAT for changes at every mount, because FAT cannot tell it when the volume last changed: 17 to 38 s of small card
+# reads in each boot's first minutes, over Nintendo's files. Files still lists and opens everything; macOS honours the
+# same file.
+NEVER_INDEX = '.metadata_never_index'
 # The user's own files in the entry's folder, which no package ships: the loader reads bootargs.txt at boot.
 BOOT_ARGS = 'bootargs.txt'
 USER_FILES = (BOOT_ARGS,)
@@ -384,20 +389,33 @@ def sync_boot_entry(
         double = (fat_root / relative.rstrip('/')).with_name('._' + Path(relative.rstrip('/')).name)
         if double.exists() and not dry_run:
             double.unlink()
+    marked = mark_never_indexed(fat_root, dry_run)
     if not dry_run:
         host.run('sync')
     log(
-        'boot entry{}: {} {}, {} stale {}, {} unchanged'.format(
+        'boot entry{}: {} {}, {} stale {}, {} unchanged{}'.format(
             ' (dry run)' if dry_run else '',
             len(changed),
             'to update' if dry_run else 'updated',
             len(removed),
             'to remove' if dry_run else 'removed',
             len(wanted) - len(changed),
+            f'; {NEVER_INDEX} {"to add" if dry_run else "added"}' if marked else '',
         ),
         changed + ['-' + r for r in removed],
     )
     return changed, removed
+
+
+def mark_never_indexed(fat_root: str | Path, dry_run: bool = False) -> bool:
+    """Put NEVER_INDEX at the FAT's root unless something of that name is there; return whether it was missing."""
+    marker = Path(fat_root) / NEVER_INDEX
+    if marker.exists():
+        return False
+    if not dry_run:
+        files.write_bytes(marker, b'')
+        marker.with_name('._' + NEVER_INDEX).unlink(missing_ok=True)  # the AppleDouble file macOS may add beside it
+    return True
 
 
 def _copy_changed(fat_root: Path, wanted: dict[str, Path], dry_run: bool) -> list[str]:
