@@ -1306,6 +1306,16 @@ host_test(
     cxx_std = "c++17",
 )
 
+# made_ahead.h's release epoch: a product made ahead and a release, in either order and racing (made_ahead_test.cpp)
+host_test(
+    name = "made_ahead_test",
+    srcs = [
+        "made_ahead_test.cpp",
+        "//drivers/TegraGM20BMetal:made_ahead.h",
+    ],
+    cxx_std = "c++17",
+)
+
 host_test(
     name = "take_pool_test",
     srcs = [
