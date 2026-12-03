@@ -131,10 +131,12 @@ inline gm20b::PackKernel pyramidRecord(uint32_t i, uint32_t maxThreads, const ui
     return k;
 }
 
-// Core Animation's pyramid as 24B119 records it where the device is not Apple7's family, in one compute encoder: the
-// base copy of `source` into `pyramid` (20 by 20 threads a group, a 32 by 32 imageblock), then the pyramid at slots 0
-// and 1 and a dispatch a level after the first (16 by 16 threads, a 16 by 32 imageblock), each with 16 bytes of
-// `uniforms` naming the level it reads, the one it stores, its size and that size's reciprocal
+// Core Animation's pyramid as 24B119 records it where the device is not Apple7's family, in one compute encoder
+// (create_variable_blur_mip_surface 0x1845db65c to 0x1845db760, then 0x1845daf18 to 0x1845db100): the base copy of
+// `source` into `pyramid`'s levels 0 and 1 (20 by 20 threads a group over 32 by 32 texels, a 32 by 32 imageblock), then
+// the pyramid at slots 0 and 1 and a dispatch a level from 2 on (16 by 16 threads over 16 by 32 texels, a 16 by 32
+// imageblock), each with 16 bytes of `uniforms` naming the level it reads, the one it stores, its size and that
+// size's reciprocal
 constexpr uint32_t kPyramidCopyThreads[3] = {20, 20, 1}, kPyramidCopyBlock[2] = {32, 32};
 constexpr uint32_t kPyramidStepThreads[3] = {16, 16, 1}, kPyramidStepBlock[2] = {16, 32};
 
@@ -143,7 +145,8 @@ enum PyramidCall {
     PyramidTexture,
     PyramidImageblock,
     PyramidBuffer,
-    PyramidDispatch,
+    PyramidDispatch,       // after a state or a texture changed: the encoder looks its kernel up
+    PyramidDispatchAgain,  // the kernel of the dispatch before
     kPyramidCalls
 };
 
@@ -173,7 +176,7 @@ void encodePyramid(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineState> c
         [e setBuffer:uniforms offset:0 atIndex:0];
     });
     step(PyramidDispatch, [&] {
-        [e dispatchThreadgroups:MTLSizeMake((pyramid.width + 19) / 20, (pyramid.height + 19) / 20, 1)
+        [e dispatchThreadgroups:MTLSizeMake((pyramid.width + 31) / 32, (pyramid.height + 31) / 32, 1)
             threadsPerThreadgroup:MTLSizeMake(kPyramidCopyThreads[0], kPyramidCopyThreads[1], 1)];
     });
     step(PyramidState, [&] {
@@ -188,16 +191,19 @@ void encodePyramid(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineState> c
     step(PyramidImageblock, [&] {
         [e setImageblockWidth:kPyramidStepBlock[0] height:kPyramidStepBlock[1]];
     });
-    NSUInteger width = pyramid.width, height = pyramid.height;
-    for (NSUInteger level = 1; level < pyramid.mipmapLevelCount; ++level) {
-        width = width > 3 ? width / 2 : 1;
-        height = height > 3 ? height / 2 : 1;
+    const auto halved = [](NSUInteger side) {
+        return side > 3 ? side / 2 : NSUInteger(1);
+    };
+    NSUInteger width = halved(pyramid.width), height = halved(pyramid.height);
+    for (NSUInteger level = 2; level < pyramid.mipmapLevelCount; ++level) {
+        width = halved(width);
+        height = halved(height);
         Level *named = static_cast<Level *>(uniforms.contents) + level;
         *named = {uint16_t(level - 1), uint16_t(level), uint16_t(width), uint16_t(height), 1.0f / width, 1.0f / height};
         step(PyramidBuffer, [&] {
             [e setBuffer:uniforms offset:level * sizeof(Level) atIndex:0];
         });
-        step(PyramidDispatch, [&] {
+        step(level == 2 ? PyramidDispatch : PyramidDispatchAgain, [&] {
             [e dispatchThreadgroups:MTLSizeMake((width + 15) / 16, (height + 31) / 32, 1)
                 threadsPerThreadgroup:MTLSizeMake(kPyramidStepThreads[0], kPyramidStepThreads[1], 1)];
         });

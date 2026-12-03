@@ -104,7 +104,7 @@ TEST_F(FacadePyramid, ThePyramidIsBuiltByItsKernelsOnTheRawPath)
         const Built b = build(source, pyramid, uniforms);
         EXPECT_EQ(b.status, MTLCommandBufferStatusCompleted);
         EXPECT_EQ(b.path, "gm20b");
-        EXPECT_EQ(b.launched, kLevels) << "the base copy and a dispatch for each level after it";
+        EXPECT_EQ(b.launched, kLevels - 1) << "the base copy and a dispatch for each level from 2 on";
         if (!first)
             EXPECT_EQ(b.jobs, 1u);
         first = false;

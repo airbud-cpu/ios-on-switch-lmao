@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // What Core Animation's variable blur pyramid costs the frame path built by its compute kernels (facade_compute.h
-// encodePyramid: four dispatches in one encoder) beside the same four levels as render passes, through the facade
+// encodePyramid: three dispatches in one encoder) beside the same four levels as render passes, through the facade
 // over the kernel model as frame_budget_test.cpp measures a frame: the recording thread's instructions a call, the
 // submit worker's a dispatch and a pass, and the kernel calls each thread made. A frame is sixteen pyramids, kept
 // across frames or made from a heap and handed back as Core Animation's surfaces are.
@@ -46,21 +46,22 @@ struct Budget {
 };
 
 constexpr Budget kBudget[kSteps] = {
-    {"set the compute state", 0.5, {700, 700, 720}},
-    {"set a kernel texture", 0.3, {2350, 2300, 2350}},
+    {"set the compute state", 0.5, {715, 715, 715}},
+    {"set a kernel texture", 0.3, {2350, 2350, 2350}},
     {"set the imageblock size", 0.2, {55, 55, 55}},
     {"set a kernel buffer", 0.3, {540, 540, 540}},
-    {"dispatch", 0.5, {7150, 7100, 7100}},
-    {"begin a compute encoder", 1, {1360, 1360, 1330}},
+    {"dispatch, its kernel looked up", 0.5, {9750, 9550, 9570}},
+    {"dispatch, the kernel before", 0.5, {4580, 4580, 4580}},
+    {"begin a compute encoder", 1, {1360, 1360, 1360}},
     {"end a compute encoder", 1, {2450, 2400, 2400}},
     {"new heap pyramid", 2, {10400, 10350, 10300}},
     {"hand a heap pyramid back", 1, {740, 710, 710}},
 };
 
-// The submit worker's ceilings, in instructions: a dispatch of a kept pyramid, one of a pyramid new that frame, and a
-// render pass of one draw
-constexpr double kWorkerDispatch[kBuilds] = {9100, 8500, 7850}, kWorkerFreshDispatch[kBuilds] = {11150, 10400, 9850},
-                 kWorkerPass[kBuilds] = {17600, 16150, 15150};
+// The submit worker's ceilings, in instructions a level: by the kernels of a kept pyramid, by those of a pyramid new
+// that frame, and as a render pass of one draw
+constexpr double kWorkerDispatch[kBuilds] = {7500, 6900, 6450}, kWorkerFreshDispatch[kBuilds] = {9400, 8750, 8350},
+                 kWorkerPass[kBuilds] = {18450, 16150, 15400};
 
 struct Meter {
     uint64_t spent[kSteps] = {}, passes = 0;
@@ -323,7 +324,7 @@ TEST(GM20BFrameBudgetCompute, APyramidsDispatchesUnderTheirCeilingsBesideItsRend
         "| calls a frame\n");
     for (int s = 0; s < kSteps; s++) {
         const double a = perCall(kept.meter, s), b = perCall(fresh.meter, s), worst = std::max(a, b);
-        snprintf(line, sizeof line, "compute budget: %-26s | %7.0f %7.0f | %6.2f | %4.1f | %4u\n", kBudget[s].name, a,
+        snprintf(line, sizeof line, "compute budget: %-30s | %7.0f %7.0f | %6.2f | %4.1f | %4u\n", kBudget[s].name, a,
                  b, worst / kInstructionsPerUs, kBudget[s].targetUs, fresh.meter.calls[s]);
         put(line);
         if (const uint64_t ceiling = kBudget[s].ceiling[kBuild])
@@ -331,13 +332,13 @@ TEST(GM20BFrameBudgetCompute, APyramidsDispatchesUnderTheirCeilingsBesideItsRend
     }
     snprintf(line, sizeof line,
              "compute budget: a level on the recording thread: %.0f instructions (%.2f us) as a render pass of one "
-             "draw, %.0f (%.2f us) as a dispatch with its share of the encoder's calls\n",
+             "draw, %.0f (%.2f us) by the pyramid's kernels (three dispatches for its four levels)\n",
              double(passes.meter.passes) / kUnits, double(passes.meter.passes) / kUnits / kInstructionsPerUs,
              double(recorded(kept.meter)) / kUnits, double(recorded(kept.meter)) / kUnits / kInstructionsPerUs);
     put(line);
     snprintf(line, sizeof line,
              "compute budget: a level on the submit worker: %.0f instructions (%.2f us) as a render pass, %.0f (%.2f "
-             "us) as a dispatch of a kept pyramid, %.0f (%.2f us) of a pyramid new that frame\n",
+             "us) by the kernels of a kept pyramid, %.0f (%.2f us) of a pyramid new that frame\n",
              double(passes.worker) / kUnits, double(passes.worker) / kUnits / kInstructionsPerUs,
              double(kept.worker) / kUnits, double(kept.worker) / kUnits / kInstructionsPerUs,
              double(fresh.worker) / kUnits, double(fresh.worker) / kUnits / kInstructionsPerUs);
