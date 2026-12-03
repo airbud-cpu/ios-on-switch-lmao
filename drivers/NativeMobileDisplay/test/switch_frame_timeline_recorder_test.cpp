@@ -19,4 +19,19 @@ TEST(SwitchFrameTimelineRecorder, TheDisplaysLinesAndCountersFollowStatsFrameNot
     const std::string display = SourceText("../NativeLegacyDisplay.cpp");
     EXPECT_NE(display.find("static constexpr bool stats = SWITCH_FRAME_LINES;"), std::string::npos);
     EXPECT_NE(display.find("static constexpr bool frameHists = SWITCH_FRAME_LINES;"), std::string::npos);
+    EXPECT_NE(display.find("if (SWITCH_FRAME_LINES && judged.slow)\n                noteSlowFrame("), std::string::npos);
+}
+
+TEST(SwitchFrameTimelineRecorder, EveryPresentFeedsThePacingTriggers)
+{
+    const std::string display = SourceText("../NativeLegacyDisplay.cpp");
+    const auto pacing = Block(display, "void noteRecorderPacing(uint64_t stamp)");
+    EXPECT_TRUE(pacing.has("recorderPacing.present(Span::ticksToUs(stamp), period, kGapUs, idleSincePresent)"));
+    EXPECT_TRUE(pacing.has("switch_recorder_late_frame(pacing.value)"));
+    EXPECT_TRUE(pacing.has("switch_recorder_slow_pacing(pacing.value)"));
+    size_t presents = 0;
+    for (size_t at = display.find("noteMissedFrame(stamp);\n        noteRecorderPacing(stamp);");
+         at != std::string::npos; at = display.find("noteMissedFrame(stamp);\n        noteRecorderPacing(stamp);", at + 1))
+        ++presents;
+    EXPECT_EQ(presents, 3u) << "every notePresent feeds both";
 }

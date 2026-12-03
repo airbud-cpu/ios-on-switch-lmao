@@ -254,9 +254,12 @@ TEST(XnuRecorder, TheHeaderFitsItsPlaceAndReadsBackAsItsSlot)
     h.shot_us = h.ring_us = h.tod_s = h.shot_bytes = h.ring_bytes = h.deflate_bytes = h.tid = h.value = UINT64_MAX;
     h.tod_us = 999999;
     h.ask = h.on_ms = h.blocked_ms = h.runnable_ms = h.ring_lost = UINT32_MAX;
+    h.reason = SWITCH_RECORDER_SLOW_PACING;
     for (uint64_t &clock : h.clocks)
         clock = UINT64_MAX;
     ASSERT_TRUE(switch_recorder_header(text, &h)) << "the widest header fits";
+    h.reason = SWITCH_RECORDER_MARK;
+    ASSERT_TRUE(switch_recorder_header(text, &h));
     EXPECT_EQ(text[SWITCH_RECORDER_HEADER - 1], '\n');
     EXPECT_EQ(std::strncmp(text, "SwitchRecorder 2 boot=2693043C", 30), 0);
     const switch_recorder_slot mine = switch_recorder_slot_of(text, sizeof(text), boot);
@@ -322,6 +325,7 @@ TEST(XnuRecorder, TheStatusLineCarriesTheCostAndEveryFieldHWTestReads)
     cost.span_ms = 2000;
     cost.samples = 12345;
     n.triggers[SWITCH_RECORDER_HANG] = 3;
+    n.triggers[SWITCH_RECORDER_SLOW_PACING] = 2;
     n.refused[SWITCH_RECORDER_REFUSED_GAP] = 2;
     n.refused[SWITCH_RECORDER_REFUSED_HELD] = 1;
     n.dumps = 4;
@@ -354,6 +358,7 @@ TEST(XnuRecorder, TheStatusLineCarriesTheCostAndEveryFieldHWTestReads)
                              "hang=3 ",
                              "late_frame=0 ",
                              "mark=0 ",
+                             "slow_pacing=2 ",
                              "last_reason=hang ",
                              "last_tid=77 ",
                              "last_value=412 ",

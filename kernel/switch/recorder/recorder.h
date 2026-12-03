@@ -19,12 +19,14 @@ enum switch_recorder_reason {
     SWITCH_RECORDER_HANG,       /* a UI main thread's busy stretch (sched/busy.c) reached SWITCH_RECORDER_HANG_NS */
     SWITCH_RECORDER_SLOW_WORK, /* user space: a state creation or an import over its bound (debug.switch_recorder_slow) */
     SWITCH_RECORDER_MARK,      /* the left Joy-Con's Capture, a Bluetooth controller's, or debug.switch_recorder_mark */
+    SWITCH_RECORDER_SLOW_PACING, /* the display: a second of presents mostly two periods or more apart */
     SWITCH_RECORDER_REASONS
 };
 
 static inline const char *switch_recorder_reason_name(uint32_t reason)
 {
-    static const char *const names[SWITCH_RECORDER_REASONS] = {"none", "late_frame", "hang", "slow_work", "mark"};
+    static const char *const names[SWITCH_RECORDER_REASONS] = {"none",      "late_frame", "hang",
+                                                               "slow_work", "mark",       "slow_pacing"};
 
     return names[reason < SWITCH_RECORDER_REASONS ? reason : 0];
 }
@@ -483,7 +485,7 @@ static inline int switch_recorder_status(char *out, size_t size, const struct sw
         "ring=%u span_ms=%llu events_s=%llu samples=%llu captures=%u dumps=%u pending=%u pending_kib=%llu slots=%u "
         "skipped=%u repeat=%u held=%u queued=%u full=%u dropped=%u no_ring=%u no_room=%u taken=%u late_frame=%u "
         "hang=%u "
-        "slow_work=%u mark=%u "
+        "slow_work=%u mark=%u slow_pacing=%u "
         "last_reason=%s last_tid=%llu last_value=%llu last_slot=%u last_seq=%u last_trace_bytes=%llu "
         "last_shot_bytes=%llu last_deflate_bytes=%llu last_trace_us=%llu last_shot_us=%llu last_latency_us=%llu "
         "last_deflate_us=%llu last_write_us=%llu last_age_ms=%llu",
@@ -494,6 +496,7 @@ static inline int switch_recorder_status(char *out, size_t size, const struct sw
         n->refused[SWITCH_RECORDER_REFUSED_FULL], n->dropped, n->no_ring, n->no_room, n->taken,
         n->triggers[SWITCH_RECORDER_LATE_FRAME], n->triggers[SWITCH_RECORDER_HANG],
         n->triggers[SWITCH_RECORDER_SLOW_WORK], n->triggers[SWITCH_RECORDER_MARK],
+        n->triggers[SWITCH_RECORDER_SLOW_PACING],
         switch_recorder_reason_name(h->reason), (unsigned long long)h->tid, (unsigned long long)h->value, l->slot,
         h->seq, (unsigned long long)h->ring_bytes, (unsigned long long)h->shot_bytes,
         (unsigned long long)h->deflate_bytes, (unsigned long long)h->ring_us, (unsigned long long)h->shot_us,

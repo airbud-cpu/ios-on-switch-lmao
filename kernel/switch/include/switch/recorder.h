@@ -76,6 +76,7 @@ uint64_t switch_recorder_samples(void);
 bool switch_recorder_trigger(unsigned int reason, uint64_t tid, uint64_t value);
 bool switch_recorder_hang(uint64_t tid, uint64_t ms, uint32_t on_ms, uint32_t blocked_ms, uint32_t runnable_ms);
 void switch_recorder_late_frame(uint64_t interval_us);
+void switch_recorder_slow_pacing(uint64_t presents_slow);
 void switch_recorder_mark(void);
 uint64_t switch_recorder_clock_now(unsigned int clock);
 /* sched/stats.c and diag/stall.c: the UI main threads to watch for hangs, and the scheduler tick (watch.c). */

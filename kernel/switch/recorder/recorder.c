@@ -254,6 +254,11 @@ void switch_recorder_late_frame(uint64_t interval_us)
     (void)switch_recorder_trigger(SWITCH_RECORDER_LATE_FRAME, 0, interval_us);
 }
 
+void switch_recorder_slow_pacing(uint64_t presents_slow)
+{
+    (void)switch_recorder_trigger(SWITCH_RECORDER_SLOW_PACING, 0, presents_slow);
+}
+
 void switch_recorder_mark(void)
 {
     (void)switch_recorder_trigger(SWITCH_RECORDER_MARK, 0, 0);

@@ -63,6 +63,7 @@
 #include "SwitchFrameInfo.h"
 #include "SwitchFrameEndHolder.h"
 #include "SwitchFrameMiss.h"
+#include "SwitchRecorderPacing.h"
 #include "SwitchFrameStall.h"
 #include "SwitchInteraction.h"
 #include "SwitchSlowPresent.h"
@@ -246,13 +247,14 @@ extern "C" __attribute__((weak)) bool switch_sched_render_window(uint64_t *, int
 extern "C" __attribute__((weak)) void switch_sched_render_swapped(void)
 {}
 
-#if SWITCH_RECORDER && SWITCH_FRAME_TIMELINE
-// XNU kernel/switch/recorder (--//kernel:recorder): a present six periods or more late freezes the ring into a dump.
+#if SWITCH_RECORDER
+// XNU kernel/switch/recorder (--//kernel:recorder): a present six periods or more late, or a second of slow pacing
+// (SwitchRecorderPacing.h), freezes the ring into a dump.
 extern "C" __attribute__((weak)) void switch_recorder_late_frame(uint64_t)
 {}
 
-// A dump stops every CPU and writes 16 MiB or more: only a gross miss earns one.
-constexpr uint32_t kRecorderLatePeriods = 6;
+extern "C" __attribute__((weak)) void switch_recorder_slow_pacing(uint64_t)
+{}
 #endif
 
 // XNU osfmk/kern/switch_stall.c, debug kernels: base and current priority, mode and effective QoS of a thread.
@@ -1444,6 +1446,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if (!stamp)
             return;
         noteMissedFrame(stamp);
+        noteRecorderPacing(stamp);
         if (stats)
             notePresentTimes(stamp, latchedAt, mark);
         lastPresent = stamp;
@@ -1459,6 +1462,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             return;
         }
         noteMissedFrame(stamp);
+        noteRecorderPacing(stamp);
         lastPresent = stamp;
         idleSincePresent = false;
     }
@@ -1468,6 +1472,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if (!stamp)
             return;
         noteMissedFrame(stamp);
+        noteRecorderPacing(stamp);
         lastPresent = stamp;
         idleSincePresent = false;
     }
@@ -1530,13 +1535,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 if (judged.slow)
                     cause = noteLong(periods, mark);
             }
-            if (SWITCH_FRAME_TIMELINE && judged.slow)
+            if (SWITCH_FRAME_LINES && judged.slow)
                 noteSlowFrame(stamp, us, periods, cause, mark, UINT32_MAX);
-#if SWITCH_RECORDER
-            if (judged.slow && periods >= kRecorderLatePeriods && cause >= switch_slow_present::kCa &&
-                cause <= switch_slow_present::kLatch)
-                switch_recorder_late_frame(us);
-#endif
         }
         if (frameHists)
             noteInteraction(stamp, intervalUs, periods, cause, began, lastDown);
@@ -1739,12 +1739,30 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
 #endif
 
     SwitchFrameMiss frameMiss;
+#if SWITCH_RECORDER
+    SwitchRecorderPacing recorderPacing;
+#endif
 
     void noteMissedFrame(uint64_t stamp)
     {
         const uint64_t period = vsyncInterval ? Span::ticksToUs(vsyncInterval) : 16667;
         if (frameMiss.present(Span::ticksToUs(stamp), period, kGapUs))
             switch_perf_hint(SWITCH_PERF_HINT_FRAME_MISS);
+    }
+
+    void noteRecorderPacing(uint64_t stamp)
+    {
+#if SWITCH_RECORDER
+        const uint64_t period = vsyncInterval ? Span::ticksToUs(vsyncInterval) : 16667;
+        const SwitchRecorderPacing::Verdict pacing =
+            recorderPacing.present(Span::ticksToUs(stamp), period, kGapUs, idleSincePresent);
+        if (pacing.kind == SwitchRecorderPacing::kLate)
+            switch_recorder_late_frame(pacing.value);
+        else if (pacing.kind == SwitchRecorderPacing::kSlow)
+            switch_recorder_slow_pacing(pacing.value);
+#else
+        (void)stamp;
+#endif
     }
 
     static void noteFrameEndWake()
@@ -2458,10 +2476,9 @@ private:
     // The compositor has no vsync client any more: it has nothing to draw until it registers again.
     void noteVsyncIdle()
     {
-        if (!stats)
-            return;
-        ++stVsyncIdle;
         idleSincePresent = true;
+        if (stats)
+            ++stVsyncIdle;
     }
 
     // Every DC A action, under the gate. A vsync client (Core Animation is none on a J120 or a J181: its frame clock is a
