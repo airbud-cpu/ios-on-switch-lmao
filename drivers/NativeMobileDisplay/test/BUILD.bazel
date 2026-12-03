@@ -197,10 +197,12 @@ host_test(
     srcs = [
         "switch_async_present_test.cpp",
         "//drivers/NativeMobileDisplay:SwitchAsyncPresent.h",
+        "//drivers/NativeMobileDisplay:SwitchDirectSlotOwner.h",
     ],
     data = [
         "//drivers/NativeMobileDisplay:SwitchAsyncPresentDisplay.h",
         "//drivers/NativeMobileDisplay:SwitchLandscapeRunDisplay.h",
+        "//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp",
     ],
 )
 
@@ -209,11 +211,13 @@ host_test(
     srcs = [
         "switch_async_present_test.cpp",
         "//drivers/NativeMobileDisplay:SwitchAsyncPresent.h",
+        "//drivers/NativeMobileDisplay:SwitchDirectSlotOwner.h",
     ],
     copts = ["-fsanitize=thread"],
     data = [
         "//drivers/NativeMobileDisplay:SwitchAsyncPresentDisplay.h",
         "//drivers/NativeMobileDisplay:SwitchLandscapeRunDisplay.h",
+        "//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp",
     ],
     linkopts = ["-fsanitize=thread"],
     sanitize = False,
@@ -934,6 +938,8 @@ host_test(
     srcs = [
         "switch_direct_slots_test.cpp",
         "//drivers/NativeMobileDisplay:SwitchDirectSlots.h",
+        "//drivers/NativeMobileDisplay:SwitchAsyncPresent.h",
+        "//drivers/NativeMobileDisplay:SwitchDirectSlotOwner.h",
         "//drivers/TegraVIC:SwitchNativeScanout.h",
         "//drivers/TegraVIC:SwitchNativeSurface.h",
         "//drivers/TegraVIC:TegraVICColor.h",
