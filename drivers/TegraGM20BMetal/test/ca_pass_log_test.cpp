@@ -81,18 +81,18 @@ TEST_F(CAPassLog, ATableLackingEitherOptionSetsNothing)
     EXPECT_TRUE(table.sets.empty());
 }
 
-TEST_F(CAPassLog, TheComputePathsAreSwitchedByApplesOwnOptionsTogetherOrNotAtAll)
+TEST_F(CAPassLog, TheComputeBlurChainIsSwitchedByApplesOwnOptionAndNoOtherPathIs)
 {
-    table.names = {"CA_COLOR_FLUSH", "CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR", "CA_DISABLE_LUMA_COMPUTE",
+    table.names = {"CA_COLOR_FLUSH", "CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR", "CA_DISABLE_BACKDROP_COMPUTE",
                    "CA_DISABLE_COMPUTE_BLUR"};
-    ASSERT_TRUE(caComputePaths(kCalls, false));
-    EXPECT_EQ(table.sets, (std::vector<std::pair<unsigned, bool>>{{3, true}, {1, true}}));
+    ASSERT_TRUE(caComputeBlur(kCalls, true));
+    EXPECT_EQ(table.sets, (std::vector<std::pair<unsigned, bool>>{{3, false}}));
     table.sets.clear();
-    ASSERT_TRUE(caComputePaths(kCalls, true));
-    EXPECT_EQ(table.sets, (std::vector<std::pair<unsigned, bool>>{{3, false}, {1, false}}));
+    ASSERT_TRUE(caComputeBlur(kCalls, false));
+    EXPECT_EQ(table.sets, (std::vector<std::pair<unsigned, bool>>{{3, true}}));
     table.sets.clear();
-    table.names = {"CA_DISABLE_COMPUTE_BLUR", "CA_DISABLE_BACKDROP_COMPUTE"};
-    EXPECT_FALSE(caComputePaths(kCalls, false));
+    table.names = {"CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR", "CA_DISABLE_BACKDROP_COMPUTE"};
+    EXPECT_FALSE(caComputeBlur(kCalls, true));
     EXPECT_TRUE(table.sets.empty());
 }
 

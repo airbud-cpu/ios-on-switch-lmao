@@ -9,6 +9,8 @@
 #include "TegraGM20BCompilerABI.h"
 #include "compiler_requests.h"
 #include "../compiler/compiler_engine.h"
+#include "../compute_record.h"
+#include "../gm20b_cache.h"
 
 #include <gtest/gtest.h>
 #include <cstdio>
@@ -47,7 +49,7 @@ struct CACompute : testing::Test {
     // `levels`: the level count of each texture slot the line binds, where it is not the line's own one level (the
     // pack's reader takes one-level textures alone; the runtime asks with the bound texture's)
     int32_t compile(const std::string &line, std::string &why, std::string *key = nullptr,
-                    const std::map<uint32_t, uint32_t> &levels = {})
+                    const std::map<uint32_t, uint32_t> &levels = {}, gm20b::ComputeRecord *record = nullptr)
     {
         const std::vector<gm20b::CompileRequest> asked = made.of({line});
         if (asked.size() != 1)
@@ -74,7 +76,23 @@ struct CACompute : testing::Test {
         if (!switch_compiler::prepare(gm20b::encodeRequest(r), 0, system, p, why))
             return TegraGM20BCompileFailed;
         std::string entry;
-        return engine.compile(p, entry, why);
+        const int32_t result = engine.compile(p, entry, why);
+        if (record && result == TegraGM20BCompileMade &&
+            gm20b::decodeKernelEntry(entry, p.content, *record, why) != gm20b::RecordCache::Found::Record)
+            return TegraGM20BCompileFailed;
+        return result;
+    }
+
+    // `line` with its two textures of formats `source` and `destination`
+    static std::string over(std::string line, unsigned source, unsigned destination)
+    {
+        const std::string was = "tex=0:115:2:1:1:02030405,1:115:2:1:1:02030405";
+        const size_t at = line.find(was);
+        if (at == std::string::npos)
+            return {};
+        return line.replace(at, was.size(),
+                            "tex=0:" + std::to_string(source) + ":2:1:1:02030405,1:" + std::to_string(destination) +
+                                ":2:1:1:02030405");
     }
 };
 
@@ -141,6 +159,58 @@ TEST_F(CACompute, TheVariableBlursKernelsAreMadeOverAPyramidOfLevels)
         }
     }
     EXPECT_EQ(made, 6u);
+}
+
+// What keeps the variable blur's compute path off (kern_exec.c, CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR). Its kernels write
+// a level of the pyramid that they choose, which the translator gives them as an array of views, one a level (m2v
+// lower/texture/slot.rs level_views). The raw record names every element as the slot's texture and none a level
+// (pack.h PackKernelEntry, direct_compute.cpp Entries::texture), so the encoder binds the texture's own header at each
+// and a write to any level lands in level 0. A record that names levels fails this: then the per-level bind is built
+// and the switch goes.
+TEST_F(CACompute, TheVariableBlursLevelViewsAreNotYetBoundByLevel)
+{
+    for (const std::string &line : compiler_test::corpusLines(getenv("SWITCH_CA_COMPUTE"))) {
+        if (functionOf(line) != "variable_blur_downsample_compute_agx2")
+            continue;
+        std::string why;
+        gm20b::ComputeRecord record;
+        ASSERT_EQ(compile(line, why, nullptr, {{0, 4}, {1, 4}}, &record), TegraGM20BCompileMade) << why;
+        std::vector<uint32_t> views;
+        for (uint32_t i = 0; i < record.kernel.entries; i++) {
+            const gm20b::PackKernelEntry &e = record.kernel.entry[i];
+            if (e.kind == gm20b::KernelTexture && gm20b::kernelTextureSlot(e) == 1)
+                views.push_back(e.window);
+        }
+        ASSERT_EQ(views.size(), 4u) << "one element for each of the pyramid's four levels";
+        for (uint32_t window : views)
+            EXPECT_EQ(window, views[0]) << "every element is the same view of the slot";
+        return;
+    }
+    FAIL() << "the list has no variable_blur_downsample_compute_agx2";
+}
+
+// What keeps the blur chain's compute path off (CA_DISABLE_COMPUTE_BLUR). The chain also runs into extended-range
+// surfaces on this device (precompile/ca-names/24B119.txt names its downsamples and narrow blurs into b3a8,
+// RGB10A8_2P_XR10), and the translator has no imageblock slice write into an extended-range texture (m2v
+// lower/texture/slice.rs): such a kernel is refused, and its dispatch fails the compositor's command buffer. Reading
+// one is made.
+TEST_F(CACompute, ABlurKernelsWriteIntoAnExtendedRangeTextureIsRefused)
+{
+    for (const std::string &line : compiler_test::corpusLines(getenv("SWITCH_CA_COMPUTE"))) {
+        if (functionOf(line) != "narrow_blur_11_compute")
+            continue;
+        for (unsigned destination : {550u, 552u, 554u, 555u}) {
+            std::string why;
+            EXPECT_EQ(compile(over(line, 115, destination), why), TegraGM20BCompileRefused) << destination;
+            EXPECT_NE(why.find("feature: Format"), std::string::npos) << destination << ": " << why;
+        }
+        for (unsigned source : {550u, 554u}) {
+            std::string why;
+            EXPECT_EQ(compile(over(line, source, 115), why), TegraGM20BCompileMade) << source << ": " << why;
+        }
+        return;
+    }
+    FAIL() << "the list has no narrow_blur_11_compute";
 }
 
 // The pack's lines (precompile/corpus.log) hold each kernel of the blur chain at the three formats the device has

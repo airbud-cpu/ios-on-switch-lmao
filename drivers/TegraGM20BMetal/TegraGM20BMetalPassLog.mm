@@ -8,9 +8,10 @@
 // and the lines cost the render thread time, so a frame's passes and reasons are true and its timings are not.
 // libsystem_trace cannot take a hook out again (os_log_set_hook with no hook is a crash), so after the first ask ours
 // stays for the life of the process: outside a window it passes each message on and does nothing else.
-// Beside it, com.brunostjohn.switch.debug.ca-compute-off.<process> and ...ca-compute-on.<process> switch Core
-// Animation's compute blur paths with Apple's own options (ca_pass_log.h caComputePaths), to measure a screen both ways
-// in one boot: the same redraw follows each switch.
+// Beside it, com.brunostjohn.switch.debug.ca-compute-on.<process> and ...ca-compute-off.<process> switch Core
+// Animation's compute blur chain with Apple's own option (ca_pass_log.h caComputeBlur), to try it on a screen and
+// measure that screen both ways in one boot: the same redraw follows each switch. The kernel's environment holds the
+// chain off (kern_exec.c): a blur into an extended-range surface has no kernel here and fails its command buffer.
 #import "TegraGM20BMetalInternal.h"
 
 #include <atomic>
@@ -107,9 +108,8 @@ void watchComputePaths(dispatch_queue_t queue)
         int token;
         notify_register_dispatch(name, &token, queue, ^(int) {
             const gm20b::CADebugOptions ca = debugOptions();
-            if (!ca.name || !ca.set || !gm20b::caComputePaths(ca, on)) {
-                os_log_error(gm20bLog(),
-                             "SwitchMetal: ca-compute: this QuartzCore has no switch for its compute paths");
+            if (!ca.name || !ca.set || !gm20b::caComputeBlur(ca, on)) {
+                os_log_error(gm20bLog(), "SwitchMetal: ca-compute: this QuartzCore has no switch for its compute blur");
                 return;
             }
             os_log(gm20bLog(), "SwitchMetal: ca-compute %{public}s (debug notification)", on ? "on" : "off");

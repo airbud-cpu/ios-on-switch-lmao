@@ -49,12 +49,14 @@ template <typename Fn> std::vector<std::string> envFor(Fn fn, const char *path)
 TEST(BackboarddEnvironment, Ios27DisablesGenericShadersWithAndWithoutDetached)
 {
     detach_ready = false;
-    EXPECT_EQ(envFor(xnu27::native_switch_exec_environment, "/usr/libexec/backboardd"),
-              (std::vector<std::string>{"CA_DISABLE_DETACHED=1", "CA_DISABLE_GENERIC_SHADERS=1",
-                                        "CA_DISABLE_BACKDROP_COMPUTE=1"}));
+    EXPECT_EQ(
+        envFor(xnu27::native_switch_exec_environment, "/usr/libexec/backboardd"),
+        (std::vector<std::string>{"CA_DISABLE_DETACHED=1", "CA_DISABLE_GENERIC_SHADERS=1", "CA_DISABLE_COMPUTE_BLUR=1",
+                                  "CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1", "CA_DISABLE_BACKDROP_COMPUTE=1"}));
     detach_ready = true;
     EXPECT_EQ(envFor(xnu27::native_switch_exec_environment, "/usr/libexec/backboardd"),
-              (std::vector<std::string>{"CA_DISABLE_GENERIC_SHADERS=1", "CA_DISABLE_BACKDROP_COMPUTE=1"}));
+              (std::vector<std::string>{"CA_DISABLE_GENERIC_SHADERS=1", "CA_DISABLE_COMPUTE_BLUR=1",
+                                        "CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1", "CA_DISABLE_BACKDROP_COMPUTE=1"}));
 }
 
 TEST(BackboarddEnvironment, Ios17DisablesGenericShadersWithAndWithoutDetached)
@@ -77,10 +79,12 @@ TEST(BackboarddEnvironment, EveryOtherProcessDisablesGenericShaders)
         std::vector<std::string> ca;
     };
 
-    // 24B119's Core Animation takes its compute paths but for the backdrop capture, in every process that renders
+    // 24B119's Core Animation is held off each of its compute paths, in every process that renders
     const Kind kinds[] = {
         {xnu17::native_switch_exec_environment, {"CA_DISABLE_GENERIC_SHADERS=1"}},
-        {xnu27::native_switch_exec_environment, {"CA_DISABLE_GENERIC_SHADERS=1", "CA_DISABLE_BACKDROP_COMPUTE=1"}},
+        {xnu27::native_switch_exec_environment,
+         {"CA_DISABLE_GENERIC_SHADERS=1", "CA_DISABLE_COMPUTE_BLUR=1", "CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1",
+          "CA_DISABLE_BACKDROP_COMPUTE=1"}},
     };
     for (const Kind &kind : kinds) {
         std::vector<std::string> bluetoothd = {"BT_HCI_TRANSPORT=H4BC:POSIX:com.apple.uart.bluetooth,3000000"};

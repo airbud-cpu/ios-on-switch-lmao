@@ -115,13 +115,15 @@
  * - QuartzCore (.01), Core Animation's compute paths over imageblocks (slots 6 and 7). CA::OGL::new_metal_context
  *   keeps -supportsFamily: MTLGPUFamilyApple4 as bit 3 of its feature word (0x18447bca8), and the device answers NO:
  *   other frameworks read the same family for features GM20B lacks. Two of the bit's three readers choose a path
- *   whose kernels run here, a kernel's explicit imageblock, which the translator places in threadgroup memory at the
- *   size the encoder sets. CA::OGL::MetalContext::get's ContextProperty 0x29 answers 1: the blur chain
+ *   that needs one thing of the family, a kernel's explicit imageblock, which the translator places in threadgroup
+ *   memory at the size the encoder sets. CA::OGL::MetalContext::get's ContextProperty 0x29 answers 1: the blur chain
  *   (create_blur_surface_internal, BlurStateCompute; Apple's switch for it is CA_DISABLE_COMPUTE_BLUR) and the
- *   backdrop capture (capture_backdrop; CA_DISABLE_BACKDROP_COMPUTE, which kern_exec.c sets) read it.
+ *   backdrop capture (capture_backdrop; CA_DISABLE_BACKDROP_COMPUTE) read it.
  *   MetalContext::create_variable_blur_mip_surface tests its own switch alone (CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR;
- *   the base level's copy has CA_DISABLE_COMPUTE_COPY_BASE_MIP). The third reader, add_path_buffer_texture
- *   (0x1843f63b0), has no switch and stays as shipped. Tile shaders are another bit (17) and stay off. At every scale.
+ *   the base level's copy has CA_DISABLE_COMPUTE_COPY_BASE_MIP). The sites make each path Core Animation's to take
+ *   under its switch; kern_exec.c sets the switch of every path that does not run here yet and says what each waits
+ *   for. The third reader, add_path_buffer_texture (0x1843f63b0), has no switch and stays as shipped. Tile shaders
+ *   are another bit (17) and stay off. At every scale.
  * 21H461's other sites are not here. 27's -[_UIBatteryView _fillLayerFrame:cornerRadius:] fills the body's own
  * frame (no inset), so SpringBoard's and Control Center's batteries have no gap to even out. +[PKIconImageCache
  * settingsIconCacheWithScale:] returns nil at every scale and 24B119 ships no iconCache artwork. Control Center's
