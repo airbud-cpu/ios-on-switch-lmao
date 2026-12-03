@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <gtest/gtest.h>
 #include <array>
+#include <atomic>
 #include <new>
 #include <string>
+#include <thread>
 #include <vector>
+#include "../SwitchAsyncPresent.h"
+#include "../SwitchDirectSlotOwner.h"
 #include "../../TegraVIC/SwitchNativeScanout.h"
 #include "../../TegraDisplayFlip/TegraScanoutRing.h"
 #include "../../TegraGM20B/TegraGM20BLayout.h"
@@ -100,6 +104,7 @@ extern "C" int tegra_gm20b_surface_compressed(uint64_t)
 
 namespace {
 SwitchNativeScanout next;
+uint64_t freshContent;  // nonzero: each snapshot finds the surface written again since the last
 unsigned leases, lookups, heldSnapshots;
 int error, heldError;
 switch_gpu_backing *heldSeen;
@@ -219,6 +224,8 @@ int switch_native_scanout_pitch_held(OSObject *, switch_gpu_backing *held, Switc
     ++heldSnapshots;
     heldSeen = held;
     *out = heldError ? SwitchNativeScanout{} : next;
+    if (freshContent && out->lease)
+        out->allocation.content_generation = ++freshContent;
     if (out->lease)
         ++leases;
     return heldError;
@@ -228,6 +235,8 @@ int switch_native_scanout_pitch(OSObject *, SwitchNativeScanout *out)
 {
     ++lookups;
     *out = error ? SwitchNativeScanout{} : next;
+    if (freshContent && out->lease)
+        out->allocation.content_generation = ++freshContent;
     if (out->lease)
         ++leases;
     return error;
@@ -273,6 +282,7 @@ protected:
         next.allocation.allocation_generation = 1;
         next.allocation.content_generation = 1;
         error = heldError = 0;
+        freshContent = 0;
         leases = lookups = heldSnapshots = 0;
         heldSeen = nullptr;
         nextHoldPtr = nullptr;
@@ -595,4 +605,76 @@ TEST_F(DirectSlots, DisallowingMapHitsWarmSlotAndReportsMissWithoutMapping)
     EXPECT_TRUE(mapNeeded);
     EXPECT_EQ(display->probeDomain.maps, 1u);
     EXPECT_EQ(memory.prepareCalls, preparesAfterMap);
+}
+
+// The display's present worker and its gate on two threads around the real slot code, with the display's rule
+// (SwitchDirectSlotOwner.h; its call sites are held by AsyncPresentDisplaySource.TheDirectSlotsHaveOneOwnerAtATime):
+// the worker's prepare runs directSlotFor only between the gate's post and drain; the gate releases idle reads and runs
+// its own offer only when it owns the slots, and a release it wanted meanwhile runs at the drain. Every snapshot finds
+// a new frame, so each one replaces the slot's read and releases the last. No step of one side may overlap the other's,
+// and the leases come out even.
+TEST_F(DirectSlots, ThePresentWorkerAndTheGateNeverRunTheSlotCodeAtOnce)
+{
+    freshContent = 1;
+    std::atomic<int> inside{0};
+    const auto exclusive = [&](auto step) {
+        EXPECT_EQ(inside.fetch_add(1), 0) << "the gate and the worker ran the slot code at once";
+        step();
+        inside.fetch_sub(1);
+    };
+    switch_display::DirectSlotOwner owner;
+    switch_display::SpscQueue<int, 8> toWorker, fromWorker;
+    std::atomic<bool> stop{false};
+    std::thread worker([&] {
+        int item = 0;
+        while (!stop.load(std::memory_order_acquire) || !toWorker.empty()) {
+            if (!toWorker.pop(item)) {
+                std::this_thread::yield();
+                continue;
+            }
+            int entry = 0;
+            exclusive([&] { entry = offer(); });
+            while (!fromWorker.push(entry))
+                std::this_thread::yield();
+        }
+    });
+    unsigned posted = 0, drained = 0;
+    const auto drain = [&] {
+        int entry = 0;
+        while (fromWorker.pop(entry)) {
+            ++drained;
+            EXPECT_EQ(entry, 3);
+            if (owner.drained())
+                exclusive([&] { display->releaseIdleDirectReadsWorker(); });
+        }
+    };
+    for (int step = 0; step < 4000; ++step) {
+        drain();
+        switch (step % 4) {
+        case 0:
+            if (posted - drained < 2) {
+                owner.posted();
+                if (toWorker.push(step))
+                    ++posted;
+                else
+                    owner.unposted();
+            }
+            break;
+        case 1:
+            if (owner.releaseNow())
+                exclusive([&] { display->releaseIdleDirectReadsWorker(); });
+            break;
+        default:
+            if (owner.gateOwns())
+                exclusive([&] { EXPECT_EQ(offer(), 3); });
+            break;
+        }
+    }
+    stop.store(true, std::memory_order_release);
+    worker.join();
+    drain();
+    EXPECT_EQ(drained, posted);
+    EXPECT_TRUE(owner.gateOwns());
+    EXPECT_EQ(leases, display->slots[0].read && display->slots[0].read->lease ? 1u : 0u)
+        << "a lease leaked or was released twice";
 }
