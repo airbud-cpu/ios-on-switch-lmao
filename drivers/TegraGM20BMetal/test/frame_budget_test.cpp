@@ -82,8 +82,8 @@ constexpr Budget kBudget[kSteps] = {
     {"commit", 5, {23000, 23000, 23000}},
     // it spins and then blocks for the worker: its count is how long the worker took (59 to 12,879), not code of its own
     {"wait until scheduled", 5, {0, 0, 0}},
-    {"new heap texture", 2, {7800, 7300, 7300}},
-    {"hand a heap texture back", 1, {930, 740, 760}},
+    {"new heap texture", 2, {3400, 3200, 3200}},
+    {"hand a heap texture back", 1, {460, 420, 440}},
 };
 
 struct Meter {

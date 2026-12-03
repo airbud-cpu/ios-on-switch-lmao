@@ -91,6 +91,8 @@ void gm20bHeapForgetSampler(SwitchMetalSampler *s);
 // A resource a heap made outside its arena (TegraGM20BMetalHeap.mm): a member of what a job names of the heap until it goes
 void gm20bHeapHold(SwitchMetalHeap *heap, const gm20b::HeapMember &member);
 void gm20bHeapForget(SwitchMetalHeap *heap, uint64_t va);
+void gm20bReleaseHeapPools(bool light);
+bool gm20bRecycleHeapTexture(SwitchMetalTexture *t);
 // newArgumentEncoderWithBufferIndex: of a function (TegraGM20BMetalArgumentEncoder.mm): nil where Metal makes no encoder
 id<MTLArgumentEncoder> gm20bFunctionArgumentEncoder(SwitchMetalFunction *function, NSUInteger index);
 double hostSeconds();

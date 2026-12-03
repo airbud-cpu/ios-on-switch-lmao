@@ -9,6 +9,7 @@
 #include <vector>
 #include "fx/fx_mip.h"
 #include "kernel.h"
+#include "private_comp.h"
 #include "sampler.h"
 #include "sampler_map.h"
 #include "stats.h"
@@ -429,6 +430,23 @@ struct Texture {
     } cpuSeenGen;
 
     mutable UseStamp useStamp;
+    // Copy-reset so views and value copies (copyImages, createView) never alias or double-release the owner's compressed span.
+    struct OwnPrivateComp {
+        PrivateComp comp;
+        uint32_t kind = 0;
+
+        OwnPrivateComp() = default;
+
+        OwnPrivateComp(const OwnPrivateComp &) noexcept
+        {}
+
+        OwnPrivateComp &operator=(const OwnPrivateComp &) noexcept
+        {
+            comp = {};
+            kind = 0;
+            return *this;
+        }
+    } privateComp;
     bool volatileState = false;
     bool purged = false;
     uint64_t volatileEpoch = 0;

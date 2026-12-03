@@ -79,7 +79,7 @@ void traceSurfaceImage(SwitchMetalTexture *t, const char *what, uint32_t seed)
         _surface = nullptr;
     }
     if (_gm20bOk)
-        if (gRM)
+        if (gRM && !gm20bRecycleHeapTexture(self))
             gRM->raw->destroyTexture(_raw);
     if (_vicDstSurface)
         CFRelease(_vicDstSurface);
