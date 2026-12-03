@@ -717,4 +717,6 @@ void watchDebugSwitches(gm20b::Device *dev);
 void splitCaptureCommitted(gm20b::CommandBuffer &rc);
 // TegraGM20BMetalDrawTimes.mm
 void watchFrameWeights(gm20b::Device *dev);
+// TegraGM20BMetalPassLog.mm
+void watchCompositorPassLog();
 #endif

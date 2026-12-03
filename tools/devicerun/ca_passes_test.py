@@ -1,0 +1,158 @@
+"""ca_passes.py over pass lines built from 24B119 QuartzCore's format strings, as the driver logs them again."""
+
+import unittest
+
+from tools.devicerun import ca_passes
+
+
+def line(  # noqa: PLR0913 (a pass line's fields, each one a test varies)
+    render: int,
+    name: str = '',
+    offscreen: str = '',
+    *,
+    group: str = '',
+    size: tuple[int, int] | None = None,
+    kind: str = 'RENDER',
+    coalesced: bool = False,
+    memoryless: bool = False,
+) -> str:
+    text = f'[{render}][{kind}{" COALESCED" if coalesced else ""}]'
+    if size is None:
+        return text + ' s:framebuffer\n'
+    text += ' (0xc27d17c00)'
+    if name:
+        text += f' {name}'
+    if offscreen:
+        text += f' (offscreen-flags [{offscreen}])'
+    if group:
+        text += f' (group-flags [{group}])'
+    w, h = size
+    tail = ', memoryless' if memoryless else ''
+    surface = SURFACES.setdefault((name, w, h, memoryless), f'0xc3197{len(SURFACES):04x}')
+    return text + f' s:[{w} x {h} (0.15 MB)] b:[{w} x {h} (0.15 MB)] need-clear:1{tail}, id:{surface}\n'
+
+
+# A surface id for each distinct surface a test names
+SURFACES: dict[tuple, str] = {}
+
+
+def record(message: str, ms: int, pid: int = 69, number: int = 0) -> dict:
+    """Return the driver's line for a pass line QuartzCore wrote `ms` milliseconds into the window."""
+    return {
+        'timestamp': '2026-12-03 09:00:01.000000+0000',
+        'processID': pid,
+        'subsystem': 'com.brunostjohn.switch.TegraGM20BMetal',
+        'eventMessage': f'SwitchMetal: ca-pass {number} {ms * 1_000_000} {message}',
+    }
+
+
+def off(lines: int, dropped: int = 0, pid: int = 69) -> dict:
+    return record('', 0, pid) | {'eventMessage': f'SwitchMetal: ca-passes off: {lines} lines, {dropped} dropped'}
+
+
+# One glass layer's first frame on the path a GPU without tile shaders takes (plan/test/fixtures.cpp glassFrame0): the
+# framebuffer, a quarter-size capture, the blur pyramid's three levels, the framebuffer again
+GLASS = [
+    line(7),
+    line(7, 'backdrop', 'backdrop-copy', size=(320, 124)),
+    line(7, 'variable-blur-mip', 'filter', size=(384, 128)),
+    line(7, 'variable-blur-mip', 'filter', size=(192, 64)),
+    line(7, 'variable-blur-mip', 'filter', size=(96, 32)),
+    line(7),
+]
+
+
+class Lines(unittest.TestCase):
+    def test_a_line_gives_its_reasons_size_and_surface(self) -> None:
+        p = ca_passes.parse_line(
+            line(3, 'platter', 'filter mask', group='opacity bg-filters', size=(100, 40), memoryless=True)
+        )
+        self.assertEqual((p.kind, p.coalesced, p.framebuffer, p.name), ('RENDER', False, False, 'platter'))
+        self.assertEqual((p.offscreen, p.group), (('filter', 'mask'), ('opacity', 'bg-filters')))
+        self.assertEqual((p.width, p.height, p.memoryless), (100, 40, True))
+        self.assertEqual(p.blocks, 7 * 3)
+        self.assertEqual(p.reason, 'filter+mask')
+
+    def test_the_framebuffer_and_a_coalesced_compute_pass(self) -> None:
+        fb = ca_passes.parse_line(line(3))
+        self.assertTrue(fb.framebuffer)
+        self.assertEqual((fb.reason, fb.blocks), ('framebuffer', 0))
+        compute = ca_passes.parse_line(line(3, 'blur', size=(64, 64), kind='COMPUTE', coalesced=True))
+        self.assertEqual((compute.kind, compute.coalesced, compute.reason), ('COMPUTE', True, '(blur)'))
+
+    def test_a_pass_with_no_reason_and_no_name_says_so(self) -> None:
+        self.assertEqual(ca_passes.parse_line(line(3, size=(8, 8))).reason, '(no reason given)')
+
+    def test_other_bracketed_lines_are_not_passes(self) -> None:
+        self.assertIsNone(ca_passes.parse_line('[3][RENDER] something else entirely'))
+        self.assertIsNone(ca_passes.parse_line('CADebug disabled detached'))
+
+
+class Frames(unittest.TestCase):
+    def test_a_frame_is_the_lines_of_one_render(self) -> None:
+        records = [record(m, 100 + i) for i, m in enumerate(GLASS)]
+        records += [record(line(8), 117), record(line(8, 'backdrop', 'backdrop-copy', size=(320, 124)), 118)]
+        capture = ca_passes.parse(records)
+        self.assertEqual(capture.unparsed, [])
+        self.assertEqual([(f.render, f.counted) for f in capture.frames], [(7, 6), (8, 2)])
+        self.assertEqual(reasons(capture.frames[0]), {'framebuffer': 2, 'backdrop-copy': 1, 'filter': 3})
+
+    def test_a_gap_starts_a_frame_when_the_render_number_does_not_change(self) -> None:
+        capture = [line(1), line(1, 'backdrop', 'backdrop-copy', size=(320, 124))]
+        records = [record(m, at + i) for at in (100, 117) for i, m in enumerate(capture)]
+        frames = ca_passes.parse(records).frames
+        self.assertEqual([f.counted for f in frames], [2, 2])
+
+    def test_each_process_has_its_own_frames(self) -> None:
+        records = [record(line(1), 100), record(line(1), 100, pid=70), record(line(1, 'a', size=(8, 8)), 101)]
+        frames = ca_passes.parse(records).frames
+        self.assertEqual(sorted((f.process, f.counted) for f in frames), [(69, 2), (70, 1)])
+
+    def test_a_memoryless_surface_and_the_return_from_it_start_no_encoder(self) -> None:
+        inside = line(4, 'group', 'mask', size=(200, 80), memoryless=True)
+        lines = [line(4), inside, line(4), line(4, 'backdrop', 'backdrop-copy', size=(320, 124)), line(4)]
+        frame = ca_passes.parse([record(m, 100 + i) for i, m in enumerate(lines)]).frames[0]
+        self.assertEqual([p.counted for p in frame.passes], [True, False, False, True, True])
+        self.assertEqual((frame.counted, len(frame.passes)), (3, 5))
+
+    def test_coalesced_passes_are_lines_the_signpost_does_not_count(self) -> None:
+        compute = [line(2, 'blur', size=(64, 64), kind='COMPUTE', coalesced=c) for c in (False, True, True)]
+        frames = ca_passes.parse([record(m, 100 + i) for i, m in enumerate([line(2), *compute])]).frames
+        self.assertEqual((frames[0].counted, len(frames[0].passes)), (2, 4))
+
+    def test_a_line_the_pattern_misses_is_kept_to_show(self) -> None:
+        capture = ca_passes.parse([record('[9][RENDER] a shape this build changed', 100)])
+        self.assertEqual((capture.frames, capture.unparsed), ([], ['[9][RENDER] a shape this build changed']))
+
+    def test_a_window_s_end_closes_its_frame_and_counts_what_was_lost(self) -> None:
+        records = [record(line(1), 100), off(5, dropped=2), record(line(1), 101), off(1)]
+        capture = ca_passes.parse(records)
+        self.assertEqual([f.counted for f in capture.frames], [1, 1])
+        self.assertEqual((capture.kept, capture.seen, capture.missing, capture.dropped), (6, 2, 4, 2))
+
+
+class Report(unittest.TestCase):
+    def test_the_summary_counts_passes_by_reason(self) -> None:
+        text = ca_passes.report(ca_passes.parse([record(m, 100 + i) for i, m in enumerate(GLASS)]), each=True)
+        self.assertIn('1 frames, 6 pass lines', text)
+        self.assertIn('passes a frame: min 6 median 6 max 6', text)
+        self.assertRegex(text, r'\n\s+3\s+3\s+252\s+filter\n')
+        self.assertRegex(text, r'\n\s+1\s+1\s+160\s+backdrop-copy\n')
+        self.assertIn('frame 7 pid 69: 6 passes (6 lines)', text)
+        self.assertIn('compute lines 0; memoryless (inside an open encoder) a frame: median 0', text)
+
+    def test_unmatched_and_lost_lines_are_reported(self) -> None:
+        text = ca_passes.report(ca_passes.parse([record('[9][RENDER] odd', 100), off(4, dropped=3)]), each=False)
+        self.assertIn('1 lines the pattern does not match', text)
+        self.assertIn('incomplete: the driver dropped 3 lines and the archive lacks 3', text)
+
+
+def reasons(frame: ca_passes.Frame) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for p in frame.passes:
+        counts[p.reason] = counts.get(p.reason, 0) + 1
+    return counts
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,0 +1,242 @@
+"""Core Animation's passes: what each pass of a compositor frame was for, from QuartzCore's own per-pass log.
+
+Ask a debug build's compositor for the log (it stays on for a quarter of a second):
+
+  idevicenotificationproxy -u <udid> post com.brunostjohn.switch.debug.ca-passes.backboardd
+
+pull the log archive over USB (tools/devicerun/README.md), then on the Mac:
+
+  python3 -m tools.devicerun.ca_passes <absolute .logarchive> [--frames]
+
+QuartzCore writes one line for each destination it prepares (CA::OGL::Context::prepare_destination_). Its FrameUpdate
+signpost counts that as a pass only when the bind starts an encoder: not for a memoryless surface, which is an
+attachment of the encoder already open, not for the surface already bound, and not for a COALESCED compute pass. The
+report follows the same rule, so a frame has more lines than passes. A line carries the reasons the destination is
+offscreen (shadow, backdrop-copy, filter, mask, group, SDF, ...), a group's reasons, the surface's size and whether
+it is memoryless. Sizes are in 16-pixel blocks, the unit of the signpost's pass_cost before its format factor.
+
+QuartzCore logs the line as a private string, so the driver reads it in the process and logs it again as
+"SwitchMetal: ca-pass <number> <ns> <line>" once the window has closed (TegraGM20BMetalPassLog.mm): the times are the
+driver's, taken as each line was written. Switching the log on makes the render server redraw the whole display once,
+so the first frame of a capture is the switch's own: on a still screen, later frames are what the screen costs.
+
+The line's shape is read from 24B119's format strings, not from a captured line: lines the pattern does not match are
+counted and the first few printed, so a wrong pattern shows.
+"""
+
+import argparse
+import re
+import statistics
+import sys
+from collections import Counter
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+
+from tools.devicerun import devicerun
+
+PREDICATE = 'subsystem == "com.brunostjohn.switch.TegraGM20BMetal" AND eventMessage BEGINSWITH "SwitchMetal: ca-pass"'
+KEPT = re.compile(r'^SwitchMetal: ca-pass (?P<number>\d+) (?P<ns>\d+) (?P<line>.*)$', re.DOTALL)
+OFF = re.compile(r'^SwitchMetal: ca-passes off: (?P<lines>\d+) lines, (?P<dropped>\d+) dropped')
+HEAD = re.compile(r'^\[(?P<render>\d+)\]\[(?P<kind>RENDER|COMPUTE)(?P<coalesced> COALESCED)?\](?P<rest>.*)$', re.DOTALL)
+FLAGS = re.compile(r' \((?P<which>offscreen|group)-flags \[(?P<names>[^\]]*)\]\)')
+SIZE = re.compile(
+    r' s:\[(?P<w>\d+) x (?P<h>\d+) \([^)]*\)\] b:\[(?P<bw>\d+) x (?P<bh>\d+) \([^)]*\)\] '
+    r'need-clear:(?P<clear>\d+)(?P<memoryless>, memoryless)?, id:(?P<id>\S+)\s*$'
+)
+FRAMEBUFFER = re.compile(r' s:framebuffer\s*$')
+LAYER = re.compile(r'^ \((?P<layer>0x[0-9a-fA-F]+|\(nil\))\)')
+# Lines of one frame come within its render span; a compositor frame starts a display period or more after the last
+FRAME_GAP_NS = 5_000_000
+BLOCK = 16
+
+
+@dataclass
+class Pass:
+    kind: str
+    coalesced: bool
+    framebuffer: bool
+    name: str
+    offscreen: tuple[str, ...]
+    group: tuple[str, ...]
+    width: int = 0
+    height: int = 0
+    memoryless: bool = False
+    surface: str = 'framebuffer'  # the line's surface id
+    counted: bool = True  # whether the signpost counts it (Frame.add)
+
+    @property
+    def blocks(self) -> int:
+        return -(-self.width // BLOCK) * -(-self.height // BLOCK)
+
+    @property
+    def reason(self) -> str:
+        """Return what Core Animation says the pass is for: its offscreen reasons, else the framebuffer or its name."""
+        if self.framebuffer:
+            return 'framebuffer'
+        if self.offscreen:
+            return '+'.join(self.offscreen)
+        return f'({self.name})' if self.name else '(no reason given)'
+
+
+@dataclass
+class Frame:
+    process: int
+    render: int
+    start: int
+    passes: list[Pass] = field(default_factory=list)
+
+    def add(self, one: Pass) -> None:
+        """Take the frame's next line, counted as MetalContext::set_surface would answer true for it."""
+        bound = next((p.surface for p in reversed(self.passes) if not p.memoryless), None)
+        one.counted = not (one.coalesced or one.memoryless or one.surface == bound)
+        self.passes.append(one)
+
+    @property
+    def counted(self) -> int:
+        """Return the frame's passes as the FrameUpdate signpost counts them."""
+        return sum(1 for p in self.passes if p.counted)
+
+
+def _names(text: str) -> tuple[str, ...]:
+    return tuple(n for n in re.split(r'[\s,|]+', text) if n)
+
+
+def parse_line(message: str) -> Pass | None:
+    """Return the pass a CADebug line describes, None for any other line."""
+    head = HEAD.match(message.rstrip('\n'))
+    if not head:
+        return None
+    rest = head['rest']
+    flags = {m['which']: _names(m['names']) for m in FLAGS.finditer(rest)}
+    size, framebuffer = SIZE.search(rest), FRAMEBUFFER.search(rest)
+    if not size and not framebuffer:
+        return None
+    tail = min(m.start() for m in (size, framebuffer, FLAGS.search(rest)) if m)
+    name = LAYER.sub('', rest[:tail]).strip()
+    return Pass(
+        kind=head['kind'],
+        coalesced=bool(head['coalesced']),
+        framebuffer=bool(framebuffer),
+        name=name,
+        offscreen=flags.get('offscreen', ()),
+        group=flags.get('group', ()),
+        width=int(size['w']) if size else 0,
+        height=int(size['h']) if size else 0,
+        memoryless=bool(size and size['memoryless']),
+        surface=size['id'] if size else 'framebuffer',
+    )
+
+
+@dataclass
+class Capture:
+    frames: list[Frame] = field(default_factory=list)
+    unparsed: list[str] = field(default_factory=list)
+    kept: int = 0  # lines the driver says it kept, over every window
+    dropped: int = 0  # lines it had no room for
+    seen: int = 0
+
+    @property
+    def missing(self) -> int:
+        """Return how many kept lines the archive lacks."""
+        return max(0, self.kept - self.seen)
+
+
+def parse(records: Iterable[dict]) -> Capture:
+    """Return the frames the records' pass lines make, in order, with what the capture lost."""
+    capture = Capture()
+    open_frames: dict[int, tuple[Frame, int]] = {}
+    for record in records:
+        message = record.get('eventMessage', '')
+        off = OFF.match(message)
+        if off:
+            capture.kept += int(off['lines'])
+            capture.dropped += int(off['dropped'])
+            open_frames.pop(record.get('processID', 0), None)
+            continue
+        kept = KEPT.match(message)
+        if not kept:
+            continue
+        capture.seen += 1
+        one = parse_line(kept['line'])
+        if one is None:
+            capture.unparsed.append(kept['line'].strip())
+            continue
+        process, at = record.get('processID', 0), int(kept['ns'])
+        render = int(HEAD.match(kept['line'])['render'])
+        current = open_frames.get(process)
+        if current is None or current[0].render != render or at - current[1] > FRAME_GAP_NS:
+            current = (Frame(process, render, at), at)
+            capture.frames.append(current[0])
+        current[0].add(one)
+        open_frames[process] = (current[0], at)
+    return capture
+
+
+def _median(values: list[int]) -> str:
+    return f'{statistics.median(values):g}' if values else '-'
+
+
+def frame_table(frame: Frame) -> str:
+    rows = Counter()
+    blocks = Counter()
+    for p in frame.passes:
+        how = 'memoryless' if p.memoryless else '' if p.counted else 'not counted'
+        key = (p.reason, p.kind + (' coalesced' if p.coalesced else ''), how)
+        rows[key] += 1
+        blocks[key] += p.blocks
+    lines = [f'frame {frame.render} pid {frame.process}: {frame.counted} passes ({len(frame.passes)} lines)']
+    for key, n in sorted(rows.items(), key=lambda kv: -kv[1]):
+        lines.append(f'  {n:4d}  {blocks[key]:7d} blocks  {key[0]}  [{" ".join(k for k in key[1:] if k)}]')
+    return '\n'.join(lines)
+
+
+def report(capture: Capture, each: bool) -> str:
+    frames, unparsed = capture.frames, capture.unparsed
+    out = [f'{len(frames)} frames, {sum(len(f.passes) for f in frames)} pass lines']
+    if capture.dropped or capture.missing:
+        out.append(f'incomplete: the driver dropped {capture.dropped} lines and the archive lacks {capture.missing}')
+    if unparsed:
+        out.append(f'{len(unparsed)} lines the pattern does not match, the first:')
+        out += [f'  {line}' for line in unparsed[:5]]
+    if not frames:
+        return '\n'.join(out)
+    counted = [f.counted for f in frames]
+    out.append(f'passes a frame: min {min(counted)} median {_median(counted)} max {max(counted)}')
+    reasons = sorted({p.reason for f in frames for p in f.passes})
+    per = {r: [sum(1 for p in f.passes if p.reason == r and p.counted) for f in frames] for r in reasons}
+    area = {r: [sum(p.blocks for p in f.passes if p.reason == r) for f in frames] for r in reasons}
+    out.append('counted passes by reason (median a frame, max, median blocks of every line with the reason):')
+    for r in sorted(reasons, key=lambda r: -statistics.median(per[r])):
+        out.append(f'  {_median(per[r]):>5} {max(per[r]):5d} {_median(area[r]):>8}  {r}')
+    groups = Counter(' '.join(p.group) for f in frames for p in f.passes if p.group)
+    if groups:
+        out.append('group reasons (all frames):')
+        out += [f'  {n:5d}  {g}' for g, n in groups.most_common()]
+    names = Counter(p.name for f in frames for p in f.passes if p.name)
+    if names:
+        out.append('surface or layer names (all frames):')
+        out += [f'  {n:5d}  {name}' for name, n in names.most_common(15)]
+    compute = sum(1 for f in frames for p in f.passes if p.kind == 'COMPUTE')
+    inside = [sum(1 for p in f.passes if p.memoryless) for f in frames]
+    out.append(f'compute lines {compute}; memoryless (inside an open encoder) a frame: median {_median(inside)}')
+    if each:
+        out += [frame_table(f) for f in frames]
+    return '\n'.join(out)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    parser.add_argument('archive', help='absolute path of the pulled .logarchive, or of an ndjson file with --ndjson')
+    parser.add_argument('--ndjson', action='store_true', help='read `log show --style ndjson` output instead')
+    parser.add_argument('--frames', action='store_true', help='print every frame, not only the summary')
+    args = parser.parse_args(argv)
+    records = (
+        devicerun.read_ndjson(args.archive) if args.ndjson else devicerun.log_show(args.archive, PREDICATE, None, None)
+    )
+    capture = parse(records)
+    print(report(capture, args.frames))
+    return 0 if capture.frames else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
