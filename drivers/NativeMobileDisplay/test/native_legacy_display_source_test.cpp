@@ -125,7 +125,7 @@ TEST(DirectScanoutSource, SlotsHoldTheSurfaceTheyScan)
     EXPECT_TRUE(method("void dropSlot(unsigned k)").has("dropSlotInternal(k, true);"));
     // Built-in LCD stays the <main> display (no IOMFBUUID) so backboardd binds Switch Touch Screen to it.
     EXPECT_FALSE(method("void publishRefreshProperties()").has("IOMFBUUID"));
-    EXPECT_TRUE(code().has("static constexpr bool frameHists = SWITCH_FRAME_TIMELINE;"));
+    EXPECT_TRUE(code().has("static constexpr bool frameHists = SWITCH_FRAME_LINES;"));
 }
 
 TEST(DirectScanoutSource, NeverReplacedAcrossLayouts)
