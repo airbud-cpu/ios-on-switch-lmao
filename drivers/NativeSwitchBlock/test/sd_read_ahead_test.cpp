@@ -124,6 +124,15 @@ struct Model {
         Model &m;
         std::vector<uint32_t> got;
 
+        bool submitAlone()
+        {
+            EXPECT_FALSE(m.locked);
+            if (m.refuseSubmits)
+                return false;
+            m.queue.push_back(m.held);
+            return true;
+        }
+
         void lock()
         {
             EXPECT_FALSE(m.locked);
@@ -504,6 +513,38 @@ TEST(SdReadAhead, NoFillStartsOverBytesBeingCopiedOut)
     EXPECT_EQ(m.ahead.pins, 0u);
     EXPECT_EQ(m.wrong + m.failed, 0u);
     EXPECT_EQ(m.read(elsewhere + (kSwitchSdAheadRun + 1) * kRead, kRead), SwitchSdAheadRead::kQueued);
+}
+
+// A fill reads 256 KiB for a read that asked for 8: an error anywhere in it is not that read's. It goes to the card
+// again by itself, and only an error of its own fails it.
+TEST(SdReadAhead, AFailedFillSendsItsReadToTheCardAlone)
+{
+    Model m;
+    for (unsigned i = 0; i < kSwitchSdAheadRun; ++i)
+        m.read(kFirst + i * kRead, kRead);
+    m.run();
+    const unsigned before = m.commands;
+    m.failFills = true;
+    ASSERT_EQ(m.read(kFirst + kSwitchSdAheadRun * kRead, kRead), SwitchSdAheadRead::kQueued);
+    m.run();
+    EXPECT_EQ(m.commands - before, 2u);
+    EXPECT_EQ(m.completed, kSwitchSdAheadRun + 1);
+    EXPECT_EQ(m.ahead.state, SwitchSdAheadState::kEmpty);
+    EXPECT_EQ(m.wrong + m.failed, 0u);
+}
+
+// The same after a stop or shutdown, where the queue takes nothing more: the read fails with the fill.
+TEST(SdReadAhead, AFailedFillWhoseReadIsRefusedFailsIt)
+{
+    Model m;
+    for (unsigned i = 0; i < kSwitchSdAheadRun; ++i)
+        m.read(kFirst + i * kRead, kRead);
+    m.run();
+    ASSERT_EQ(m.read(kFirst + kSwitchSdAheadRun * kRead, kRead), SwitchSdAheadRead::kQueued);
+    m.refuseSubmits = true;
+    m.drain();
+    EXPECT_EQ(m.failed, 1u);
+    EXPECT_EQ(m.completed, kSwitchSdAheadRun + 1);
 }
 
 TEST(SdReadAhead, ARefusedFillLeavesTheReadToGoAlone)

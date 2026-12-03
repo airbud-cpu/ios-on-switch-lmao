@@ -1263,6 +1263,15 @@ void NativeSwitchBlock::aheadFilled(void *target, void *, IOReturn status, UInt6
             return stage(self->aheadJob.buffer, 0, self->aheadMemory.va, self->aheadJob.sectors * kSector, true);
         }
 
+        // The job's hold on the buffer becomes the queued request's.
+        bool submitAlone() const
+        {
+            const auto job = self->aheadJob;
+            const Request spec = {nullptr, job.buffer, job.lba, job.sectors, job.klass,      false, false,
+                                  false,   true,       false,   false,       job.completion, 0};
+            return self->submit(spec) == kIOReturnSuccess;
+        }
+
         void answerFill(bool copied) const
         {
             const auto job = self->aheadJob;
