@@ -166,6 +166,7 @@ _RECORDER_OBJECTS = {
         "osfmk/kperf/kperf.c",
         "osfmk/kperf/kptimer.c",
         "switch:diag/stall.c",
+        "switch:idle/idle.c",
         "switch:recorder/sample.c",
         "switch:recorder/watch.c",
         "switch:sched/busy.c",

@@ -25,6 +25,10 @@ __BEGIN_DECLS
 #define SWITCH_RECORDER_KDBG_TRIGGER 0x3e0 /* reason, thread id (0: none), value */
 #define SWITCH_RECORDER_KDBG_DUMP    0x3e1 /* DBG_FUNC_START / END around a dump: reason, slot */
 #define SWITCH_RECORDER_KDBG_CLOCK   0x3e2 /* <switch/recorder_clock.h>: clock, value, the value before */
+/* idle/idle.c, a core's power-down (C7) over: how (0 an interrupt ended it, 1 its wake timer did, 2 the firmware
+ * returned from the request), the idle period so far, the wake timer's lead, and its cost (1: how long after the timer
+ * the core was back; 2: how long the request took), in ticks. WFI periods write nothing: MACH_IDLE has them. */
+#define SWITCH_RECORDER_KDBG_IDLE 0x3e3
 
 #if SWITCH_RECORDER
 #if !(DEVELOPMENT || DEBUG)

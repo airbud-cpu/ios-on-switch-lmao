@@ -28,6 +28,7 @@ py_library(
         "source.py",
         "symbols.py",
         "vm.py",
+        "wakes.py",
         "windows.py",
         "work.py",
     ],
@@ -84,6 +85,17 @@ py_test(
     name = "pacing_test",
     size = "small",
     srcs = ["pacing_test.py"],
+    deps = [":lib"],
+)
+
+py_test(
+    name = "wakes_test",
+    size = "small",
+    srcs = [
+        "dumps_test.py",
+        "wakes_test.py",
+    ],
+    main = "wakes_test.py",
     deps = [":lib"],
 )
 
