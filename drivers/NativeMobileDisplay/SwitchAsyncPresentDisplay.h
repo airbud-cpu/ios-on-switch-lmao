@@ -6,7 +6,6 @@ struct AsyncPresentWork {
     enum Kind : uint8_t {
         kPrepare = 0,
         kOffer,
-        kReleaseIdle,
     } kind = kPrepare;
 
     uint64_t generation = 0;
@@ -73,8 +72,7 @@ struct AsyncPresentState {
     bool stopping = false;
     uint64_t activeGeneration = 1;
     uint32_t directSlotPinnedMask = 0;
-    uint32_t slotWorkerPending = 0;
-    bool directSlotReleaseWanted = false;
+    switch_display::DirectSlotOwner slotOwner;
     IOWorkLoop *workerLoop = nullptr;
     IOInterruptEventSource *workerSource = nullptr;
     IOInterruptEventSource *gateDoneSource = nullptr;
@@ -190,14 +188,19 @@ void drainStaleResults()
     AsyncPresentResult stale = {};
     AsyncPresentResult failed[4] = {};
     unsigned failedCount = 0;
+    bool released = false;
     while (asyncPresent->fromWorker.pop(stale)) {
         if (stale.kind == AsyncPresentResult::kPrepared) {
+            if (asyncPresent->slotOwner.drained())
+                released = true;
             releaseAsyncResultRefs(stale);
         } else if (stale.kind == AsyncPresentResult::kOfferFailed && failedCount < 4) {
             failed[failedCount++] = stale;
         }
     }
     publishDirectSlotPins();
+    if (released)
+        releaseIdleDirectReadsWorker();
     if (!__atomic_load_n(&asyncPresent->stopping, __ATOMIC_ACQUIRE)) {
         for (unsigned i = 0; i < failedCount; ++i)
             handleAsyncOfferFailed(failed[i]);
@@ -236,8 +239,6 @@ void drainPresentWorker()
             this);
     }
     drainStaleResults();
-    if (__atomic_exchange_n(&asyncPresent->directSlotReleaseWanted, false, __ATOMIC_ACQ_REL))
-        releaseIdleDirectReadsWorker();
 }
 
 void stopPresentWorker()
@@ -264,7 +265,7 @@ void stopPresentWorker()
             OSSafeReleaseNULL(dropped.memory);
         }
     }
-    __atomic_store_n(&asyncPresent->slotWorkerPending, 0u, __ATOMIC_RELEASE);
+    asyncPresent->slotOwner.reset();
     AsyncPresentResult stale = {};
     while (asyncPresent->fromWorker.pop(stale)) {
         if (stale.kind == AsyncPresentResult::kPrepared)
@@ -295,22 +296,14 @@ static void presentDoneFired(OSObject *owner, IOInterruptEventSource *, int)
 void scheduleIdleDirectReadRelease()
 {
     publishDirectSlotPins();
-    if (!asyncPresent || !asyncPresent->workerLoop || !asyncPresent->workerSource ||
-        __atomic_load_n(&asyncPresent->stopping, __ATOMIC_ACQUIRE) ||
-        __atomic_load_n(&asyncPresent->slotWorkerPending, __ATOMIC_ACQUIRE) == 0u) {
+    if (!asyncPresent || asyncPresent->slotOwner.releaseNow())
         releaseIdleDirectReadsWorker();
-        return;
-    }
-    AsyncPresentWork wake = {};
-    wake.kind = AsyncPresentWork::kReleaseIdle;
-    __atomic_fetch_add(&asyncPresent->slotWorkerPending, 1u, __ATOMIC_ACQ_REL);
-    __atomic_store_n(&asyncPresent->directSlotReleaseWanted, true, __ATOMIC_RELEASE);
-    if (asyncPresent->toWorker.push(wake)) {
-        asyncPresent->workerSource->interruptOccurred(nullptr, nullptr, 0);
-    } else if (__atomic_sub_fetch(&asyncPresent->slotWorkerPending, 1u, __ATOMIC_ACQ_REL) == 0u) {
-        __atomic_store_n(&asyncPresent->directSlotReleaseWanted, false, __ATOMIC_RELEASE);
-        releaseIdleDirectReadsWorker();
-    }
+}
+
+// A prepare the gate posted earlier, and has not drained yet, still owns the direct slots.
+bool directSlotsLent() const
+{
+    return asyncPresent && !asyncPresent->slotOwner.gateOwns();
 }
 
 void presentWorkerRun()
@@ -344,21 +337,11 @@ void presentWorkerRun()
             }
             continue;
         }
-        if (work.kind == AsyncPresentWork::kReleaseIdle) {
-            if (__atomic_exchange_n(&asyncPresent->directSlotReleaseWanted, false, __ATOMIC_ACQ_REL))
-                releaseIdleDirectReadsWorker();
-            __atomic_fetch_sub(&asyncPresent->slotWorkerPending, 1u, __ATOMIC_RELEASE);
-            continue;
-        }
         if (__atomic_load_n(&asyncPresent->stopping, __ATOMIC_ACQUIRE)) {
             OSSafeReleaseNULL(work.surface);
             OSSafeReleaseNULL(work.memory);
-            __atomic_fetch_sub(&asyncPresent->slotWorkerPending, 1u, __ATOMIC_RELEASE);
             continue;
         }
-        if (__atomic_load_n(&asyncPresent->directSlotReleaseWanted, __ATOMIC_ACQUIRE) &&
-            __atomic_exchange_n(&asyncPresent->directSlotReleaseWanted, false, __ATOMIC_ACQ_REL))
-            releaseIdleDirectReadsWorker();
         AsyncPresentResult res = {};
         res.kind = AsyncPresentResult::kPrepared;
         res.generation = work.generation;
@@ -399,8 +382,9 @@ void presentWorkerRun()
                 }
             }
         }
-        __atomic_fetch_sub(&asyncPresent->slotWorkerPending, 1u, __ATOMIC_RELEASE);
-        asyncPresent->fromWorker.push(res);
+        // The gate gets the slots back only by draining this result.
+        if (!asyncPresent->fromWorker.push(res))
+            panic("SwitchDisplay: the present worker's result queue is full; the gate stopped draining it");
         if (asyncPresent->gateDoneSource)
             asyncPresent->gateDoneSource->interruptOccurred(nullptr, nullptr, 0);
     }
@@ -411,11 +395,14 @@ void drainPresentResults()
     if (!asyncPresent)
         return;
     AsyncPresentResult res = {};
+    bool released = false;
     while (asyncPresent->fromWorker.pop(res)) {
         if (res.kind == AsyncPresentResult::kOfferFailed) {
             handleAsyncOfferFailed(res);
             continue;
         }
+        if (asyncPresent->slotOwner.drained())
+            released = true;
         if (!asyncPresent->pipeline.markPrepared(res.slotIndex, res.generation, res.directEntry,
                                                  res.directEntry != kNoBuffer)) {
             releaseAsyncResultRefs(res);
@@ -426,6 +413,10 @@ void drainPresentResults()
         asyncPresent->preparedResult = res;
         asyncPresent->hasPreparedResult = true;
         publishDirectSlotPins();
+    }
+    if (released) {
+        publishDirectSlotPins();
+        releaseIdleDirectReadsWorker();
     }
 }
 
@@ -511,9 +502,9 @@ bool queueAsyncPrepare(const OriginalLegacySwapRequest *request, OSObject *surfa
     publishDirectSlotPins();
     surface->retain();
     memory->retain();
-    __atomic_fetch_add(&asyncPresent->slotWorkerPending, 1u, __ATOMIC_RELEASE);
+    asyncPresent->slotOwner.posted();
     if (!asyncPresent->toWorker.push(work)) {
-        __atomic_fetch_sub(&asyncPresent->slotWorkerPending, 1u, __ATOMIC_RELEASE);
+        asyncPresent->slotOwner.unposted();
         surface->release();
         memory->release();
         asyncPresent->pipeline.releasePreparing();
@@ -553,8 +544,7 @@ bool tryWarmDirectPresent(const OriginalLegacySwapRequest *request, OSObject *su
                           uint64_t stride, uint64_t allocation, uint32_t width, uint32_t height, uint64_t kickAt,
                           bool &directAvailable)
 {
-    if (!asyncPresentReady() || asyncPresentBusy() ||
-        __atomic_load_n(&asyncPresent->slotWorkerPending, __ATOMIC_ACQUIRE) != 0u)
+    if (!asyncPresentReady() || asyncPresentBusy() || directSlotsLent())
         return false;
     unsigned k = 0;
     if (!warmDirectSlot(surface, memory, stride, allocation, k))
@@ -634,7 +624,7 @@ void tryPipelineNextSwap()
         native_legacy_surface_width(surface) < width || native_legacy_surface_height(surface) < height ||
         !nativeBgra(native_legacy_surface_format(surface), native_legacy_surface_planes(surface)))
         return;
-    if (__atomic_load_n(&asyncPresent->slotWorkerPending, __ATOMIC_ACQUIRE) == 0u) {
+    if (!directSlotsLent()) {
         unsigned warmSlot = 0;
         if (warmDirectSlot(surface, memory, sourceStride, allocation, warmSlot) || pinnedDirectSlot(surface, memory))
             return;

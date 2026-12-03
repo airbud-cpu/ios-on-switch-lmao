@@ -53,6 +53,7 @@
 #include "SwitchDisplayMemoryTiming.h"
 #include "SwitchDisplayRetirement.h"
 #include "SwitchAsyncPresent.h"
+#include "SwitchDirectSlotOwner.h"
 #include "SwitchScanReturn.h"
 #include "SwitchScanoutBuffer.h"
 #include "SwitchUnderflowAccounting.h"
@@ -4358,6 +4359,11 @@ public:
             queueAsyncPrepare(request, surface, memory, sourceStride, allocation, width, height, directAvailable,
                               gpuCopy, gpuBypass, kickAt, true))
             return;
+        // Only a prepare cancelled since it was posted can still be out here. Its result's drain kicks again.
+        if (directSlotsLent()) {
+            deferHead(request, "a cancelled prepare still holds the direct slots");
+            return;
+        }
         const addr64_t firstPa = directFirstPa(memory);
         const int blockLog2 = surfaceBlockLog2Pa(firstPa);
         const bool tiled = blockLog2 >= 0;
