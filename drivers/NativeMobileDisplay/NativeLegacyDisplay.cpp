@@ -73,6 +73,7 @@
 #if SWITCH_IPSW_KIND_24B119
 #include "SwitchRelbufInfo.h"
 #include "SwitchSwapStage.h"
+#include "SwitchKindCheck.h"
 #endif
 #include "../SwitchSuspend/SwitchSleepSteps.h"
 #include "../TegraVIC/TegraVICConfig.h"
@@ -4312,7 +4313,7 @@ public:
             finishTransfer(request);
             return;
         }
-        if (!surface->metaCast("IOSurface"))
+        if (!switch_is_iosurface(surface))
             return;
         planeShownUi = surface;
         IOMemoryDescriptor *memory = native_legacy_surface_descriptor(surface);
@@ -4323,7 +4324,7 @@ public:
         getDisplayDimensions(&width, &height);
         const uint64_t sourceStride = native_legacy_surface_stride(surface);
         const uint64_t allocation = native_legacy_surface_allocation(surface);
-        if (!memory || !memory->metaCast("IOMemoryDescriptor") ||
+        if (!memory || !switch_is_memory_descriptor(memory) ||
             !native_legacy_surface_bounds(width, height, sourceStride, allocation, memory->getLength()) ||
             native_legacy_surface_width(surface) < width || native_legacy_surface_height(surface) < height ||
             !nativeBgra(native_legacy_surface_format(surface), native_legacy_surface_planes(surface)) ||
@@ -5461,7 +5462,7 @@ public:
     {
         if (!SWITCH_PORTRAIT_NATIVE)
             return false;
-        if (!surface || !surface->metaCast("IOSurface"))
+        if (!surface || !switch_is_iosurface(surface))
             return false;
         const uint64_t stride = native_legacy_surface_stride(surface);
         const uint64_t allocation = native_legacy_surface_allocation(surface);
@@ -5747,7 +5748,7 @@ public:
             for (unsigned i = 0; i < native_planes::kLayers; ++i) {
                 if (!(updated & (1u << i)) || !surfaces[i])
                     continue;
-                if (!surfaces[i]->metaCast("IOSurface"))
+                if (!switch_is_iosurface(surfaces[i]))
                     objects = false;
                 if (!surface)
                     surface = surfaces[i];
