@@ -228,7 +228,8 @@ TEST(SdQueueSource, EveryChainReportsItsCardTimeToThePick)
     // The bounce path too: its chains hold the card as long, and with ADMA2 off there are no others.
     EXPECT_TRUE(
         Search(done, R"(const uint64_t began = switch_now_ns\(\);\s*if \(!bounceChain\(b\.first, b\.sectors\)\))"));
-    EXPECT_THAT(done, HasSubstr("switchSdNoteServed(&pickState, b.write, timed ? uint8_t{0} : b.owes, heldNs)"));
+    EXPECT_TRUE(Search(done, R"(if \(!timed\) \{\s*const uint64_t heldNs = switch_now_ns\(\) - began;\s*)"
+                             R"(switchSdNoteServed\(&pickState, b\.write, b\.owes, heldNs\);)"));
     const std::string irq = body("void NativeSwitchBlock::interruptHandler(");
     EXPECT_TRUE(Search(irq, R"(#else\s*sample\.nowNs = switch_now_ns\(\);\s*#endif)"));
     const std::string prep = body("void NativeSwitchBlock::prepareAndPublishSlot(");
@@ -269,7 +270,8 @@ TEST(SdQueueSource, TheDriverTellsTheReadAheadEveryEventThatEndsIt)
     EXPECT_TRUE(Search(body("void NativeSwitchBlock::verifyFilesCard("),
                        R"(__atomic_store_n\(&filesOnline, false, __ATOMIC_RELEASE\);\s*ahead\.end\(\);)"));
     EXPECT_TRUE(Search(body("void NativeSwitchBlock::releaseResources("),
-                       R"(ahead\.released\(\);\s*switch_dma_free\(&aheadMemory\);)"));
+                       R"(if \(ahead\.released\(\)\) \{\s*switch_dma_free\(&aheadMemory\);\s*\} else \{\s*IOLog\()"));
+    EXPECT_EQ(Count(driver(), "switch_dma_free(&aheadMemory)"), 2u);
     EXPECT_EQ(Count(driver(), "ahead.state"), 0u);
     EXPECT_EQ(Count(driver(), "ahead.awake"), 0u);
 }
