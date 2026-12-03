@@ -522,8 +522,9 @@ extern std::map<SwitchMetalCommandBuffer *, SwitchMetalEventWaitNote> gEventWait
 bool waitsForEvent(SwitchMetalCommandBuffer *cb);
 void armEventWaits(SwitchMetalCommandBuffer *cb);
 gm20b::EventReadiness eventReadiness(SwitchMetalCommandBuffer *cb, gm20b::EventDeadline::Time &nextWake);
-// The wait at tape position `at` is for a value its event holds: nothing waits there. An event's value never goes back
-// (the device makes and takes no event that supports rollback, SwitchSharedEvent.mm), so a wait reached once stays so.
+// The wait at tape position `at` is for a value its event holds: nothing waits there. Only of an event the device made
+// or imported, whose value never goes back (it makes and takes none that supports rollback, SwitchSharedEvent.mm), so
+// a wait reached once stays so; a wait for any other object's value is eventReadiness's to judge at its turn.
 bool gm20bWaitReached(SwitchMetalCommandBuffer *cb, size_t at);
 // The submit worker's, at a committed command buffer's turn: each wait left to it that is reached goes out of its ranges,
 // its command taken into the raw range beside it, so it splits no work into jobs and holds no early schedule. The head's
@@ -549,10 +550,12 @@ bool sharedEventWord(id event, uint64_t value, uint64_t inlineStamp, uint64_t &a
 void inlineSignals(SwitchMetalCommandBuffer *cb, size_t first = 0);
 void beginInlineSignals(SwitchMetalCommandBuffer *cb);
 bool isInlineSignal(SwitchMetalCommandBuffer *cb, size_t at);
-// The submit worker's, encoding ahead of the commit: the signal at `at` stands between an encoder's end and an encoder
-// that begins before `ended` among kernel events' signals and reached waits alone, which the commit's turn makes one
-// range of (gm20bFoldReachedWaits, inlineSignals)
-bool gm20bSignalInlinesAhead(SwitchMetalCommandBuffer *cb, size_t at, size_t ended);
+// The submit worker's, encoding ahead of the commit: whether it goes on across the event at `at`. One rule for a wait
+// and a signal, judged of the whole run of events the event stands in: an encoder's end before the run (or, for waits
+// alone, the tape's start), an encoder that begins before `ended` after it, every wait reached and every signal a
+// leased kernel event's. That is what the commit's turn makes one range of (gm20bFoldReachedWaits, inlineSignals); a
+// command recorded on an ended encoder after the run begins no encoder, so the worker stops ahead of the run.
+bool gm20bEventsCrossAhead(SwitchMetalCommandBuffer *cb, size_t at, size_t ended);
 bool releaseInlineSignal(SwitchMetalCommandBuffer *cb, size_t at, gm20b::CommandBuffer *commands);
 void enqueueBuffer(SwitchMetalCommandBuffer *cb);
 

@@ -15,7 +15,8 @@ bool signalRange(SwitchMetalCommandBuffer *cb, const SwitchMetalSegment &range)
            cb->_plan.legacy(range.from).op == OpSignalEvent;
 }
 
-// Its signals' events are the kernel's (a first one imported here, on the committing thread)
+// Its signals' events are the kernel's (an event's first lease is imported by whichever asks first: here on the
+// committing thread, or the submit worker judging the signal ahead of the commit)
 bool leased(SwitchMetalCommandBuffer *cb, const gm20b::InlineJoin &join)
 {
     for (size_t k = join.first + 1; k < join.last; ++k)
@@ -50,10 +51,8 @@ void inlineSignals(SwitchMetalCommandBuffer *cb, size_t first)
     std::sort(cb->_inlineSignals.begin(), cb->_inlineSignals.end());
 }
 
-bool gm20bSignalInlinesAhead(SwitchMetalCommandBuffer *cb, size_t at, size_t ended)
+bool gm20bEventsCrossAhead(SwitchMetalCommandBuffer *cb, size_t at, size_t ended)
 {
-    if (!gRM->eventWords.load(std::memory_order_relaxed))
-        return false;
     const SwitchMetalCommandPlan &plan = cb->_plan;
     const auto event = [&](size_t k) {
         const Op op = plan.operation(k).op;
@@ -64,12 +63,13 @@ bool gm20bSignalInlinesAhead(SwitchMetalCommandBuffer *cb, size_t at, size_t end
         --first;
     while (last + 1 < ended && event(last + 1))
         ++last;
-    if (!first || plan.operation(first - 1).op != OpEnd || last + 1 >= ended ||
+    if ((first && plan.operation(first - 1).op != OpEnd) || last + 1 >= ended ||
         !SwitchMetalCommandPlan::isEncoderBegin(plan.operation(last + 1).op))
         return false;
+    const bool words = first && gRM->eventWords.load(std::memory_order_relaxed);
     for (size_t k = first; k <= last; ++k)
         if (plan.operation(k).op == OpWaitEvent ? !gm20bWaitReached(cb, k)
-                                                : !sharedEventLease((__bridge id)plan.legacy(k).obj))
+                                                : !words || !sharedEventLease((__bridge id)plan.legacy(k).obj))
             return false;
     return true;
 }

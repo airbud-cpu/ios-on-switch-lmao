@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #import "TegraGM20BMetalInternal.h"
 #import "TegraGM20BMetalEventJobs.h"
+#import "SwitchSharedEvent.h"
 
 // An event the command buffer cannot wait for or signal: its first line says why, and which Metal rule or kernel answer
 // stops it
@@ -128,7 +129,8 @@ void heldTooLong(SwitchMetalCommandBuffer *cb, uint64_t value, uint64_t reached)
 bool gm20bWaitReached(SwitchMetalCommandBuffer *cb, size_t at)
 {
     const Cmd c = cb->_plan.legacy(at);
-    return c.op == OpWaitEvent && [(__bridge id)c.obj signaledValue] >= c.c;
+    __unsafe_unretained id event = (__bridge id)c.obj;
+    return c.op == OpWaitEvent && gm20bIsClass(event, [SwitchSharedEvent class]) && [event signaledValue] >= c.c;
 }
 
 void gm20bFoldReachedWaits(SwitchMetalCommandBuffer *cb)
