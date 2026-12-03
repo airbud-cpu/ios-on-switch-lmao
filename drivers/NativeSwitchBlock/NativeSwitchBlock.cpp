@@ -2760,15 +2760,19 @@ void NativeSwitchBlock::completeSlot(PipeSlot &slot, int step)
     } else {
         // A bounced chain holds the card for its copies as well as its commands, and owes for all of it: with ADMA2
         // off every chain comes this way, and a share or a turn that owed nothing would have no bound. A chain that
-        // bounces after its ADMA2 command failed has reported what it owes once already.
+        // bounces after its ADMA2 command failed has reported itself already, and a second report would repay what
+        // the first one owed.
         const uint64_t began = switch_now_ns();
         if (!bounceChain(b.first, b.sectors))
             result = kIOReturnIOError;
-        const uint64_t heldNs = switch_now_ns() - began;
-        switchSdNoteServed(&pickState, b.write, timed ? uint8_t{0} : b.owes, heldNs);
+        if (!timed) {
+            const uint64_t heldNs = switch_now_ns() - began;
+            switchSdNoteServed(&pickState, b.write, b.owes, heldNs);
 #if SWITCH_RECORDER || SWITCH_STATS_IO
-        KDBG(kSdServedKdbg, slot.lba, slot.sectors, (b.write ? 0x200u : 0u) | uint64_t(b.owes) << 16, heldNs / 1000);
+            KDBG(kSdServedKdbg, slot.lba, slot.sectors, (b.write ? 0x200u : 0u) | uint64_t(b.owes) << 16,
+                 heldNs / 1000);
 #endif
+        }
 #if SWITCH_SD_STATS
         stats.bounced[b.why] += b.count;
 #endif
