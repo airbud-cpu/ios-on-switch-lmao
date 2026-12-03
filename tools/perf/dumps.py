@@ -18,7 +18,7 @@ import tempfile
 from collections import Counter
 from dataclasses import dataclass, field
 
-from tools.perf import compositor, ktrace, recfile, relbuf, ringclocks, ringframes, symbols, wakes
+from tools.perf import compositor, ktrace, recfile, relbuf, ringclocks, ringframes, swapstage, symbols, wakes
 from tools.perf.source import TICK_HZ
 
 BEFORE_S = 1.0  # what the summary looks back over from the trigger
@@ -534,6 +534,7 @@ def _summary(  # noqa: PLR0913, PLR0917  summary's dump, read once, and what nam
     out += ['  ' + line for line in gpu(ring, n, at - int(GPU_BEFORE_S * TICK_HZ), at)]
     out += ['  ' + line for line in compositor.lines(ring, n.thread, lo, at)]
     out += ['  ' + line for line in relbuf.lines(ring, n.thread, lo, at)]
+    out += ['  ' + line for line in swapstage.lines(ring, n.thread, lo, at)]
     out += ['  ' + line for line in wakes.lines(ring, n.thread, lo, at)]
     out += ['  ' + line for line in ringframes.lines(ring, lo, last, at, passes)]
     out += ['  ' + line for line in ringclocks.lines(ring, dump.head if dump else {}, lo, at)]
