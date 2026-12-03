@@ -43,6 +43,10 @@ constexpr uint64_t kSwitchSdReadFloorNs = 500000;  // 0.5 ms
 // escalated one half, an urgent one a third (the chain counts kSwitchSdSyncShareChains and kSwitchSdWriteBurstLimit set
 // for writes that cost what a read does).
 constexpr uint8_t kSwitchSdOweEarly = 4, kSwitchSdOweEven = 2, kSwitchSdOweUrgent = 1;
+// Set beside one of those for the starved head's turn. Its debt is kept apart from the write shares': a head that is a
+// 16 KiB read owes nothing and takes every other chain whatever the writes owe, and a head whose reads merge to 1 MiB
+// (13 ms on the card) waits for the reads to have had its time back before the next one goes.
+constexpr uint8_t kSwitchSdOweHead = 0x80;
 constexpr uint32_t kSwitchSdShareChains = 8;
 constexpr uint64_t kSwitchSdSyncGraceNs = 40000000;      // 40 ms
 constexpr uint64_t kSwitchSdSyncEscalateNs = 120000000;  // 120 ms
@@ -70,6 +74,7 @@ struct SwitchSdPickState {
     uint32_t syncBurst;   // consecutive write/share chains taken since the last read turn
     SwitchSdPickTurn turn;
     uint64_t readOwedNs;  // card time shares took that better reads have not had back; the worker thread's alone
+    uint64_t headOwedNs;  // the same for the starved head's turns
     bool shareWentLast;   // of an aged write's share and the starved head's turn, the share was the later
     bool slowShares;      // the last share's chain took the card longer than kSwitchSdShareChainNs
 };
@@ -164,19 +169,24 @@ inline void switchSdNoteRead(SwitchSdPickState *state, bool agedWriteWaiting, bo
     }
     state->passes = wasHead ? 0u : state->passes + 1u;
     state->readOwedNs -= state->readOwedNs < kSwitchSdReadFloorNs ? state->readOwedNs : kSwitchSdReadFloorNs;
+    state->headOwedNs -= state->headOwedNs < kSwitchSdReadFloorNs ? state->headOwedNs : kSwitchSdReadFloorNs;
 }
 
 // The worker thread, as a chain's command ends: `wireNs` is the time the card took for it, `owes` its pick's.
 inline void switchSdNoteServed(SwitchSdPickState *state, bool write, uint8_t owes, uint64_t wireNs)
 {
     if (owes) {
+        const bool head = (owes & kSwitchSdOweHead) != 0;
         const uint64_t over = wireNs > kSwitchSdShareChainNs ? wireNs - kSwitchSdShareChainNs : 0;
-        state->slowShares = over != 0;
-        const uint64_t owed = state->readOwedNs + over * owes / 2u;
-        state->readOwedNs = owed < kSwitchSdReadOwedCapNs ? owed : kSwitchSdReadOwedCapNs;
+        if (!head)
+            state->slowShares = over != 0;
+        uint64_t &debt = head ? state->headOwedNs : state->readOwedNs;
+        const uint64_t owed = debt + over * (owes & ~kSwitchSdOweHead) / 2u;
+        debt = owed < kSwitchSdReadOwedCapNs ? owed : kSwitchSdReadOwedCapNs;
     } else if (!write) {
         const uint64_t rest = wireNs > kSwitchSdReadFloorNs ? wireNs - kSwitchSdReadFloorNs : 0;
         state->readOwedNs -= state->readOwedNs < rest ? state->readOwedNs : rest;
+        state->headOwedNs -= state->headOwedNs < rest ? state->headOwedNs : rest;
     }
 }
 
@@ -259,8 +269,10 @@ inline SwitchSdPicked<Request> switchSdPick(Request *head, const uint64_t awaite
     uint32_t burstLimit = 1u;
     uint8_t owes = kSwitchSdOweEarly;
 
-    if (!highRead)
+    if (!highRead) {
         state->readOwedNs = 0;
+        state->headOwedNs = 0;
+    }
     if (highRead) {
         Request *writeCandidate = nullptr;
         Request *writePrev = nullptr;
@@ -367,8 +379,8 @@ inline SwitchSdPicked<Request> switchSdPick(Request *head, const uint64_t awaite
     const bool headDue =
         state->lowerDueNs == 0 || (state->passes > 0 && now >= state->lowerDueNs) || state->passes >= headEvery;
     const bool readTurnBlocksHead = !first->write && state->turn != SwitchSdPickTurn::kOpen;
-    const bool takeHead =
-        first != head && !readTurnBlocksHead && headWaited >= kSwitchSdStarveNs && headDue && !(owed && head->write);
+    const bool takeHead = first != head && !readTurnBlocksHead && headWaited >= kSwitchSdStarveNs && headDue &&
+                          !(owed && head->write) && state->headOwedNs == 0;
 
     // With both due the one that went last waits: an aged write's share must not keep the starved head out, nor the
     // head's turn the write.
@@ -378,7 +390,8 @@ inline SwitchSdPicked<Request> switchSdPick(Request *head, const uint64_t awaite
     }
     if (takeHead) {
         switchSdNoteAgedHead(state, now, !first->write, head->write);
-        return {head, nullptr, false, true, highRead ? kSwitchSdOweEven : uint8_t{0}};
+        return {head, nullptr, false, true,
+                highRead ? static_cast<uint8_t>(kSwitchSdOweHead | kSwitchSdOweEarly) : uint8_t{0}};
     }
 
     if (nativeRead) {

@@ -550,6 +550,52 @@ TEST(SdPick, AStarvedBacklogDrainsUnderATierZeroFlood)
     EXPECT_LT(after.worstReadByClass[0], 400 * kMs);
 }
 
+// A starved backlog whose reads merge: 40 tier-2 reads of 512 KiB in a row make 1 MiB chains of 10.8 ms. Taking every
+// other chain, each cost the tier-0 reads behind it 10.8 ms a place (worst tier-0 read 97 ms, worst UI request 60 ms).
+// The head's turns owe their own time back.
+TEST(SdPick, AStarvedSequentialBacklogDoesNotTakeTheCardFromTierZero)
+{
+    std::vector<Arrival> load = stream(40, 10 * kUs, 2);
+    for (int i = 0; i < 600; ++i)
+        load.push_back({static_cast<uint64_t>(i) * 2 * kMs, 30000000 + static_cast<uint64_t>(i) * 977, 32, 0, false});
+    Card card(Rule::kNew, load, 10, 250 * kMs);
+    const Result after = card.run();
+    EXPECT_TRUE(after.ordered);
+    EXPECT_TRUE(after.intact);
+    std::printf(
+        "tier-0 reads over a 20 MiB tier-2 stream: UI 10 faults %.1f ms, worst UI request %.1f ms, worst tier-0 "
+        "read %.1f ms, worst tier-2 read %.1f ms\n",
+        after.uiTotalNs / 1e6, after.uiWorstNs / 1e6, after.worstReadByClass[0] / 1e6, after.worstReadByClass[2] / 1e6);
+    EXPECT_LT(after.uiWorstNs, 35 * kMs);
+    EXPECT_LT(after.worstReadByClass[0], 50 * kMs);
+    EXPECT_LT(after.worstReadByClass[2], 700 * kMs);
+}
+
+TEST(SdPick, TheHeadsTurnsOweOnTheirOwnAccount)
+{
+    SwitchSdPickState state = {};
+    switchSdNoteServed(&state, false, kSwitchSdOweHead | kSwitchSdOweEarly, kSwitchSdShareChainNs + 3 * kMs);
+    EXPECT_EQ(state.headOwedNs, 6 * kMs);
+    EXPECT_EQ(state.readOwedNs, 0u);
+    EXPECT_FALSE(state.slowShares);
+    switchSdNoteServed(&state, true, kSwitchSdOweUrgent, kSwitchSdShareChainNs + 2 * kMs);
+    EXPECT_EQ(state.readOwedNs, kMs);
+    EXPECT_EQ(state.headOwedNs, 6 * kMs);
+    switchSdNoteServed(&state, false, 0, kSwitchSdReadFloorNs + 2 * kMs);
+    EXPECT_EQ(state.readOwedNs, 0u);
+    EXPECT_EQ(state.headOwedNs, 4 * kMs);
+
+    std::vector<Request> q(2);
+    q[0] = {&q[1], 0, 8, 3, false, false, 0, 0, false, 0};
+    q[1] = {nullptr, 200, 8, 0, false, false, 0, 1, false, 0};
+    const uint64_t now = kSwitchSdStarveUrgentNs + kMs;
+    state.lowerDueNs = now + kSwitchSdShareNs;
+    state.passes = 1;
+    EXPECT_EQ(switchSdPick(q.data(), kNoSync, now, &state).first, &q[1]);
+    state.headOwedNs = 0;
+    EXPECT_EQ(switchSdPick(q.data(), kNoSync, now, &state).first, &q[0]);
+}
+
 // The debt is the reads' alone: with no better read queued a share owes nothing, and what was owed is forgotten.
 TEST(SdPick, CardTimeIsOwedOnlyToReadsThatWait)
 {
@@ -610,7 +656,7 @@ TEST(SdPick, AnAgedWriteShareDoesNotKeepTheStarvedHeadOut)
     SwitchSdPicked<Request> picked = switchSdPick(q.data(), kNoSync, now, &state);
     EXPECT_EQ(picked.first, &q[0]);
     EXPECT_TRUE(picked.starved);
-    EXPECT_EQ(picked.owes, kSwitchSdOweEven);
+    EXPECT_EQ(picked.owes, kSwitchSdOweHead | kSwitchSdOweEarly);
     EXPECT_EQ(state.turn, SwitchSdPickTurn::kReadDue);
     EXPECT_EQ(switchSdPick(q.data(), kNoSync, now, &state).first, &q[2]);
     state.passes = 1;
