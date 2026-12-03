@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 // A new Private texture of the driver's own memory starts as Apple's GPUs start one (fresh.h), and a new buffer on a span
-// no CPU zeroed reads zeros: both written by the copy engine on the raw channel ahead of the first submission that may
-// reach them (fresh_queue.h). Stale pool memory never shows through.
+// no CPU zeroed reads zeros: both written by the copy engine on the raw channel ahead of the first submission that
+// names them (fresh_queue.h). Stale pool memory never shows through. One that waits for its first use is found by its
+// own mark (SwitchMetalFreshMark), from the resources a submission names: it costs a submission that does not name it
+// nothing.
 #pragma once
 #import "TegraGM20BMetalInternal.h"
 #include <vector>

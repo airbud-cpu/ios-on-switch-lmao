@@ -8,6 +8,7 @@
 #import "TegraGM20BMetalInternal.h"
 #import "TegraGM20BMetalMultisample.h"
 #import "TegraGM20BMetalDecoded.h"
+#import "TegraGM20BMetalFresh.h"
 
 #include "decoded.h"
 #include "kernel_texture.h"
@@ -559,6 +560,8 @@ void gm20bHeapForget(SwitchMetalHeap *heap, uint64_t va)
     SwitchMetalTexture *made = (SwitchMetalTexture *)t;
     made->_heap = self;
     made->_heapBytes = need.size;
+    // the device queued it for a new texture's first contents, which a heap's texture is not owed
+    discardFresh(made);
     const gm20b::Texture::StorageRange storage = made->_raw.storageRange();
     gm20bHeapHold(self, {storage.bytes ? storage.va : made->_raw.va, storage.bytes ? storage.bytes : 1,
                          storage.hostVisible, storage.gpuVolatile});
