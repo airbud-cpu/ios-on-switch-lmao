@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <random>
 #include <vector>
 
@@ -37,6 +38,7 @@ struct Model {
     Request held = {};  // the read a fill was made from
 
     bool locked = false;
+    std::function<void()> duringCopy;  // run once, while a read's bytes are being copied out of the buffer
     bool present = true;
     bool refuseSubmits = false;
     bool failFills = false;
@@ -82,6 +84,12 @@ struct Model {
 
         bool copyOut(uint64_t from, uint32_t bytes)
         {
+            EXPECT_FALSE(m.locked);
+            if (m.duringCopy) {
+                const std::function<void()> then = m.duringCopy;
+                m.duringCopy = nullptr;
+                then();
+            }
             got.assign(m.buffer.begin() + static_cast<long>(from / 512),
                        m.buffer.begin() + static_cast<long>((from + bytes) / 512));
             return true;
@@ -474,6 +482,28 @@ TEST(SdReadAhead, AReleasedBufferAnswersNothingAndTheRunStartsAgain)
     for (unsigned i = 0; i < kSwitchSdAheadRun; ++i)
         EXPECT_EQ(m.read(next + i * kRead, kRead), SwitchSdAheadRead::kAlone);
     EXPECT_EQ(m.read(next + kSwitchSdAheadRun * kRead, kRead), SwitchSdAheadRead::kQueued);
+}
+
+// The copy runs outside the queue's lock, which every page-in's submit and every pick of the worker take. So others
+// run meanwhile: a write that ends the buffer, and a reader far enough into a run to ask for a fill, which would put
+// the card's DMA on the bytes being copied.
+TEST(SdReadAhead, NoFillStartsOverBytesBeingCopiedOut)
+{
+    Model m;
+    const uint64_t next = m.walkUntilBuffered(kFirst);
+    const uint64_t elsewhere = kFirst + 4000;
+    unsigned fills = 0;
+    m.duringCopy = [&] {
+        m.write(next, kRead);
+        for (unsigned i = 0; i <= kSwitchSdAheadRun; ++i)
+            fills += m.read(elsewhere + i * kRead, kRead) == SwitchSdAheadRead::kQueued;
+        m.run();
+    };
+    EXPECT_EQ(m.read(next, kRead), SwitchSdAheadRead::kAnswered);
+    EXPECT_EQ(fills, 0u);
+    EXPECT_EQ(m.ahead.pins, 0u);
+    EXPECT_EQ(m.wrong + m.failed, 0u);
+    EXPECT_EQ(m.read(elsewhere + (kSwitchSdAheadRun + 1) * kRead, kRead), SwitchSdAheadRead::kQueued);
 }
 
 TEST(SdReadAhead, ARefusedFillLeavesTheReadToGoAlone)

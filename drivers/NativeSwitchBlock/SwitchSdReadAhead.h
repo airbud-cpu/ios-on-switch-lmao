@@ -40,6 +40,9 @@ struct SwitchSdReadAhead {
     // False from sleep() until wake(): the card is off, and may come back from another machine with other contents. A
     // read then is neither answered nor made a fill; it waits in the queue for the card.
     bool awake = true;
+    // Reads copying out of the buffer with the queue's lock dropped. Their bytes were the card's when each was
+    // answered, so ending the buffer leaves them be; a fill would overwrite them, so none begins until they are done.
+    uint32_t pins = 0;
     uint64_t nextLba = 0;
     unsigned run = 0;
 
@@ -59,7 +62,7 @@ struct SwitchSdReadAhead {
     {
         run = at == nextLba ? run + 1 : 0;
         nextLba = at + n;
-        if (filling() || !awake || n > kSwitchSdAheadMaxRead || run < kSwitchSdAheadRun)
+        if (filling() || pins || !awake || n > kSwitchSdAheadMaxRead || run < kSwitchSdAheadRun)
             return 0;
         const uint64_t left = end - at;
         return left < kSwitchSdAheadSectors ? static_cast<uint32_t>(left) : kSwitchSdAheadSectors;
@@ -116,8 +119,8 @@ enum class SwitchSdAheadRead : uint8_t {
 // read as the one the fill is made from; submitFill(sectors) queues the fill at `at`; unhold() gives the read back
 // when that was refused.
 //
-// The copy runs under the lock, which keeps a fill from starting over the bytes being copied. Completions run outside
-// it, since one may send the next read.
+// The copy and the completions run outside the lock: every page-in's submit and every pick of the worker take it, and
+// a completion may send the next read.
 template <typename Ops>
 inline SwitchSdAheadRead switchSdAheadRead(SwitchSdReadAhead &ahead, uint64_t at, uint32_t n, uint64_t end, Ops &&ops)
 {
@@ -130,7 +133,12 @@ inline SwitchSdAheadRead switchSdAheadRead(SwitchSdReadAhead &ahead, uint64_t at
     }
     if (ahead.holds(at, n)) {
         (void)ahead.note(at, n, end);
-        const bool copied = ops.copyOut((at - ahead.lba) * 512, n * 512);
+        const uint64_t from = (at - ahead.lba) * 512;
+        ++ahead.pins;
+        ops.unlock();
+        const bool copied = ops.copyOut(from, n * 512);
+        ops.lock();
+        --ahead.pins;
         ops.unlock();
         ops.answered(copied);
         return SwitchSdAheadRead::kAnswered;
