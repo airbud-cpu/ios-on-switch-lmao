@@ -8,7 +8,22 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from tools.perf import cpu, dumps, gpu, host1x, ips, ktrace, pacing, recfile, session, signposts, symbols, vm, work
+from tools.perf import (
+    cpu,
+    dumps,
+    gpu,
+    host1x,
+    ips,
+    ktrace,
+    pacing,
+    recfile,
+    relbuf,
+    session,
+    signposts,
+    symbols,
+    vm,
+    work,
+)
 from tools.perf.session import Session, dossier, families, lost, pacing_row, slows_in
 from tools.perf.windows import BOOTSTRAPPED, Window
 
@@ -394,6 +409,8 @@ def _render(s: Session, pulled: Pulled, kernel_note: str) -> str:
     out += cpu_section(s, pulled.syms)
     out += ['', '## GPU', *gpu.lines(gpu.read(s.recs))]
     out += ['', '## host1x channels', *host1x.lines(host1x.read(s.recs))]
+    if relbuf_log := relbuf.log_lines(s.recs):
+        out += ['', '## Release-buffer info', *relbuf_log]
     out += work_section(s)
     out += vm_section(s, pulled.syms)
     out += hang_section(s, pulled)

@@ -36,7 +36,40 @@ def deb(path: Path, spec: tuple[str, str, str], files: dict, scripts: tuple[str,
     packages.write_deb(path, control, entries)
 
 
+def signed_sshd(work: Path) -> bytes:
+    """Return an arm64 image signed with one entitlement of its own, as Procursus signs sshd."""
+    image = work / 'sshd'
+    subprocess.run(
+        ['/usr/bin/xcrun', '--sdk', 'macosx', 'clang', '-arch', 'arm64', '-x', 'c', '-', '-o', str(image)],
+        input=b'int main(void) { return 0; }\n',
+        capture_output=True,
+        check=True,
+    )
+    entitlements = work / 'sshd.entitlements'
+    entitlements.write_bytes(plistlib.dumps({'platform-application': True}))
+    subprocess.run(
+        ['/usr/bin/codesign', '--force', '--sign', '-', '--entitlements', str(entitlements), str(image)],
+        capture_output=True,
+        check=True,
+    )
+    return image.read_bytes()
+
+
+def entitlements_of(image: bytes, work: Path) -> dict:
+    path = work / 'signed-sshd'
+    path.write_bytes(image)
+    shown = subprocess.run(
+        ['/usr/bin/codesign', '-d', '--entitlements', '-', '--xml', str(path)], capture_output=True, check=True
+    ).stdout
+    return plistlib.loads(shown)
+
+
 class Development(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            cls.sshd = signed_sshd(Path(temporary))
+
     def build(self, root: Path) -> dict:
         upstream = root / 'upstream'
         upstream.mkdir()
@@ -52,7 +85,7 @@ class Development(unittest.TestCase):
             upstream / 'server.deb',
             ('openssh-server', '9.7p1-1', pinned + ', openssh-sftp-server, libpam2'),
             {
-                'var/jb/usr/sbin/sshd': b'sshd',
+                development.SSHD: self.sshd,
                 'var/jb/etc/ssh/sshd_config': b'PermitRootLogin yes\nUsePAM yes\n',
                 STOCK_JOB: b'<plist/>',
                 'var/jb/usr/libexec/sshd-keygen-wrapper': b'#!/var/jb/bin/sh\n',
@@ -156,6 +189,16 @@ class Development(unittest.TestCase):
             self.assertEqual(
                 sorted(p.name for p in (root / 'out').iterdir()),
                 sorted([*development.UPSTREAM_FILES.values(), 'switch-ssh.deb', 'record.json']),
+            )
+
+    def test_sshd_gains_chroot_and_keeps_its_own_entitlements(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.build(root)
+            _control, files = development.read_package(root / 'out/openssh-server.deb', root / 'unused')
+            self.assertEqual(
+                entitlements_of(files[development.SSHD][1], root),
+                {'com.apple.private.vfs.chroot': True, 'platform-application': True},
             )
 
     def _make_wrapper_harness(self, root: Path) -> tuple[Path, Path, Path, Path, Path, Path, Path, Path]:

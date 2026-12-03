@@ -1,10 +1,11 @@
 import plistlib
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
 
-from bootstrap.signing import sign_bundle
+from bootstrap.signing import sign, sign_bundle
 
 
 class SigningTests(unittest.TestCase):
@@ -54,6 +55,13 @@ class SigningTests(unittest.TestCase):
                     )
                     self.assertNotEqual(result.returncode, 0)
                     target.write_bytes(original)
+
+    def test_entitlements_for_a_member_that_is_not_an_image_fail(self):
+        member = tarfile.TarInfo('var/jb/usr/sbin/sshd')
+        with tempfile.TemporaryDirectory() as temporary, self.assertRaisesRegex(ValueError, 'var/jb/usr/sbin/sshd'):
+            sign(
+                {member.name: (member, b'#!/bin/sh\n')}, Path(temporary), {member.name: {'platform-application': True}}
+            )
 
 
 if __name__ == '__main__':

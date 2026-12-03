@@ -18,7 +18,7 @@ import tempfile
 from collections import Counter
 from dataclasses import dataclass, field
 
-from tools.perf import compositor, ktrace, recfile, ringclocks, ringframes, symbols
+from tools.perf import compositor, ktrace, recfile, relbuf, ringclocks, ringframes, symbols, wakes
 from tools.perf.source import TICK_HZ
 
 BEFORE_S = 1.0  # what the summary looks back over from the trigger
@@ -319,11 +319,36 @@ def sd_lines(ring: ktrace.Ring, lo: int, hi: int) -> list[str]:
     if not picks:
         return []
     by = Counter(f'{"write" if p.write else "read"} {ktrace.SD_CLASSES[p.klass & 3]}' for p in picks)
-    return [
+    out = [
         f'SD queue: {len(picks)} picks (' + ', '.join(f'{k} {v}' for k, v in sorted(by.items())) + '), '
         f'{sum(p.passed for p in picks)} passed older requests; up to {max(p.queued for p in picks)} queued, the head '
         f'waiting up to {max(p.head_waited_us for p in picks) / 1000:.1f} ms'
     ]
+    served = [c for c in ktrace.sd_served(ring.events) if lo <= c.ts <= hi]
+    if served:
+        parts = []
+        for name, write in (('reads', False), ('writes', True)):
+            took = sorted(c.wire_us for c in served if c.write == write)
+            if took:
+                parts.append(
+                    f'{len(took)} {name} {took[len(took) // 2] / 1000:.2f} ms median, {took[-1] / 1000:.1f} ms the '
+                    f'longest, {sum(took) / 1000:.0f} ms in all'
+                )
+        owing = [c for c in served if c.owes]
+        out.append(
+            'SD card time: '
+            + '; '.join(parts)
+            + f'; {len(owing)} chains went ahead of a better read ({sum(c.wire_us for c in owing) / 1000:.0f} ms)'
+        )
+    flushes = [f for f in ktrace.sd_flushes(ring.events) if f.end >= lo and f.start <= hi]
+    if flushes:
+        spans = sorted(ms(f.end - f.start) for f in flushes)
+        out.append(
+            f'SD cache flushes: {len(flushes)}, {spans[len(spans) // 2]:.1f} ms median, {spans[-1]:.1f} ms the longest, '
+            f'{sum(spans):.0f} ms in all; {sum(f.pending for f in flushes)} left pending by the card, '
+            f'{sum(f.reads for f in flushes)} reads picked meanwhile'
+        )
+    return out
 
 
 def room_lines(ring: ktrace.Ring, n: Names, lo: int, hi: int) -> list[str]:
@@ -508,6 +533,8 @@ def _summary(  # noqa: PLR0913, PLR0917  summary's dump, read once, and what nam
     out += ['  ' + line for line in unnest_lines(ring, n, lo, at)]
     out += ['  ' + line for line in gpu(ring, n, at - int(GPU_BEFORE_S * TICK_HZ), at)]
     out += ['  ' + line for line in compositor.lines(ring, n.thread, lo, at)]
+    out += ['  ' + line for line in relbuf.lines(ring, n.thread, lo, at)]
+    out += ['  ' + line for line in wakes.lines(ring, n.thread, lo, at)]
     out += ['  ' + line for line in ringframes.lines(ring, lo, last, at, passes)]
     out += ['  ' + line for line in ringclocks.lines(ring, dump.head if dump else {}, lo, at)]
     out += ['  ' + line for line in ringclocks.held_lines(ring, n.thread, dump.head if dump else {}, lo, at)]

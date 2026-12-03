@@ -609,7 +609,7 @@ id<MTLDevice> metal_device_open(const char *packPath, uint64_t stack, uint64_t r
                     });
                 gRM->raw->kernelSparesGiveBack();
             }
-#if SWITCH_METAL_STATS
+#if SWITCH_METAL_DIAGNOSTICS
             gm20b::Device::PurgeStats purge;
             gRM->raw->purgeArenas(gRM->committed, &purge);
 #else
@@ -625,8 +625,10 @@ id<MTLDevice> metal_device_open(const char *packPath, uint64_t stack, uint64_t r
             // A daemon over its inactive jetsam limit is killed when it goes inactive, without a pressure notification that
             // would have made malloc give back the dirty pages its zones keep free (a compile's working memory)
             const size_t relieved = (!light || !busy) ? malloc_zone_pressure_relief(nullptr, 0) : 0;
-#if SWITCH_METAL_STATS
-            logGivenBack(relieved, kept, purge);
+#if SWITCH_METAL_DIAGNOSTICS
+            static constexpr const char *kWhy[] = {"mild pressure", "critical pressure or its limit",
+                                                   "the background", "asked"};
+            logGivenBack(kWhy[uint8_t(pressure)], relieved, kept, purge);
 #else
             (void)relieved;
             (void)kept;
@@ -659,6 +661,7 @@ id<MTLDevice> metal_device_open(const char *packPath, uint64_t stack, uint64_t r
     watchFetchBarrierWay(dev);
     watchDebugSwitches(dev);
     watchFrameWeights(dev);
+    watchCompositorPassLog();
 #endif
     // what both threads hold up is the frame: they follow its committing threads (follow.h)
     std::thread([] {

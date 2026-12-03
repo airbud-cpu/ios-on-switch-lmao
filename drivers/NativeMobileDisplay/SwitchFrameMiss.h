@@ -13,7 +13,8 @@
 class SwitchFrameMiss {
 public:
     static constexpr uint64_t kRearmUs = 400000;
-    // How long after the last touch interrupt a motion still counts as the touch's: a fast fling's deceleration.
+    // How long after a contact last went down, moved or lifted a motion still counts as the touch's: a fast fling's
+    // deceleration.
     static constexpr uint64_t kCoastUs = 3000000;
 
     bool present(uint64_t nowUs, uint64_t periodUs, uint64_t gapUs, bool touched)

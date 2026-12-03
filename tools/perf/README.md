@@ -99,6 +99,14 @@ more than one commit in the frame, or a late frame that ran into the next. `repo
 no archive summarises the captures alone. `sysctl debug.switch_recorder` gives the ring's span and event rate, the
 captures in memory and written, and the refusals by cause.
 
+A dossier covers scheduling too. For the render server's frame threads and the busiest foreground thread it gives the
+priority, the time on a core, and how long each wake waited for a core: onto an idle core, onto a busy one, or after a
+preemption, with the thread that preempted it. It also gives how often the thread came back on a different core. For
+idle cores it reports how long each took to answer a wake. A core in WFI takes the interrupt in under ten microseconds.
+Wakes that took 25 or more are counted apart, with how many found the core already inside an interrupt handler; the
+rest read as a core back from power-down, which is an inference. A recorder kernel settles it: it writes one event when
+a power-down ends, saying whether an interrupt, its wake timer or the firmware returning at once ended it.
+
 A dossier also lists the frames swapped around the trigger. Each frame has the compositor's GPU jobs (kick, and start
 and end on the GPU), then its vsync, present, the present's completion, flip, latch and the time it went on screen, and
 its render passes when the archive holds Apple's FrameUpdate signpost for that swap. GPU times come from the GPU's own
@@ -108,6 +116,20 @@ change inside it. It counts how often SFI parked a thread in the window, by clas
 parked most with their ids, and says whether SpringBoard or backboardd was ever parked. A recorder kernel writes the
 timeline's tracepoints and stamps each job's start and end for this; the render thread pays one tracepoint per GPU
 submission and one per swap.
+
+On iOS 27 a dossier also says whether release-buffer notifications reach Core Animation, and when its vsync callback
+ran against its vsync time T. A display that publishes `SupportRelbufInfoCb` makes Core Animation's timer fire 500 us
+before T. The render thread then goes ahead at once if it has already heard a notification whose time is less than
+750 us before T, and otherwise waits until T or the next notification. The dossier counts the notifications the
+display sent and those the family failed to send, the ones Core Animation's callback heard, and its vsync callbacks,
+and gives how long each send took. It gives how long the render thread waited before each frame and whether the newest
+notification it had heard was fresh. When delivery works, sent, heard and vsync callbacks come out about equal, none
+fail, the render thread hardly waits, and the callback runs before T. A display that does not publish the key, as a
+J181 does not, reads "not offered": nothing is sent and the callback runs just after T.
+
+The report's Release-buffer info section reads the archive: the display's first send (debug kernels) and every
+"dropped release buffer info" line the family logged, with the most in one second. A drop every frame means the family
+is logging on the hot path.
 
 ## A session
 

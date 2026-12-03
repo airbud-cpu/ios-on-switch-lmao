@@ -20,14 +20,17 @@ py_library(
         "pacing.py",
         "perf.py",
         "recfile.py",
+        "relbuf.py",
         "report.py",
         "ringclocks.py",
         "ringframes.py",
         "session.py",
+        "shutdown.py",
         "signposts.py",
         "source.py",
         "symbols.py",
         "vm.py",
+        "wakes.py",
         "windows.py",
         "work.py",
     ],
@@ -74,6 +77,18 @@ py_test(
 )
 
 py_test(
+    name = "relbuf_test",
+    size = "small",
+    srcs = [
+        "compositor_test.py",
+        "dumps_test.py",
+        "relbuf_test.py",
+    ],
+    main = "relbuf_test.py",
+    deps = [":lib"],
+)
+
+py_test(
     name = "cpu_test",
     size = "small",
     srcs = ["cpu_test.py"],
@@ -84,6 +99,17 @@ py_test(
     name = "pacing_test",
     size = "small",
     srcs = ["pacing_test.py"],
+    deps = [":lib"],
+)
+
+py_test(
+    name = "wakes_test",
+    size = "small",
+    srcs = [
+        "dumps_test.py",
+        "wakes_test.py",
+    ],
+    main = "wakes_test.py",
     deps = [":lib"],
 )
 

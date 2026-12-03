@@ -24,7 +24,7 @@ def _value(clock: int, value: int) -> str:
         if value and not value & WAIT_RECORDED:
             return 'on (old format: a kernel from before the wait windows)'
         return '+'.join(name for bit, name in enumerate(WAIT_WINDOWS) if value >> bit & 1) or 'off'
-    return f'{value / 1000:.0f} MHz' if value else '?'
+    return f'{value / 1000:g} MHz' if value else '?'
 
 
 def changes(events: list[ktrace.Event]) -> list[tuple[int, int, int, int]]:

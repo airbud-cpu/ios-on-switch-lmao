@@ -541,18 +541,48 @@ bool Device::surfaceVolatile(const Import *i)
            state != kIOSurfacePurgeableNonVolatile;
 }
 
+// Whether anything but the import holds its surface: only then can a texture over it be made again
+static bool heldElsewhere(const Import *i)
+{
+    return CFGetRetainCount(i->owner) > 1;
+}
+
 void Device::release(Import *i, DeferredFrees &deferred, bool dropVolatile)
 {
     if (!i || --i->refs)
         return;
-    if (i->id && i->owner && !dropVolatile && !i->noKeep.load(std::memory_order_relaxed))
+    if (i->id && i->owner && !dropVolatile && !i->noKeep.load(std::memory_order_relaxed) &&
+        (role_ != Role::Client || heldElsewhere(i)))
         keepImport(i, deferred);
     else
         dropImport(i, deferred);
 }
 
+// lock_ held: up to `most` kept imports looked at, from where the last look stopped; each whose surface only it holds
+// goes back. The number given back.
+size_t Device::dropOrphanedKept(DeferredFrees &deferred, size_t most)
+{
+    size_t dropped = 0;
+    for (size_t looked = 0; looked < most && !keptImports_.empty(); looked++) {
+        if (keptSweep_ >= keptImports_.size())
+            keptSweep_ = 0;
+        Import *i = keptImports_[keptSweep_];
+        if (heldElsewhere(i)) {
+            keptSweep_++;
+            continue;
+        }
+        keptImports_.erase(keptImports_.begin() + std::ptrdiff_t(keptSweep_));
+        keptImportBytes_ -= i->bo.bytes;
+        dropImport(i, deferred, true);
+        dropped++;
+    }
+    return dropped;
+}
+
 void Device::keepImport(Import *i, DeferredFrees &deferred)
 {
+    if (role_ == Role::Client)
+        dropOrphanedKept(deferred, kKeptSweep);
     const size_t maxCount = role_ == Role::RenderServer ? kKeptImports : kClientKeptImports;
     const uint64_t maxBytes = role_ == Role::RenderServer ? kKeptImportBytes : kClientKeptImportBytes;
     keptImports_.push_back(i);

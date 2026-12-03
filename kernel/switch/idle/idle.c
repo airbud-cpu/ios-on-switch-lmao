@@ -23,6 +23,11 @@
 #include <machine/machine_cpc.h>
 #endif
 
+#if SWITCH_RECORDER
+#include <switch/recorder.h>
+#include <sys/kdebug.h>
+#endif
+
 #include "../../../kits/SwitchIdle/switch_idle_governor.h"
 
 struct idle_core {
@@ -102,6 +107,20 @@ static void idle_pmu_returned(struct cpu_data *cdp)
     cpc_cpu_transition(CPC_CPU_ACTIVE_COLD, cdp);
 #else
     (void)cdp;
+#endif
+}
+
+enum idle_c7_end { IDLE_C7_INTERRUPT, IDLE_C7_TIMER, IDLE_C7_RETURNED };
+
+static inline void idle_trace_c7(const struct idle_core *core, uint64_t now, enum idle_c7_end how, uint64_t cost)
+{
+#if SWITCH_RECORDER
+    KDBG(SWITCH_RECORDER_KDBG(SWITCH_RECORDER_KDBG_IDLE), how, now - core->entered, core->lead, cost);
+#else
+    (void)core;
+    (void)now;
+    (void)how;
+    (void)cost;
 #endif
 }
 
@@ -188,7 +207,11 @@ void switch_idle_wfi(struct cpu_data *cdp)
         core->wake_at = deadline;
         __builtin_arm_wfi();
     }
-    idle_exit(core, mach_absolute_time());
+    const uint64_t back = mach_absolute_time();
+    if (core->state == SWITCH_IDLE_C7) {
+        idle_trace_c7(core, back, IDLE_C7_RETURNED, back - core->entered);
+    }
+    idle_exit(core, back);
 }
 
 void switch_idle_resumed(struct cpu_data *cdp)
@@ -201,6 +224,7 @@ void switch_idle_resumed(struct cpu_data *cdp)
     __atomic_store_n(&core->in_c7, false, __ATOMIC_RELEASE);
     const uint64_t now = mach_absolute_time();
     const uint64_t exit_latency = switch_idle_c7_exit(now, core->wake_at);
+    idle_trace_c7(core, now, exit_latency != 0 ? IDLE_C7_TIMER : IDLE_C7_INTERRUPT, exit_latency);
 #if DEVELOPMENT || DEBUG
     if (exit_latency != 0) {
         core->counts.timer_exits++;

@@ -157,6 +157,11 @@ class RingClocksTest(unittest.TestCase):
         self.assertEqual(ringclocks.held_lines(ring, {}, {}, tick(16), tick(20)), [])
         self.assertEqual(ringclocks.held_lines(ktrace.Ring(0, []), {}, {'sfi': '4'}, tick(0), tick(20)), said)
 
+    def test_the_cpus_interaction_rung_reads_as_its_own_rate(self):
+        ring = ktrace.Ring(0, [ev(10, ktrace.CLOCK, (0, 1963500, 1785000)), ev(12, ktrace.CLOCK, (1, 921600, 768000))])
+        text = '\n'.join(ringclocks.lines(ring, self.HEAD, tick(0), tick(20)))
+        self.assertIn('clock changes (ms before the trigger): CPU 1963.5 MHz -10.0, GPU 921.6 MHz -8.0', text)
+
     def test_an_older_kernel_says_it_recorded_no_clocks(self):
         self.assertIn('not recorded', ringclocks.lines(ktrace.Ring(0, []), {}, 0, 1)[0])
 

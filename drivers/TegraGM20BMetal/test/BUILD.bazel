@@ -2151,6 +2151,7 @@ host_test(
         "//drivers/TegraGM20BMetal:comp.cpp",
         "//drivers/TegraGM20BMetal:comp.h",
         "//drivers/TegraGM20BMetal:comp_pool.h",
+        "//drivers/TegraGM20BMetal:pass_backings.cpp",
         "//drivers/TegraGM20BMetal:private_comp.cpp",
     ],
     defines = ['GM200_C=\\"$(rootpath //drivers/TegraGM20B:nouveau/nvkm/subdev/mmu/gm200.c)\\"'],
@@ -2820,6 +2821,16 @@ host_test(
         "//drivers/TegraGM20BMetal:pass_end.cpp",
     ],
     deps = ["//kits/SwitchGM20B:classes"],
+)
+
+# ca_pass_log.h: Core Animation's per-pass log options, found by name and switched together
+host_test(
+    name = "ca_pass_log_test",
+    srcs = [
+        "ca_pass_log_test.cpp",
+        "//drivers/TegraGM20BMetal:ca_pass_log.h",
+    ],
+    cxx_std = "c++17",
 )
 
 # draw_times.h and draw_capture.h: a frame-weights mark's words, its read-back as each draw's time and fragment
@@ -5408,6 +5419,16 @@ host_library(
     deps = METAL_HOST_DEPS + ["//kits/SwitchGM20BEmit:emit_ndebug"],
 )
 
+# What opening the device, a first state, six icons and the release a daemon's going-clean warning runs cost a small
+# process (facade_small_process_test.cpp)
+facade_test(
+    name = "facade_small_process_test",
+    srcs = [
+        "facade_small_process_test.cpp",
+        "footprint_breakdown.h",
+    ],
+)
+
 facade_test(
     name = "facade_lazy_test",
     srcs = [
@@ -5546,6 +5567,18 @@ facade_test(
         "compositor_frame_cost_test.cpp",
         "scale_frames.h",
         "timed_gpu.h",
+    ],
+)
+
+# A Control Center shaped frame of the render server's (glass_frame.h): what stops its encode ahead, how its early
+# schedule comes out and what its commit costs, a row per thing such frames add (outputs/glass_frame.txt)
+facade_test(
+    name = "facade_glass_frame_test",
+    size = "medium",
+    srcs = [
+        "facade_glass_frame_test.cpp",
+        "glass_frame.h",
+        "scale_frames.h",
     ],
 )
 
@@ -5805,6 +5838,21 @@ RECORD_COST_BUILDS = [
     ),
 ]
 
+# And as the console runs a debug build by default: its diagnostics, none of the opt-in stats or profile
+# (--//bazel:stats_gpu), which every other host build of the plugin has on
+BUDGET_BUILDS = RECORD_COST_BUILDS + [
+    (
+        "_o2_console",
+        [
+            "-O2",
+            "-DSWITCH_STATS_GPU=0",
+            "-DSWITCH_PROF_GPU=0",
+            "-Wno-macro-redefined",
+            "-Wno-error",
+        ],
+    ),
+]
+
 # The facade and runtime at the plugin's -O2 (gpu/defs.bzl _PLUGIN_CFLAGS), as debug builds have them and with
 # SWITCH_DEBUG=0 as release builds do: what record_cost_test times the recording thread over
 [host_library(
@@ -5824,7 +5872,7 @@ RECORD_COST_BUILDS = [
     cxx_std = "c++17",
     sanitize = False,
     deps = METAL_HOST_DEPS,
-) for suffix, extra in RECORD_COST_BUILDS]
+) for suffix, extra in BUDGET_BUILDS]
 
 [host_library(
     name = "runtime_plugin_host" + suffix,
@@ -5833,7 +5881,7 @@ RECORD_COST_BUILDS = [
     cxx_std = "c++17",
     sanitize = False,
     deps = METAL_HOST_DEPS + ["//kits/SwitchGM20BEmit:emit_ndebug"],
-) for suffix, extra in RECORD_COST_BUILDS]
+) for suffix, extra in BUDGET_BUILDS]
 
 # What recording a compositor scale frame costs the recording thread through the facade over the kernel model
 # (record_cost_test.cpp): with the plugin's debug diagnostics, and without them
@@ -5847,6 +5895,23 @@ RECORD_COST_BUILDS = [
     copts = extra,
     plugin = "_host" + suffix,
 ) for suffix, extra in RECORD_COST_BUILDS]
+
+# The frame path's budget (frame_budget_test.cpp): instructions a call on the recording thread, the submit worker's a
+# pass and a draw, and a frame's kernel calls, each under a ceiling; with every diagnostic on, as release has the plugin
+# and as the console's default debug build has it. The last two differ by what exists only because of SWITCH_DEBUG.
+[facade_test(
+    name = "frame_budget" + suffix.replace("_o2", "") + "_test",
+    srcs = [
+        "frame_budget.h",
+        "frame_budget_test.cpp",
+    ],
+    copts = extra,
+    data = [
+        "//drivers/TegraGM20BMetal:TegraGM20BMetalBindings.mm",
+        "//drivers/TegraGM20BMetal:TegraGM20BMetalRenderEncoder.mm",
+    ],
+    plugin = "_host" + suffix,
+) for suffix, extra in BUDGET_BUILDS]
 
 facade_test(
     name = "facade_open_test",

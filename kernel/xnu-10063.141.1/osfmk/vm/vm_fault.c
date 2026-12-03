@@ -103,6 +103,9 @@
 #include <vm/vm_purgeable_internal.h>   /* Needed by some vm_page.h macros */
 #include <vm/vm_shared_region.h>
 #include <switch/prefetch_vm.h>
+#if (DEVELOPMENT || DEBUG) && CONFIG_PHANTOM_CACHE
+#include <vm/vm_phantom_cache.h>
+#endif
 #include <switch/tiled_fault.h>
 #include <switch/pmap_hint.h>
 
@@ -1821,6 +1824,12 @@ vm_fault_page(
 				return VM_FAULT_MEMORY_ERROR;
 			}
 
+#if SWITCH_RESIDENT_COUNTS && CONFIG_PHANTOM_CACHE
+			if (pager->mo_pager_ops == &vnode_pager_ops && switch_vm_resident_thread()) {
+				switch_vm_resident_count_pagein(switch_vm_phantom_evicted(object, vm_object_trunc_page(offset)));
+			}
+#endif
+
 			/*
 			 * We have an absent page in place for the faulting offset,
 			 * so we can release the object lock.
@@ -3420,6 +3429,7 @@ MACRO_END
 			}
 		}
 	}
+	SWITCH_VM_PAGE_HOT_FAULT(m, page_queues_locked);
 	/* we're done with the page queues lock, if we ever took it */
 	__VM_PAGE_UNLOCK_QUEUES_IF_NEEDED();
 }
