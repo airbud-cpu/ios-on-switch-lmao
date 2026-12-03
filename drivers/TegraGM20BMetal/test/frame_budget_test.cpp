@@ -53,31 +53,32 @@ enum Step {
     kSteps
 };
 
-// A step's name, its target in microseconds and its ceiling in instructions a call
+// A step's name, its target in microseconds and each build's ceiling in instructions a call; 0: none
 struct Budget {
     const char *name;
     double targetUs;
-    uint64_t ceiling;
+    uint64_t ceiling[kBuilds];
 };
 
 constexpr Budget kBudget[kSteps] = {
-    {"new command buffer", 3, 6400},
-    {"enqueue", 0.5, 400},
-    {"add a completed handler", 0.5, 1900},
-    {"begin a pass", 1, 2600},
-    {"set the state", 0.5, 340},
-    {"set a vertex buffer", 0.5, 450},
-    {"set a vertex buffer's offset", 0.3, 260},
-    {"set vertex bytes", 0.3, 180},
-    {"set fragment bytes", 0.3, 170},
-    {"set a texture and sampler", 0.5, 620},
-    {"set the scissor", 0.3, 110},
-    {"draw indexed", 0.5, 1650},
-    {"end a pass", 1, 3200},
-    {"commit", 5, 23000},
-    {"wait until scheduled", 5, 20000},
-    {"new heap texture", 2, 7200},
-    {"hand a heap texture back", 1, 820},
+    {"new command buffer", 3, {6400, 6400, 6400}},
+    {"enqueue", 0.5, {400, 290, 290}},
+    {"add a completed handler", 0.5, {1900, 1900, 1900}},
+    {"begin a pass", 1, {2600, 2600, 2600}},
+    {"set the state", 0.5, {340, 340, 340}},
+    {"set a vertex buffer", 0.5, {450, 450, 450}},
+    {"set a vertex buffer's offset", 0.3, {260, 260, 260}},
+    {"set vertex bytes", 0.3, {180, 180, 180}},
+    {"set fragment bytes", 0.3, {170, 170, 170}},
+    {"set a texture and sampler", 0.5, {620, 620, 620}},
+    {"set the scissor", 0.3, {110, 110, 110}},
+    {"draw indexed", 0.5, {1650, 1650, 1650}},
+    {"end a pass", 1, {3800, 3800, 3800}},
+    {"commit", 5, {23000, 23000, 23000}},
+    // it spins and then blocks for the worker: its count is how long the worker took (59 to 12,879), not code of its own
+    {"wait until scheduled", 5, {0, 0, 0}},
+    {"new heap texture", 2, {7800, 7300, 7300}},
+    {"hand a heap texture back", 1, {930, 740, 760}},
 };
 
 struct Meter {
@@ -379,7 +380,8 @@ constexpr int kWarm = 8, kRounds = 24;
 // The submit worker's ceilings, in instructions: a light frame, and a pass of the glass frame with all it encodes. What
 // a pass and a draw more cost it is printed only: the difference of two frames' counts moves with how much of each
 // the worker encoded before its commit.
-constexpr double kWorkerLightFrame = 820000, kWorkerGlassPass = 31000;
+constexpr double kWorkerLightFrame[kBuilds] = {820000, 720000, 690000},
+                 kWorkerGlassPass[kBuilds] = {32500, 28500, 28500};
 
 // The cheapest of the measured rounds, each step and thread on its own: a busy host only ever adds
 Cost fewest(const Shape &shape, uint64_t workerTid, uint64_t housekeepingTid)
@@ -432,13 +434,15 @@ uint64_t sum(const uint64_t calls[kMethods])
 
 TEST(GM20BFrameBudget, EachStepOfAFrameUnderItsCeiling)
 {
+    ASSERT_TRUE(countsInstructions()) << "this host counts no instructions: no step can be held to its ceiling";
     const Opened &o = opened();
     ASSERT_TRUE(o.device != nil && o.state != nil);
     watchKernel();
     (void)frame({15, 90}, 0, 0);
     const uint64_t worker = threadNamed("com.brunostjohn.switch.gm20b.submit");
     ASSERT_NE(worker, 0u);
-    ASSERT_NE(threadInstructions(worker), UINT64_MAX) << "this host counts no other thread's instructions";
+    const uint64_t workerSoFar = threadInstructions(worker);
+    ASSERT_TRUE(workerSoFar != UINT64_MAX && workerSoFar != 0) << "this host counts no other thread's instructions";
 
     (void)frame({0, -1}, 0, worker);
     const uint64_t housekeeping = threadNamed("com.brunostjohn.switch.gm20b.comp");
@@ -456,6 +460,9 @@ TEST(GM20BFrameBudget, EachStepOfAFrameUnderItsCeiling)
         report << text;
         fputs(text, stdout);
     };
+    snprintf(line, sizeof line, "frame budget: the plugin's build, whose ceilings these are held to: %s\n",
+             kBuildNames[kBuild]);
+    put(line);
     put("frame budget: step | instructions a call (light, glass) | us a call at 1785 a us | target us | calls a frame "
         "(light, glass) | us a frame (light, glass)\n");
     for (int s = 0; s < kSteps; s++) {
@@ -465,7 +472,8 @@ TEST(GM20BFrameBudget, EachStepOfAFrameUnderItsCeiling)
                  glass.meter.calls[s], double(light.meter.spent[s]) / kInstructionsPerUs,
                  double(glass.meter.spent[s]) / kInstructionsPerUs);
         put(line);
-        EXPECT_LE(worst, double(kBudget[s].ceiling)) << kBudget[s].name;
+        if (const uint64_t ceiling = kBudget[s].ceiling[kBuild])
+            EXPECT_LE(worst, double(ceiling)) << kBudget[s].name;
     }
     const double workerPass = (double(morePasses.worker) - double(light.worker)) / 15,
                  workerDraw = (double(moreDraws.worker) - double(light.worker)) / 90;
@@ -509,8 +517,9 @@ TEST(GM20BFrameBudget, EachStepOfAFrameUnderItsCeiling)
     EXPECT_EQ(sum(glass.callsRecording), 0u);
     EXPECT_LE(sum(light.callsOthers), 3u);
     EXPECT_LE(sum(glass.callsOthers), 3u);
-    EXPECT_LE(double(light.worker), kWorkerLightFrame);
-    EXPECT_LE(double(glass.worker) / 117, kWorkerGlassPass);
+    EXPECT_GT(light.worker, 0u) << "the worker's instructions read as none";
+    EXPECT_LE(double(light.worker), kWorkerLightFrame[kBuild]);
+    EXPECT_LE(double(glass.worker) / 117, kWorkerGlassPass[kBuild]);
     kernel_model::clearHooks();
 }
 
@@ -518,6 +527,7 @@ TEST(GM20BFrameBudget, EachStepOfAFrameUnderItsCeiling)
 // format, the texture over a surface the device has seen, and a render state the pack holds
 TEST(GM20BFrameBudget, EachObjectAFrameMakesUnderItsCeiling)
 {
+    ASSERT_TRUE(countsInstructions()) << "this host counts no instructions: no object can be held to its ceiling";
     const Opened &o = opened();
     ASSERT_TRUE(o.device != nil && o.state != nil);
     Scene &s = scene();
@@ -531,27 +541,27 @@ TEST(GM20BFrameBudget, EachObjectAFrameMakesUnderItsCeiling)
     struct Object {
         const char *name;
         double targetUs;
-        uint64_t ceiling;
+        uint64_t ceiling[kBuilds];
         id (^make)(void);
     };
 
-    const Object objects[] = {{"new memoryless texture", 2, 5900,
+    const Object objects[] = {{"new memoryless texture", 2, {5900, 5900, 5900},
                                ^id{
                                    return [o.device newTextureWithDescriptor:memoryless];
 }
 }
 
-, {"new texture view", 2, 5900,
+, {"new texture view", 2, {5900, 5900, 5900},
    ^id{
        return [s.targets[0] newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
 }
 }
-, {"new texture over a known surface", 3, 10500,
+, {"new texture over a known surface", 3, {10500, 10500, 10500},
    ^id{
        return [o.device newTextureWithDescriptor:over iosurface:surface plane:0];
 }
 }
-, {"new render state the pack holds", 3, 42000,
+, {"new render state the pack holds", 3, {43500, 21200, 21000},
    ^id{
        return [o.device newRenderPipelineStateWithDescriptor:o.descriptor error:nil];
 }
@@ -585,7 +595,7 @@ for (const Object &object : objects) {
              double(frees) / kInstructionsPerUs, object.targetUs);
     report << line;
     fputs(line, stdout);
-    EXPECT_LE(makes, object.ceiling) << object.name;
+    EXPECT_LE(makes, object.ceiling[kBuild]) << object.name;
 }
 }
 

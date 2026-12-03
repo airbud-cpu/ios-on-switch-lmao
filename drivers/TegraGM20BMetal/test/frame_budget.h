@@ -25,10 +25,43 @@ namespace frame_budget {
 // Cortex-A57 retires fewer than one a cycle on cold data, so a count under its ceiling is necessary and not sufficient.
 constexpr double kInstructionsPerUs = 1785.0;
 
+// The build of the plugin a budget test is over (test/BUILD.bazel BUDGET_BUILDS): every diagnostic with the opt-in stats and
+// profile, the console's default debug build, or release's. Each has ceilings of its own, about 15% over the most its
+// cheapest of 24 rounds has read on either iOS version: a busy host's counts move by up to 9%, and one set sized for
+// the costliest build would let a release build's step double unseen.
+enum Build {
+    EveryDiagnostic,
+    Console,
+    Release,
+    kBuilds
+};
+
+constexpr const char *kBuildNames[kBuilds] = {"every diagnostic", "the console's", "release's"};
+
+#if defined(SWITCH_DEBUG) && !SWITCH_DEBUG
+constexpr Build kBuild = Release;
+#elif defined(SWITCH_STATS_GPU) && !SWITCH_STATS_GPU
+constexpr Build kBuild = Console;
+#else
+constexpr Build kBuild = EveryDiagnostic;
+#endif
+
 inline uint64_t instructions()
 {
     uint64_t words[2] = {};
     return thread_selfcounts(1, words, sizeof words) ? 0 : words[0];
+}
+
+// Whether this host counts a thread's instructions: a loop that reads and writes memory a known number of times counts
+// at least that many. Where the counter answers nothing every span reads 0 and every ceiling would hold.
+inline bool countsInstructions()
+{
+    constexpr uint64_t kTurns = 100000;
+    volatile uint64_t sum = 0;
+    const uint64_t before = instructions();
+    for (uint64_t i = 0; i < kTurns; i++)
+        sum = sum + i;
+    return instructions() - before >= kTurns;
 }
 
 // What two reads of the counter cost between them, taken off every span measured with a pair
