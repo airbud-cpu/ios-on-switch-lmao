@@ -33,8 +33,13 @@
  *   mini's row) at every scale. Every iPad type's row has the same 5x6 / 6x5 grid and 4x6 for pages with widgets,
  *   so no answer from the ADT or MobileGestalt gives another grid. Applied at every scale, as 21H461's grid is.
  * - SpringBoardHome (.17), -[SBFolderView maximumPrefetchedCellCount] and Today View bounded prefetching across four
- *   sites (slots 1..4): maximumPrefetchedCellCount returns 2 * area (60 cells on stock 5x6, 30 on our 3x5 grid), so
- *   lsl w20, w0, #1 becomes lsl w20, w0, #2 (60 cells) to keep page 0's widget stacks prefetched across swipes. On our
+ *   sites (slots 1..4): maximumPrefetchedCellCount returns 2 * area, two pages of cells on any grid (60 on stock 5x6,
+ *   30 on 3x5); lsl w20, w0, #1 becomes lsl w20, w0, #2, four pages: twice Apple's reach, so that a widget page keeps
+ *   its icon views and SBHWidgetStackViewControllers across swipes on a four-page home screen. They last only while
+ *   the folder is visible (effectiveMaximumPrefetchedCellCount is 0 for a hidden folder: an app opened from another
+ *   page drops them, and they are rebuilt one icon per pass after the return), and a prefetched cell's content stays
+ *   hidden (contentVisibilityForIcon:metrics: reads the visible cells only), so each widget's container, multiplexing
+ *   controller and scene still take Apple's appearance cycle on every swipe. On our
  *   448-pt landscape viewport, -[SBHTodayViewController _updateVisibleRowRangeForListView:] passes the viewport range to
  *   -[SBIconListView setVisibleRowRange:], which sets prefetchedGridCellIndexes = nil and destroys/recreates offscreen
  *   SBHWidgetStackViewControllers on every scroll reversal. Instead of expanding visibleGridCellIndexes (which would
@@ -274,7 +279,7 @@ static const struct switch_us_site switch_us_sites_24B119[] = {
 		{
 			/* 0x1c5e5a8bc, -[SBFolderView maximumPrefetchedCellCount] + 0x18: mov x19, x0; bl listGridSize;
 			 * mov w0, w0; bl _SBHIconGridSizeGetArea; lsl w20, w0, #1; bl objc_release; mov x0, x20
-			 * -> lsl w20, w0, #2 (60 cells on 3x5, matching stock 5x6's 60) */
+			 * -> lsl w20, w0, #2 (60 cells on 3x5: four pages, where Apple's 2 * area is two) */
 			{ 0x5a5a8bcULL, 28, 16, 4, SWITCH_US_FIXED,
 			  { 0xf3, 0x03, 0x00, 0xaa, 0xc4, 0x1a, 0x8a, 0x94, 0xe0, 0x03, 0x00, 0x2a, 0x07, 0x00, 0x00, 0x94,
 			    0x14, 0x78, 0x1f, 0x53, 0x50, 0xfc, 0x8a, 0x94, 0xe0, 0x03, 0x14, 0xaa },
