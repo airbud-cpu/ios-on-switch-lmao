@@ -757,6 +757,12 @@ exports_files([
 # The texture peer's jetsam limits, which //overlay:jetsam_properties merges into iOS 27's overlay in debug
 exports_files(["peer/com.brunostjohn.switch.texpeer.jetsam.plist"])
 
+# The driver's compiler tests give the translator the app's own kernels
+exports_files(
+    ["shaders/HWTest.metal"],
+    visibility = ["//drivers/TegraGM20BMetal/test:__pkg__"],
+)
+
 # tools/benchloop's tests hold the app's known program and method ranges to the host's
 exports_files(
     [

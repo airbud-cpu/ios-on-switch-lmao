@@ -3,7 +3,8 @@
 // and its backdrop capture's, each at the threadgroup and imageblock size its caller sets on this device) through the
 // system shader compiler's engine, the translator alone: which of them this device makes, and what refuses the rest. A
 // kernel's explicit imageblock is compiled for the encoder's size (setImageblockWidth:height:, compute_key.h's ib
-// field), which the translator places in the threadgroup's shared memory.
+// field), which the translator places in the threadgroup's shared memory. And HW Test's probe of those level stores,
+// whose kernel is the app's own.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "TegraGM20BCompilerABI.h"
@@ -26,21 +27,8 @@
 
 namespace {
 
-#if SWITCH_CA_COMPUTE_KERNELS
-
-// What refuses a kernel, by a part of the engine's reason; a kernel not named is made. The backdrop capture's kernel is
-// one function specialized by a layer state's function constants, as a fragment state is (QuartzCore names each
-// "Kbd..._<fragment spec>", get_compute_pipeline_descriptor 0x18449e208): the list names none of those states, which
-// are SWITCH_CA_CAPTURE's.
-const std::map<std::string, std::string> kRefused = {
-    {"backdrop_capture_compute_tile_lph", "NeedsInput(FunctionConstant"},
-};
-
-std::string functionOf(const std::string &line)
-{
-    const size_t at = line.find(" | k ") + 5;
-    return line.substr(at, line.find(' ', at) - at);
-}
+// HW Test's default library as a request names it; SWITCH_HWTEST is its functions compiled from source
+constexpr char kHWTest[] = "/Applications/SwitchHWTest.app/default.metallib";
 
 struct View {
     uint16_t offset;
@@ -67,7 +55,7 @@ std::vector<View> views(const gm20b::ComputeRecord &record, uint32_t slot)
 
 struct CACompute : testing::Test {
     std::string root = compiler_test::systemRoot(getenv("SWITCH_QUARTZCORE"));
-    compiler_test::Requests made{root, {}};
+    compiler_test::Requests made{root, {{kHWTest, getenv("SWITCH_HWTEST")}}};
     switch_compiler::Engine engine;
     switch_compiler::SystemLibraries system{root};
 
@@ -129,6 +117,49 @@ struct CACompute : testing::Test {
                             "tex=0:" + std::to_string(source) + ":2:1:1:02030405,1:" + std::to_string(destination) +
                                 ":2:1:1:02030405");
     }
+};
+
+// HW Test's probe of a store through a level's own view (gpu.gm20b.level_view_stores: HWTest.metal store_level, eight
+// by eight threads over a chain of seven levels, LevelViewStoresTest.swift), over each chain it stores, written by
+// shaders and as Core Animation's pyramid is. The translator makes each with a view of every level in the word a
+// storable chain has its headers in, so the probe's first run on a device is the GPU's answer, not a refused kernel's.
+TEST_F(CACompute, TheProbeOfALevelsOwnViewIsMadeOverEachChainItStores)
+{
+    constexpr uint32_t kLevels = 7;
+    for (const unsigned format : {80u, 81u, 115u})
+        for (const uint64_t usage :
+             {uint64_t(MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite), uint64_t(0x10005)}) {
+            SCOPED_TRACE("format " + std::to_string(format) + ", usage " + std::to_string(usage));
+            const std::string line = "D ok=1 tg=8,8,1 edge=0,0,0 threads=0 tex=0:" + std::to_string(format) +
+                                     ":2:" + std::to_string(kLevels) +
+                                     ":1:02030405 os=21H461,24B119 | form=f opt=0 | k store_level lib=" + kHWTest + "  | ";
+            std::string why;
+            gm20b::ComputeRecord record;
+            ASSERT_EQ(compile(line, why, nullptr, {}, &record, usage), TegraGM20BCompileMade) << why;
+            const std::vector<View> stored = views(record, 0);
+            ASSERT_EQ(stored.size(), kLevels);
+            for (uint32_t level = 0; level < kLevels; level++) {
+                EXPECT_EQ(stored[level].level, int(level));
+                EXPECT_TRUE(stored[level].writes) << level;
+                EXPECT_EQ(stored[level].window, gm20b::storeViewWord0(format)) << level;
+            }
+        }
+}
+
+#if SWITCH_CA_COMPUTE_KERNELS
+
+std::string functionOf(const std::string &line)
+{
+    const size_t at = line.find(" | k ") + 5;
+    return line.substr(at, line.find(' ', at) - at);
+}
+
+// What refuses a kernel, by a part of the engine's reason; a kernel not named is made. The backdrop capture's kernel is
+// one function specialized by a layer state's function constants, as a fragment state is (QuartzCore names each
+// "Kbd..._<fragment spec>", get_compute_pipeline_descriptor 0x18449e208): the list names none of those states, which
+// are SWITCH_CA_CAPTURE's.
+const std::map<std::string, std::string> kRefused = {
+    {"backdrop_capture_compute_tile_lph", "NeedsInput(FunctionConstant"},
 };
 
 TEST_F(CACompute, EachKernelIsMadeAtItsCallersImageblockSizeOrRefusedForItsNamedReason)
@@ -404,13 +435,6 @@ TEST_F(CACompute, TheCapturesKernelIsMadeOverEverySurfaceFormat)
         }
     }
     EXPECT_EQ(states, 3u);
-}
-
-#else
-
-TEST(CACompute, TheKernelsAreQuartzCore24B119s)
-{
-    GTEST_SKIP() << "QuartzCore 21H461 has its own kernels, which this list does not name";
 }
 
 #endif

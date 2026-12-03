@@ -7385,12 +7385,14 @@ genrule(
         [
             "testdata/ca_compute_24B119.corpus",
             ":ca_capture_kernels",
+            ":hwtest_metallib",
             "//drivers/TegraGM20BMetal:precompile/corpus.log",
             "//gpu/seed:pack",
         ],
         {
             "SWITCH_CA_CAPTURE": "$(rootpath :ca_capture_kernels)",
             "SWITCH_CA_COMPUTE": "$(rootpath testdata/ca_compute_24B119.corpus)",
+            "SWITCH_HWTEST": "$(rootpath :hwtest_metallib)",
             "SWITCH_CORPUS": "$(rootpath //drivers/TegraGM20BMetal:precompile/corpus.log)",
             "SWITCH_PACK": "$(rootpath //gpu/seed:pack)/pack.bin",
         },
@@ -7512,6 +7514,26 @@ work="$$(/usr/bin/mktemp -d)"
 export HOME="$$work" TMPDIR="$$work"
 /usr/bin/xcrun -sdk iphoneos metal -c $(execpath testdata/compiler_stages/stages.metal) -o "$$work/stages.air"
 /usr/bin/xcrun -sdk iphoneos metallib "$$work/stages.air" -o $@
+""",
+    tags = ["requires-darwin"],
+)
+
+# HW Test's own functions (apps/hwtest/shaders/HWTest.metal), compiled from source as the app's default library is:
+# compiler_ca_compute_test gives the translator the kernel of the app's probe of level stores
+genrule(
+    name = "hwtest_metallib",
+    testonly = True,
+    srcs = [
+        "//apps/hwtest:shaders/HWTest.metal",
+        "@xcode//:xcode.env",
+    ],
+    outs = ["hwtest.metallib"],
+    cmd = """
+export DEVELOPER_DIR="$$(/usr/bin/sed -n 's/^DEVELOPER_DIR=//p' $(execpath @xcode//:xcode.env))"
+work="$$(/usr/bin/mktemp -d)"
+export HOME="$$work" TMPDIR="$$work"
+/usr/bin/xcrun -sdk iphoneos metal -c $(execpath //apps/hwtest:shaders/HWTest.metal) -o "$$work/hwtest.air"
+/usr/bin/xcrun -sdk iphoneos metallib "$$work/hwtest.air" -o $@
 """,
     tags = ["requires-darwin"],
 )
