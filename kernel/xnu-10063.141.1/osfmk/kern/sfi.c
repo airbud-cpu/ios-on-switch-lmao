@@ -1117,9 +1117,7 @@ sfi_ast(thread_t thread)
 	 */
 
 	sfi_class = &sfi_classes[class_id];
-	if (!sfi_class->class_in_on_phase &&
-	    switch_sfi_parks(sfi_ext_window_usecs != 0, os_atomic_load(&sched_run_buckets[TH_BUCKET_RUN], relaxed),
-	    processor_avail_count)) {
+	if (!sfi_class->class_in_on_phase) {
 		/* Need to block thread in wait queue */
 		KERNEL_DEBUG_CONSTANT(MACHDBG_CODE(DBG_MACH_SFI, SFI_THREAD_DEFER),
 		    thread_tid(thread), class_id, 0, 0, 0);

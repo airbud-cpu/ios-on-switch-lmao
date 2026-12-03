@@ -96,8 +96,8 @@ def held_lines(
     thread on its path, and the thread list names the candidates. The shell and the render server are never to be
     parked, so their count is always given, and it is `unknown` when the stackshot names none of the parked threads
     or not all of them: a thread that exited before the stackshot, or a capture with no stackshot, has no process.
-    A window SFI held for with no park in it is said so. That is what a hold looks like while every runnable thread
-    has a core (nothing is parked then), and also what a recorder whose filter lacks SFI's subclass writes.
+    A window SFI held for with no park in it is said so: a recorder whose filter lacks SFI's subclass looks the same
+    as a hold that parked nobody.
     """
     by_class, by_proc, by_thread = _parks(ring, threads, lo, hi)
     if not by_class:

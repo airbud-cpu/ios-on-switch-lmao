@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 /*
  * While the user waits on the screen (<switch/wait_windows.h>), the task they wait on gets a core before other tasks'
- * default-and-below work: for a fixed part of every SFI window that work is taken off the cores while some runnable
- * thread is short of one (switch_sfi_parks), so whatever the waited task has runnable takes them. Outside the windows
- * this is Apple's SFI, untouched.
+ * default-and-below work: for a fixed part of every SFI window that work is off the cores, so whatever the waited task
+ * has runnable takes them. Outside the windows this is Apple's SFI, untouched.
  *
  * Who is waited on, by Apple's own marks and no list of names beyond the shell and the render server:
  *   - the shell and the render server (SwitchUICritical marks their thread groups at exec), and a task in their
@@ -202,13 +201,12 @@ static inline uint32_t switch_sfi_class(const struct switch_sfi_thread *t, uint3
 
 /*
  * Every class goes off together at the start of a window and comes back after its off-time, so for the first
- * SWITCH_SFI_OFFTIME_DEFAULT_USECS of each window no held class is on a core, as long as some runnable thread is
- * short of one (switch_sfi_parks: with every runnable thread on a core nothing is parked). Every off-time stays under
- * one 60 Hz refresh period. That bounds one park and not a wait: a held thread still running at the next window's
- * start is parked again, so W ms of held default work takes about W / 0.62 and up to one off-time more, and along a
- * chain of waits that promote nobody (semaphores, condition variables) a park is added wherever a link crosses a
- * window's start. Each class keeps at least the rest of the window: 62% (a daemon's default and legacy threads,
- * SFI-managed ones), 50% (utility), 38% (background, maintenance, App Nap, runaway).
+ * SWITCH_SFI_OFFTIME_DEFAULT_USECS of each window no held class is on a core. Every off-time stays under one 60 Hz
+ * refresh period. That bounds one park and not a wait: a held thread still running at the next window's start is
+ * parked again, so W ms of held default work takes about W / 0.62 and up to one off-time more, and along a chain of
+ * waits that promote nobody (semaphores, condition variables) a park is added wherever a link crosses a window's
+ * start. Each class keeps the rest of the window: 62% (a daemon's default and legacy threads, SFI-managed ones), 50%
+ * (utility), 38% (background, maintenance, App Nap, runaway).
  */
 #define SWITCH_SFI_REFRESH_USECS         16666ULL
 #define SWITCH_SFI_WINDOW_USECS          26000ULL
@@ -233,17 +231,6 @@ static inline uint64_t switch_sfi_wait_offtime(uint32_t class_id)
     default:
         return 0;
     }
-}
-
-/*
- * Whether a thread whose class is in its off phase is parked. A hold exists to free a core for someone. With every
- * runnable thread already on a core, parking a daemon only idles the core it was on, and whoever waits on that daemon
- * through a semaphore waits longer for nothing. `runnable` counts every thread that is running or wants to. External
- * (thermal) SFI parks what it asked for regardless.
- */
-static inline bool switch_sfi_parks(bool external, uint32_t runnable, uint32_t cores)
-{
-    return external || runnable > cores;
 }
 
 /* What switch_thread_group_waited reads of a thread's current group (struct switch_sfi_thread's `adopted`). */

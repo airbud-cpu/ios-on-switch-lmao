@@ -334,20 +334,6 @@ TEST(SwitchSfiOverlay, DiskDemotionIsRefusedForARaisedTierAPromotionAFixedThread
     EXPECT_FALSE(switch_sfi_demote_io(SWITCH_WAIT_TOUCH, &utility));
 }
 
-// A park frees a core for someone. With every runnable thread on a core there is no one, and parking a daemon would
-// idle its core while whoever waits on it through a semaphore waits longer.
-TEST(SwitchSfiOverlay, AThreadIsParkedOnlyWhileSomeRunnableThreadHasNoCore)
-{
-    for (uint32_t cores = 1; cores <= 4; ++cores) {
-        for (uint32_t runnable = 0; runnable <= 12; ++runnable) {
-            EXPECT_EQ(switch_sfi_parks(false, runnable, cores), runnable > cores) << runnable << " on " << cores;
-            EXPECT_TRUE(switch_sfi_parks(true, runnable, cores)) << "thermal SFI parks what it asked for";
-        }
-    }
-    EXPECT_FALSE(switch_sfi_parks(false, 4, 4)) << "four busy cores and nobody waiting";
-    EXPECT_TRUE(switch_sfi_parks(false, 5, 4)) << "one thread waits for a core";
-}
-
 TEST(SwitchSfiOverlay, AThreadIsAdoptedOnlyOnAnotherGroupThatIsMarkedOrFocal)
 {
     for (unsigned bits = 0; bits < 8; ++bits) {
@@ -480,14 +466,6 @@ TEST(SwitchSfiOverlay, BothKernelsClassifyThroughTheHeaderAndGuardPromotions)
         EXPECT_THAT(demoteIo, HasSubstr(".class_id = thread->sfi_class,")) << tree;
         EXPECT_THAT(demoteIo, HasSubstr(".tier_raised = thread->iotier_override != THROTTLE_LEVEL_NONE,")) << tree;
         EXPECT_THAT(demoteIo, HasSubstr("return switch_sfi_demote_io(windows, &io);")) << tree;
-
-        // sfi_ast asks the park rule before it queues the thread, with the count of runnable threads and of cores.
-        const std::string ast = Body(sfiC, "\nsfi_ast(");
-        ASSERT_FALSE(ast.empty()) << tree;
-        EXPECT_THAT(ast, HasSubstr("switch_sfi_parks(sfi_ext_window_usecs != 0, "
-                                   "os_atomic_load(&sched_run_buckets[TH_BUCKET_RUN], relaxed),"))
-            << tree;
-        EXPECT_LT(ast.find("switch_sfi_parks("), ast.find("waitq_assert_wait64(")) << tree;
 
         // Apple's code counts an SFI un-throttle as an interrupt wakeup of its task; ours does the same.
         const std::string threadUnblock = Body(spC, "\nthread_unblock(");
