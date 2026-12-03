@@ -23,6 +23,7 @@ py_library(
         "ringclocks.py",
         "ringframes.py",
         "session.py",
+        "signposts.py",
         "source.py",
         "symbols.py",
         "vm.py",
@@ -78,6 +79,14 @@ py_test(
     name = "ringframes_test",
     size = "small",
     srcs = ["ringframes_test.py"],
+    deps = [":lib"],
+)
+
+py_test(
+    name = "signposts_test",
+    size = "small",
+    srcs = ["signposts_test.py"],
+    data = ["testdata/stall-signposts.ndjson"],
     deps = [":lib"],
 )
 
