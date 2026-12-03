@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -286,11 +287,26 @@ TEST_F(CACompute, ABlurKernelsWriteIntoAnExtendedRangeTextureIsRefused)
     FAIL() << "the list has no narrow_blur_11_compute";
 }
 
+// A record's texture entries as {offset, slot, kind and level}, in the set's order: what the pack's linker must keep
+// of a record the engine made (its buffer windows and sampler slots it numbers anew)
+std::vector<std::array<uint32_t, 3>> textureEntries(const gm20b::PackKernel &kernel)
+{
+    std::vector<std::array<uint32_t, 3>> out;
+    for (uint32_t i = 0; i < kernel.entries; i++) {
+        const gm20b::PackKernelEntry &e = kernel.entry[i];
+        if (gm20b::kernelEntryKind(e) == gm20b::KernelTexture || gm20b::kernelEntryKind(e) == gm20b::KernelTexturePlane)
+            out.push_back({e.offset, e.slot, e.kindLevel});
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
 // The pack's lines (precompile/corpus.log) hold each kernel of the blur chain at the three formats the device has
 // bound Core Animation's luma kernels over (which of them a blur surface has is the device's to show), and the variable
 // blur's two over pyramids of every level count Core Animation gives one (one to seven:
 // CA::OGL::compute_variable_blur_parameters 0x184523554) in each: every such line is made, so the pack's making of
-// them refuses none, and the build's own pack (//gpu/seed:pack) holds the kernel each names
+// them refuses none, and the build's own pack (//gpu/seed:pack) holds the kernel each names with the texture entries
+// the engine gave it, each level view's level among them
 TEST_F(CACompute, ThePacksLinesOfTheseKernelsAreEachMade)
 {
     static const std::string kKernel = "kernel | ";
@@ -307,10 +323,12 @@ TEST_F(CACompute, ThePacksLinesOfTheseKernelsAreEachMade)
             line.find("lib=/System/Library/Frameworks/QuartzCore.framework/default.metallib") == std::string::npos)
             continue;
         std::string why, key;
-        EXPECT_EQ(compile(line, why, &key), TegraGM20BCompileMade) << line << ": " << why;
+        gm20b::ComputeRecord made;
+        EXPECT_EQ(compile(line, why, &key, {}, &made), TegraGM20BCompileMade) << line << ": " << why;
         ASSERT_EQ(key.rfind(kKernel, 0), 0u) << key;
-        EXPECT_NE(pack.findKernel(gm20b::computeKeyHash(key.substr(kKernel.size()))), nullptr)
-            << "the build's pack holds no kernel of " << line;
+        const gm20b::PackKernel *held = pack.findKernel(gm20b::computeKeyHash(key.substr(kKernel.size())));
+        ASSERT_NE(held, nullptr) << "the build's pack holds no kernel of " << line;
+        EXPECT_EQ(textureEntries(*held), textureEntries(made.kernel)) << line;
         packed.insert(functionOf(line));
     }
     EXPECT_EQ(packed, listed);

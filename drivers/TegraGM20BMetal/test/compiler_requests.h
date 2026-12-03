@@ -106,6 +106,8 @@ public:
                 MTLTextureDescriptor *d = [MTLTextureDescriptor new];
                 d.pixelFormat = MTLPixelFormat(t.pixelFormat);
                 d.textureType = MTLTextureType(t.textureType);
+                d.mipmapLevelCount = t.levels;
+                d.arrayLength = t.arrayLength;
                 d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
                 dispatch.texture(t.slot, d, t.planes);
             }
