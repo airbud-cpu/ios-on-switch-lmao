@@ -4,21 +4,26 @@ With SupportRelbufInfoCb published, Core Animation's display timer fires 500 us 
 IOMFBDisplay::wait_for_relbuf_info(T) blocks the render thread in a condition wait until T unless the newest
 release-buffer notification's time plus 750 us is past T. Its vsync callback then traces 0x31ca0000 (serial, T,
 interval); relbuf_info_callback traces 0x31ca02b0 (swap ID, time1, time2) on Core Animation's frame-info thread. The
-display traces RELBUF (swap ID, time, IOReturn) for each notification it hands the family's type 7 list. Without
+display traces RELBUF (swap ID, time, IOReturn, the call's ticks) for each notification it hands the family's type 7
+list. Without
 the key Core Animation's timer fires at T and it never waits, and the report says the contract is not offered.
 """
 
 from __future__ import annotations
 
+from collections import Counter
+
 from tools.perf import ktrace
 from tools.perf.compositor import RENDER
-from tools.perf.source import TICK_HZ
+from tools.perf.source import TICK_HZ, Rec
 
 CA_VSYNC = 0x31CA0000
 CA_RELBUF = 0x31CA02B0
 CVWAIT = ktrace.code(4, 0x0C, 305)  # psynch_cvwait
 FRESH = int(TICK_HZ * 750 / 1_000_000)
 NEAR = int(TICK_HZ * 200 / 1_000_000)  # the condition wait ends this close before the vsync callback's trace
+DROPPED = 'IOMFB: dropped release buffer info'  # IOMobileGraphicsFamily's IOLog for each send that failed
+FIRST = 'SwitchDisplay: first release-buffer info'
 
 
 def _us(ticks: float) -> float:
@@ -74,6 +79,11 @@ def lines(ring: ktrace.Ring, thread: dict[int, tuple[int, str, str]], lo: int, h
         f'release-buffer info: the display sent {len(sent)} ({failed} failed), Core Animation heard {len(heard)}, '
         f'over {len(vsyncs)} vsync callbacks, each {after} (negative: before)'
     ]
+    if calls := [e.args[3] for e in sent if e.args[3]]:
+        out.append(
+            f'release-buffer info: each send took p50 {_middle(calls):.1f} us, worst {_us(max(calls)):.1f} us '
+            "(the family's sender, under the display's gate)"
+        )
     if vsyncs:
         out.append(
             f'release-buffer info: the render thread waited for it before {len(blocked)} of {len(vsyncs)} frames, '
@@ -96,3 +106,21 @@ def lines(ring: ktrace.Ring, thread: dict[int, tuple[int, str, str]], lo: int, h
             f'{_middle(margins):.0f} us inside the 750 us limit (p50); stale or missing at {stale}'
         )
     return out
+
+
+def log_lines(recs: list[Rec]) -> list[str]:
+    """Return what the boot's log says of release-buffer info: the display's first send and the family's drops."""
+    first = next((r for r in recs if r.msg.startswith(FIRST)), None)
+    drops = [r for r in recs if r.msg.startswith(DROPPED)]
+    if not first and not drops:
+        return []
+    out = [f'{first.time:%H:%M:%S} {first.msg}' if first else 'no first-send line (not a debug 24B119 kernel)']
+    if not drops:
+        return [*out, 'the family logged no dropped release-buffer info']
+    per_second = Counter(r.time.replace(microsecond=0) for r in drops)
+    busiest, most = per_second.most_common(1)[0]
+    return [
+        *out,
+        f'the family dropped {len(drops)} ({drops[0].time:%H:%M:%S} to {drops[-1].time:%H:%M:%S}), at most {most} in '
+        f'one second ({busiest:%H:%M:%S}); a drop a frame is the family logging on the hot path',
+    ]

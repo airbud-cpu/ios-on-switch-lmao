@@ -28,6 +28,8 @@ KERNEL_PREFIXES = (
     'tegra-gm20b: slow import',
     'tegra-gm20b: compositor frame missed',
     'TegraHost1x: ',
+    'IOMFB: dropped release buffer info',
+    'SwitchDisplay: first release-buffer info',
 )
 METAL_PARTS = (
     'SwitchFrameUser',

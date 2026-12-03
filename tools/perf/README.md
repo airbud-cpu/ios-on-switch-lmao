@@ -117,12 +117,17 @@ tracepoint per GPU submission and one per swap.
 
 On iOS 27 a dossier also says whether release-buffer notifications reach Core Animation, and when its vsync callback
 ran against its vsync time T. A display that publishes `SupportRelbufInfoCb` makes Core Animation's timer fire 500 us
-before T, and the render thread then waits until T unless it has heard a notification whose time is less than 750 us
-before T. The dossier counts the notifications the display sent and those the family failed to send, the ones Core
-Animation's callback heard, and its vsync callbacks. It gives how long the render thread waited before each frame and
-whether the newest notification it had heard was fresh. When delivery works, sent, heard and vsync callbacks come out
-about equal, none fail, the render thread hardly waits, and the callback runs before T. A display that does not publish
-the key, as a J181 does not, reads "not offered": nothing is sent and the callback runs just after T.
+before T. The render thread then goes ahead at once if it has already heard a notification whose time is less than
+750 us before T, and otherwise waits until T or the next notification. The dossier counts the notifications the
+display sent and those the family failed to send, the ones Core Animation's callback heard, and its vsync callbacks,
+and gives how long each send took. It gives how long the render thread waited before each frame and whether the newest
+notification it had heard was fresh. When delivery works, sent, heard and vsync callbacks come out about equal, none
+fail, the render thread hardly waits, and the callback runs before T. A display that does not publish the key, as a
+J181 does not, reads "not offered": nothing is sent and the callback runs just after T.
+
+The report's Release-buffer info section reads the archive: the display's first send (debug kernels) and every
+"dropped release buffer info" line the family logged, with the most in one second. A drop every frame means the family
+is logging on the hot path.
 
 ## A session
 
