@@ -2822,6 +2822,16 @@ host_test(
     deps = ["//kits/SwitchGM20B:classes"],
 )
 
+# ca_pass_log.h: Core Animation's per-pass log options, found by name and switched together
+host_test(
+    name = "ca_pass_log_test",
+    srcs = [
+        "ca_pass_log_test.cpp",
+        "//drivers/TegraGM20BMetal:ca_pass_log.h",
+    ],
+    cxx_std = "c++17",
+)
+
 # draw_times.h and draw_capture.h: a frame-weights mark's words, its read-back as each draw's time and fragment
 # invocations, and a capture's command buffers taken, handed over and logged in numbered lines
 host_test(

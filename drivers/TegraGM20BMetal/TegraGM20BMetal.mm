@@ -659,6 +659,7 @@ id<MTLDevice> metal_device_open(const char *packPath, uint64_t stack, uint64_t r
     watchFetchBarrierWay(dev);
     watchDebugSwitches(dev);
     watchFrameWeights(dev);
+    watchCompositorPassLog();
 #endif
     // what both threads hold up is the frame: they follow its committing threads (follow.h)
     std::thread([] {
