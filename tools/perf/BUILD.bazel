@@ -8,6 +8,7 @@ lint_files()
 py_library(
     name = "lib",
     srcs = [
+        "compositor.py",
         "cpu.py",
         "dumps.py",
         "gpu.py",
@@ -55,6 +56,17 @@ py_test(
     name = "host1x_test",
     size = "small",
     srcs = ["host1x_test.py"],
+    deps = [":lib"],
+)
+
+py_test(
+    name = "compositor_test",
+    size = "small",
+    srcs = [
+        "compositor_test.py",
+        "dumps_test.py",
+    ],
+    main = "compositor_test.py",
     deps = [":lib"],
 )
 

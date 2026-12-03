@@ -72,7 +72,10 @@ wrote `Switch-recorder-<n>.ktrace` and `.kcdata`, which the report still reads.
 The report names the thread that triggered a capture, what ran in the second before, its stacks, who woke it and what
 it waited on. For a hang it gives the stretch's split (on a core, blocked, waiting for a core), the thread's faults
 and the disk reads they waited behind, with each read's I/O tier. It also covers page-in I/O, the SD queue, shared-cache
-unnests, the GPU's submissions, and the compositor's waits on other processes' work. `report --crashes <folder>` with
+unnests, the GPU's submissions, and the compositor's waits on other processes' work. For the render server it splits
+each frame into time recording and time waiting for the Metal driver, and says when the frame's first GPU submission
+left. A frame that waits after that submission was encoded after its commit. Submissions in more than one group mean
+more than one commit in the frame, or a late frame that ran into the next. `report --crashes <folder>` with
 no archive summarises the captures alone. `sysctl debug.switch_recorder` gives the ring's span and event rate, the
 captures in memory and written, and the refusals by cause.
 

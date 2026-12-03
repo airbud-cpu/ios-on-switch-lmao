@@ -29,6 +29,7 @@ MACH_SCHED = code(1, 0x40, 0)
 MACH_STACK_HANDOFF = code(1, 0x40, 2)  # a context switch that hands the kernel stack over: thread_invoke's fast path
 SWITCHES = {MACH_SCHED, MACH_STACK_HANDOFF}
 MACH_MAKE_RUNNABLE = code(1, 0x40, 6)
+MACH_MSG2 = code(1, 0x0C, 47)  # mach_msg2_trap: a MIG call, an IOKit method among them
 VM_PMAP_UNNEST = code(1, 0x30, 0x161)
 SHARED_CACHE_LAYOUT = code(1, 0xA8, 0)
 VFS_LOOKUP = code(3, 1, 36)

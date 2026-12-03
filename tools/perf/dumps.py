@@ -18,7 +18,7 @@ import tempfile
 from collections import Counter
 from dataclasses import dataclass, field
 
-from tools.perf import ktrace, recfile, symbols
+from tools.perf import compositor, ktrace, recfile, symbols
 from tools.perf.source import TICK_HZ
 
 BEFORE_S = 1.0  # what the summary looks back over from the trigger
@@ -491,5 +491,6 @@ def summary(
     out += ['  ' + line for line in sd_lines(ring, lo, at)]
     out += ['  ' + line for line in unnest_lines(ring, n, lo, at)]
     out += ['  ' + line for line in gpu(ring, n, at - int(GPU_BEFORE_S * TICK_HZ), at)]
+    out += ['  ' + line for line in compositor.lines(ring, n.thread, lo, at)]
     out.append('  ' + frame_points(ring, at - int(FRAME_BEFORE_S * TICK_HZ), at))
     return out
