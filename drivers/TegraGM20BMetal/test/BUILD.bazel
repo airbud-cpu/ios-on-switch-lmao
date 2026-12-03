@@ -5408,6 +5408,16 @@ host_library(
     deps = METAL_HOST_DEPS + ["//kits/SwitchGM20BEmit:emit_ndebug"],
 )
 
+# What opening the device, a first state, six icons and the release a daemon's going-clean warning runs cost a small
+# process (facade_small_process_test.cpp)
+facade_test(
+    name = "facade_small_process_test",
+    srcs = [
+        "facade_small_process_test.cpp",
+        "footprint_breakdown.h",
+    ],
+)
+
 facade_test(
     name = "facade_lazy_test",
     srcs = [
