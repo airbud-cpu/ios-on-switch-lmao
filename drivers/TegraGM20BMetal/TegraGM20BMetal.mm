@@ -600,6 +600,7 @@ id<MTLDevice> metal_device_open(const char *packPath, uint64_t stack, uint64_t r
                     }))
                     gRM->raw->scrubWait(seqno, generation);
             }
+            gm20bReleaseHeapPools(light);
             const gm20b::Device::Trimmed kept = gRM->raw->trim(!light);
             if (!light) {
                 if (!renderServer && gRM->committed.load(std::memory_order_acquire) == 0)

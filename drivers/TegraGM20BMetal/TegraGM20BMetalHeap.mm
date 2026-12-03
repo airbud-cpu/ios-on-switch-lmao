@@ -309,6 +309,7 @@ struct HeapRecipe {
     gm20b::Device::PreparedHeapTexture prepared;
     MTLTextureDescriptor *descriptor = nil;  // immutable identity-swizzle copy, retained on hit
     uint64_t bytes = 0;
+    uint64_t shapeHash = 0;
     uint32_t kind = 0;  // its compressed kind; 0: not a texture the heap makes compressed
     uint8_t bindSpecial = 0;
     uint8_t sectorPromotion = 0;
@@ -383,6 +384,20 @@ const HeapRecipe &heapRecipe(const gm20b::shapes::TextureShape &shape, MTLTextur
             copy.swizzle = MTLTextureSwizzleChannelsDefault;
             r.descriptor = copy;
             r.bindSpecial = gm20b::rawSrgbVariantFormat(r.prepared.format) ? 2 : 1;
+            uint64_t h = 0xcbf29ce484222325ull;
+            const auto mix = [&](uint64_t v) {
+                h ^= v;
+                h *= 0x100000001b3ull;
+            };
+            mix(shape.width);
+            mix(shape.height);
+            mix(shape.format);
+            mix(shape.type);
+            mix(shape.levels);
+            mix(shape.samples);
+            mix(shape.array);
+            mix(shape.usage);
+            r.shapeHash = h ? h : 1;
         }
     }
     return r;
@@ -437,10 +452,106 @@ void gm20bHeapForget(SwitchMetalHeap *heap, uint64_t va)
         heap->_members->remove(va);
 }
 
+namespace {
+
+gm20b::ReleaseEpoch &heapPoolReleases()
+{
+    static gm20b::ReleaseEpoch *epoch = new gm20b::ReleaseEpoch;
+    return *epoch;
+}
+
+gm20b::UnfairMutex &heapPoolRegistryLock()
+{
+    static gm20b::UnfairMutex *lock = new gm20b::UnfairMutex;
+    return *lock;
+}
+
+std::vector<std::weak_ptr<gm20b::HeapShellPool>> &heapPoolRegistry()
+{
+    static auto *pools = new std::vector<std::weak_ptr<gm20b::HeapShellPool>>;
+    return *pools;
+}
+
+void destroyRecycledShell(gm20b::RecycledHeapShell &shell)
+{
+    if (shell.stampSlot) {
+        gm20bReleaseStampSlot(shell.stampSlot);
+        shell.stampSlot = 0;
+    }
+    if (gRM && gRM->raw)
+        gRM->raw->destroyRecycledShell(shell);
+}
+
+void drainShellPool(gm20b::HeapShellPool &pool, bool resetCaps, uint32_t keepDivisor)
+{
+    std::vector<gm20b::RecycledHeapShell> drained;
+    pool.drain(drained, resetCaps, keepDivisor);
+    for (gm20b::RecycledHeapShell &shell : drained)
+        destroyRecycledShell(shell);
+}
+
+void registerHeapPool(const std::shared_ptr<gm20b::HeapShellPool> &pool)
+{
+    std::lock_guard<gm20b::UnfairMutex> l(heapPoolRegistryLock());
+    auto &reg = heapPoolRegistry();
+    reg.erase(std::remove_if(reg.begin(), reg.end(),
+                             [](const std::weak_ptr<gm20b::HeapShellPool> &w) {
+                                 return w.expired();
+                             }),
+              reg.end());
+    reg.push_back(pool);
+}
+
+}  // namespace
+
+void gm20bReleaseHeapPools(bool light)
+{
+    heapPoolReleases().releasing();
+    std::vector<std::shared_ptr<gm20b::HeapShellPool>> live;
+    {
+        std::lock_guard<gm20b::UnfairMutex> l(heapPoolRegistryLock());
+        auto &reg = heapPoolRegistry();
+        for (auto it = reg.begin(); it != reg.end();) {
+            if (auto sp = it->lock()) {
+                live.push_back(std::move(sp));
+                ++it;
+            } else {
+                it = reg.erase(it);
+            }
+        }
+    }
+    for (const auto &pool : live)
+        drainShellPool(*pool, !light, light ? 2u : 0u);
+}
+
+bool gm20bRecycleHeapTexture(SwitchMetalTexture *t)
+{
+    SwitchMetalHeap *heap = t->_heap;
+    if (!heap || !heap->_shellPool || !heap->_shellPool->canPark(t->_raw.chain != nullptr))
+        return false;
+    if (t->_raw.view || t->_idNamed.load(std::memory_order_acquire) ||
+        t->_viewIdNamed.load(std::memory_order_acquire) || t->_ownForm || t->_surface || t->_buffer)
+        return false;
+    const gm20b::ReleaseEpoch::Stamp stamp = heapPoolReleases().asked();
+    gm20b::RecycledHeapShell shell;
+    if (!gRM->raw->recycleHeapTexture(t->_raw, shell))
+        return false;
+    shell.stampSlot = t->_stampSlot.exchange(0, std::memory_order_relaxed);
+    if (heap->_shellPool->tryPark(std::move(shell))) {
+        if (heapPoolReleases().outlived(stamp))
+            drainShellPool(*heap->_shellPool, true, 0);
+        return true;
+    }
+    destroyRecycledShell(shell);
+    return true;
+}
+
 @implementation SwitchMetalHeap
 
 - (void)dealloc
 {
+    if (_shellPool)
+        drainShellPool(*_shellPool, true, 0);
     if (_arena && gRM)
         gRM->raw->destroyArena(_arena - 1);
 }
@@ -510,6 +621,8 @@ void gm20bHeapForget(SwitchMetalHeap *heap, uint64_t va)
                              std::memory_order_relaxed);
         return old;
     }
+    if (state != MTLPurgeableStateKeepCurrent && state != MTLPurgeableStateNonVolatile && _shellPool)
+        drainShellPool(*_shellPool, true, 0);
     bool restored = false;
     gm20b::Device::PurgeState current = gm20b::Device::PurgeState::NonVolatile;
     const auto prev =
@@ -579,11 +692,20 @@ void gm20bHeapForget(SwitchMetalHeap *heap, uint64_t va)
             if (r.prepared.ok) {
                 const MTLTextureSwizzleChannels swiz = d.swizzle;
                 const bool idSwiz = identitySwizzle(swiz);
+                gm20b::RecycledHeapShell shell;
+                if (_shellPool) {
+                    _shellPool->observe(r.shapeHash, r.prepared.hasChain);
+                    if (r.prepared.hasChain)
+                        _shellPool->tryTakeChain(r.prepared.hasStoreViews ? r.prepared.chainLayout.levels : 0u, shell);
+                    else
+                        _shellPool->tryTakePlain(shell);
+                }
                 SwitchMetalTexture *t = nil;
                 if (r.kind) {
                     const uint64_t usedAfter = _used.fetch_add(r.bytes, std::memory_order_relaxed) + r.bytes;
                     if (usedAfter > _size) {
                         _used.fetch_sub(r.bytes, std::memory_order_relaxed);
+                        destroyRecycledShell(shell);
                         return nil;
                     }
                     t = [SwitchMetalTexture new];
@@ -592,11 +714,17 @@ void gm20bHeapForget(SwitchMetalHeap *heap, uint64_t va)
                     t->_kind = SwitchMetalTexturePool;
                     bool roomExceeded = false;
                     if (gRM->raw->createPreparedHeapCompressed(r.prepared, t->_raw, _arena - 1, usedAfter, _size,
-                                                               &roomExceeded)) {
+                                                               &roomExceeded, &shell)) {
                         t->_gm20bOk = true;
                         t->_heap = self;
                         t->_heapBytes = r.bytes;
                         t->_bindSpecial.store(r.bindSpecial, std::memory_order_relaxed);
+                        if (shell.stampSlot) {
+                            t->_stampSlot.store(shell.stampSlot, std::memory_order_release);
+                            shell.stampSlot = 0;
+                        }
+                        if (!shell.empty())
+                            destroyRecycledShell(shell);
                         const gm20b::Texture::StorageRange storage = t->_raw.storageRange();
                         gm20bHeapHold(
                             self,
@@ -606,8 +734,10 @@ void gm20bHeapForget(SwitchMetalHeap *heap, uint64_t va)
                         return (id<MTLTexture>)t;
                     }
                     _used.fetch_sub(r.bytes, std::memory_order_relaxed);
-                    if (roomExceeded)
+                    if (roomExceeded) {
+                        destroyRecycledShell(shell);
                         return nil;
+                    }
                 }
                 if (!t) {
                     t = [SwitchMetalTexture new];
@@ -616,11 +746,19 @@ void gm20bHeapForget(SwitchMetalHeap *heap, uint64_t va)
                     t->_kind = SwitchMetalTexturePool;
                 }
                 if (!gRM->raw->createPreparedHeapArena(_arena - 1, r.prepared, t->_raw,
-                                                       _used.load(std::memory_order_relaxed), _size))
+                                                       _used.load(std::memory_order_relaxed), _size, &shell)) {
+                    destroyRecycledShell(shell);
                     return nil;
+                }
                 t->_gm20bOk = true;
                 t->_heap = self;
                 t->_bindSpecial.store(r.bindSpecial, std::memory_order_relaxed);
+                if (shell.stampSlot) {
+                    t->_stampSlot.store(shell.stampSlot, std::memory_order_release);
+                    shell.stampSlot = 0;
+                }
+                if (!shell.empty())
+                    destroyRecycledShell(shell);
                 if (!idSwiz)
                     applyDirectSwizzle(t, swiz);
                 return (id<MTLTexture>)t;
@@ -682,8 +820,12 @@ void gm20bHeapForget(SwitchMetalHeap *heap, uint64_t va)
         return nil;
     h->_members = std::make_shared<gm20b::HeapMembers>(h->_arena ? h->_arena - 1 : gm20b::HeapMembers::kNoArena,
                                                        d.storageMode != MTLStorageModePrivate);
-    if (d.type == MTLHeapTypeAutomatic && d.storageMode == MTLStorageModePrivate && d.size >= gm20b::kCompGranule)
-        gRM->raw->compPrearmHeap();
+    if (d.type == MTLHeapTypeAutomatic && d.storageMode == MTLStorageModePrivate && h->_arena) {
+        h->_shellPool = std::make_shared<gm20b::HeapShellPool>();
+        registerHeapPool(h->_shellPool);
+        if (d.size >= gm20b::kCompGranule)
+            gRM->raw->compPrearmHeap();
+    }
     return (id<MTLHeap>)h;
 }
 

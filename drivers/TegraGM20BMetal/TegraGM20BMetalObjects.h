@@ -161,6 +161,7 @@ inline uint32_t gm20bPlanSlotOf(void *object)
     std::atomic<int> _purgeable;  // the MTLPurgeableState asked last (0: never asked)
     // what a command buffer that uses it names (heap_members.h): its arena, and the resources it made outside it
     std::shared_ptr<gm20b::HeapMembers> _members;
+    std::shared_ptr<gm20b::HeapShellPool> _shellPool;
 }
 @end
 

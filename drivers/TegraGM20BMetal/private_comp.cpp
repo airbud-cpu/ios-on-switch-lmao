@@ -271,32 +271,46 @@ bool Device::prepareHeapTexture(const TextureAsk &ask, uint32_t compressKind, Pr
 }
 
 bool Device::createPreparedHeapCompressed(const PreparedHeapTexture &p, Texture &t, uint32_t arena, uint64_t usedAfter,
-                                          uint64_t heapLimit, bool *roomExceeded)
+                                          uint64_t heapLimit, bool *roomExceeded, RecycledHeapShell *shell)
 {
     if (!p.ok || !p.compressKind)
         return false;
     applyPreparedBase(p, t);
-    Texture::Chain *chain = p.hasChain ? new Texture::Chain : nullptr;
+    const bool reuseChain = p.hasChain && shell && shell->chain &&
+                            (!p.hasStoreViews || shell->storeLevels == p.chainLayout.levels);
+    Texture::Chain *chain = reuseChain ? shell->chain : (p.hasChain ? new Texture::Chain : nullptr);
     std::lock_guard<gm20b::Mutex> l(lock_);
     if (heapLimit) {
         const uint64_t arenaUsed = arena < arenas_.size() ? arenas_[arena].place.used() : 0;
         if (usedAfter + arenaUsed > heapLimit) {
             if (roomExceeded)
                 *roomExceeded = true;
-            delete chain;
+            if (!reuseChain)
+                delete chain;
             return false;
         }
     }
     PrivateComp comp;
     if (!takeCompressed(p.bytes, p.compressKind, comp, p.align, true)) {
-        delete chain;
+        if (!reuseChain)
+            delete chain;
         return false;
     }
-    if (!(t.tic = allocTic())) {
+    const bool reuseTic = shell && shell->tic != 0;
+    const uint32_t tic = reuseTic ? shell->tic : allocTic();
+    if (!tic) {
         compReturnUnused(comp);
-        delete chain;
+        if (!reuseChain)
+            delete chain;
         return false;
     }
+    if (reuseTic)
+        shell->tic = 0;
+    if (reuseChain) {
+        shell->chain = nullptr;
+        shell->storeLevels = 0;
+    }
+    t.tic = tic;
     t.va = comp.va();
     t.cpu = nullptr;
     t.storage = {t.va, p.bytes, false};
@@ -315,16 +329,16 @@ bool Device::createPreparedHeapCompressed(const PreparedHeapTexture &p, Texture 
         chain->layout = p.chainLayout;
         chain->va = t.va;
         chain->fmt2d = p.chainFmt2d;
+        chain->storeWord0 = p.hasStoreViews ? p.storeWord0 : 0;
         if (p.hasStoreViews) {
-            chain->storeWord0 = p.storeWord0;
             uint32_t later[8];
             if (p.chainLayout.levels > 1) {
                 memcpy(later, p.storeTicLater, sizeof later);
                 ticAt(later, t.va);
             }
             for (uint32_t level = 0; level < p.chainLayout.levels; ++level) {
-                const uint32_t tic = allocTic();
-                if (!tic)
+                const uint32_t levelTic = chain->levelStoreTic[level] ? chain->levelStoreTic[level] : allocTic();
+                if (!levelTic)
                     break;
                 uint32_t sw[8];
                 if (!level) {
@@ -334,8 +348,8 @@ bool Device::createPreparedHeapCompressed(const PreparedHeapTexture &p, Texture 
                     memcpy(sw, later, sizeof sw);
                     sw[7] = (sw[7] & ~0xffu) | level | (level << 4);
                 }
-                memcpy(tic_.cpu + 32 * tic, sw, 32);
-                chain->levelStoreTic[level] = tic;
+                memcpy(tic_.cpu + 32 * levelTic, sw, 32);
+                chain->levelStoreTic[level] = levelTic;
             }
         }
         t.chain = chain;
@@ -349,31 +363,45 @@ bool Device::createPreparedHeapCompressed(const PreparedHeapTexture &p, Texture 
 }
 
 bool Device::createPreparedHeapArena(uint32_t arena, const PreparedHeapTexture &p, Texture &t, uint64_t heapUsed,
-                                     uint64_t heapLimit)
+                                     uint64_t heapLimit, RecycledHeapShell *shell)
 {
     if (!p.ok)
         return false;
     applyPreparedBase(p, t);
-    Texture::Chain *chain = p.hasChain ? new Texture::Chain : nullptr;
+    const bool reuseChain = p.hasChain && shell && shell->chain &&
+                            (!p.hasStoreViews || shell->storeLevels == p.chainLayout.levels);
+    Texture::Chain *chain = reuseChain ? shell->chain : (p.hasChain ? new Texture::Chain : nullptr);
     DeferredFrees deferred(*this);
     std::unique_lock<gm20b::Mutex> l(lock_);
     const ArenaAt at{arena, std::nullopt};
     if (!arenaSpan(l, at, p.arenaBytes, p.arenaAlign, p.arenaKind, t)) {
-        delete chain;
+        if (!reuseChain)
+            delete chain;
         return false;
     }
     if (heapLimit && heapUsed + arenas_[arena].place.used() > heapLimit) {
         Lease *none = nullptr;
         freeSpan(l, t.span, memoryOf(t), none, deferred);
-        delete chain;
+        if (!reuseChain)
+            delete chain;
         return false;
     }
-    if (!(t.tic = allocTic())) {
+    const bool reuseTic = shell && shell->tic != 0;
+    const uint32_t tic = reuseTic ? shell->tic : allocTic();
+    if (!tic) {
         Lease *none = nullptr;
         freeSpan(l, t.span, memoryOf(t), none, deferred);
-        delete chain;
+        if (!reuseChain)
+            delete chain;
         return false;
     }
+    if (reuseTic)
+        shell->tic = 0;
+    if (reuseChain) {
+        shell->chain = nullptr;
+        shell->storeLevels = 0;
+    }
+    t.tic = tic;
     t.va = t.span.va;
     if (t.zeta)
         t.storage = {t.span.va, p.arenaBytes, false, t.span.storage};
@@ -387,16 +415,16 @@ bool Device::createPreparedHeapArena(uint32_t arena, const PreparedHeapTexture &
         chain->layout = p.chainLayout;
         chain->va = t.va;
         chain->fmt2d = p.chainFmt2d;
+        chain->storeWord0 = p.hasStoreViews ? p.storeWord0 : 0;
         if (p.hasStoreViews) {
-            chain->storeWord0 = p.storeWord0;
             uint32_t later[8];
             if (p.chainLayout.levels > 1) {
                 memcpy(later, p.storeTicLater, sizeof later);
                 ticAt(later, t.va);
             }
             for (uint32_t level = 0; level < p.chainLayout.levels; ++level) {
-                const uint32_t tic = allocTic();
-                if (!tic)
+                const uint32_t levelTic = chain->levelStoreTic[level] ? chain->levelStoreTic[level] : allocTic();
+                if (!levelTic)
                     break;
                 uint32_t sw[8];
                 if (!level) {
@@ -406,8 +434,8 @@ bool Device::createPreparedHeapArena(uint32_t arena, const PreparedHeapTexture &
                     memcpy(sw, later, sizeof sw);
                     sw[7] = (sw[7] & ~0xffu) | level | (level << 4);
                 }
-                memcpy(tic_.cpu + 32 * tic, sw, 32);
-                chain->levelStoreTic[level] = tic;
+                memcpy(tic_.cpu + 32 * levelTic, sw, 32);
+                chain->levelStoreTic[level] = levelTic;
             }
         }
         t.chain = chain;
@@ -416,6 +444,85 @@ bool Device::createPreparedHeapArena(uint32_t arena, const PreparedHeapTexture &
     }
     noteTicWrite();
     return true;
+}
+
+bool Device::recycleHeapTexture(Texture &t, RecycledHeapShell &out)
+{
+    out = {};
+    if (t.view || !t.tic || t.xrPlanes || t.dirtyId || t.zeta || t.import || t.texelRows || t.callerPages ||
+        t.standIn || t.storeView || t.sampled || t.luma || t.chroma || t.planarStandIn || t.stencilTemp ||
+        t.sampleRows || t.ycbcrStore || t.window.bytes || t.volatileState || xrConversionOf(t.format))
+        return false;
+    DeferredFrees deferred(*this);
+    std::unique_lock<gm20b::Mutex> l(lock_);
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+    if (t.comptags && !t.span.valid() && probeCompressed.count(t.va))
+        return false;
+#endif
+    const auto hasDerived = [&](uint32_t tic) {
+        return (!viewTics_.empty() && viewTics_.find(tic) != viewTics_.end()) ||
+               (!attachmentViewTics_.empty() && attachmentViewTics_.find(tic) != attachmentViewTics_.end()) ||
+               (!partTics_.empty() && partTics_.find(tic) != partTics_.end());
+    };
+    if (hasDerived(t.tic))
+        return false;
+    uint32_t storeLevels = 0;
+    if (t.chain) {
+        for (uint32_t i = 0; i < fx::kMaxLevels; ++i)
+            if (t.chain->levelTic[i] || t.chain->levelCodesTic[i])
+                return false;
+        bool ended = false;
+        for (uint32_t i = 0; i < fx::kMaxLevels; ++i) {
+            const uint32_t st = t.chain->levelStoreTic[i];
+            if (st) {
+                if (ended || hasDerived(st))
+                    return false;
+                ++storeLevels;
+            } else {
+                ended = true;
+            }
+        }
+    }
+    memcpy(tic_.cpu + 32 * t.tic, tic_.cpu, 32);
+    views_.freed(t.tic);
+    out.tic = t.tic;
+    t.tic = 0;
+    if (t.chain) {
+        for (uint32_t i = 0; i < storeLevels; ++i) {
+            const uint32_t st = t.chain->levelStoreTic[i];
+            memcpy(tic_.cpu + 32 * st, tic_.cpu, 32);
+            views_.freed(st);
+        }
+        out.chain = t.chain;
+        out.storeLevels = storeLevels;
+        SWITCH_METAL_DIAGNOSTIC(stats.chains--);
+        SWITCH_METAL_DIAGNOSTIC(stats.chainBytes -= t.chain->layout.bytes);
+        t.chain = nullptr;
+    }
+    noteTicWrite();
+    releasePrivateCompressed(t, deferred);
+    freeSpan(l, t.span, memoryOf(t), t.lease, deferred);
+    SWITCH_METAL_DIAGNOSTIC(stats.textureBytes -= t.heldBytes);
+    t = {};
+    return true;
+}
+
+void Device::destroyRecycledShell(RecycledHeapShell &shell)
+{
+    if (!shell.tic && !shell.chain)
+        return;
+    std::lock_guard<gm20b::Mutex> l(lock_);
+    if (shell.tic)
+        freeTic(shell.tic);
+    if (shell.chain) {
+        for (uint32_t i = 0; i < fx::kMaxLevels; ++i)
+            if (shell.chain->levelStoreTic[i])
+                freeTic(shell.chain->levelStoreTic[i]);
+        delete shell.chain;
+    }
+    shell.tic = 0;
+    shell.chain = nullptr;
+    shell.storeLevels = 0;
 }
 
 bool Device::createHeapCompressedTexture(const TextureAsk &ask, uint32_t kind, Texture &t)

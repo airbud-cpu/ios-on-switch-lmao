@@ -86,6 +86,7 @@
 #include "arena_trim.h"
 #include "heap.h"
 #include "heap_members.h"
+#include "heap_texture_pool.h"
 #include "heap_tables.h"
 #include "variants.h"
 #include "device_open.h"
@@ -129,6 +130,9 @@
 #include "command_buffer.h"
 
 namespace gm20b {
+
+using RecycledHeapShell = RecycledHeapShellT<Texture::Chain>;
+using HeapShellPool = HeapShellPoolT<Texture::Chain>;
 
 struct FillStream;
 
@@ -636,9 +640,12 @@ public:
     bool createCompressedTexture(uint32_t width, uint32_t height, uint32_t format, uint32_t kind, Texture &t);
     bool createHeapCompressedTexture(const TextureAsk &ask, uint32_t kind, Texture &t);
     bool createPreparedHeapCompressed(const PreparedHeapTexture &prepared, Texture &t, uint32_t arena = UINT32_MAX,
-                                      uint64_t usedAfter = 0, uint64_t heapLimit = 0, bool *roomExceeded = nullptr);
+                                      uint64_t usedAfter = 0, uint64_t heapLimit = 0, bool *roomExceeded = nullptr,
+                                      RecycledHeapShell *shell = nullptr);
     bool createPreparedHeapArena(uint32_t arena, const PreparedHeapTexture &prepared, Texture &t,
-                                 uint64_t heapUsed = 0, uint64_t heapLimit = 0);
+                                 uint64_t heapUsed = 0, uint64_t heapLimit = 0, RecycledHeapShell *shell = nullptr);
+    bool recycleHeapTexture(Texture &t, RecycledHeapShell &out);
+    void destroyRecycledShell(RecycledHeapShell &shell);
     void compPrearmHeap();
     // createOwnedZeta's zeta of `bytes` on compressed memory of kind `kind` where some of its size is ready, lock_ held
     bool createCompressedZeta(uint64_t bytes, uint32_t kind, Texture &t);

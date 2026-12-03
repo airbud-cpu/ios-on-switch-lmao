@@ -1336,6 +1336,30 @@ host_test(
     ),
 ]]
 
+[host_test(
+    name = "heap_texture_pool" + suffix + "_test",
+    srcs = [
+        "heap_texture_pool_test.cpp",
+        "//drivers/TegraGM20BMetal:heap_texture_pool.h",
+        "//drivers/TegraGM20BMetal:lock.h",
+        "//drivers/TegraGM20BMetal:made_ahead.h",
+    ],
+    copts = tsan,
+    cxx_std = "c++17",
+    env = {"TSAN_OPTIONS": "halt_on_error=1"},
+    linkopts = tsan,
+    sanitize = False,
+) for suffix, tsan in [
+    (
+        "",
+        [],
+    ),
+    (
+        "_tsan",
+        ["-fsanitize=thread"],
+    ),
+]]
+
 host_test(
     name = "take_pool_test",
     srcs = [
@@ -5705,6 +5729,14 @@ facade_test(
     srcs = [
         "facade_compressed_move_test.cpp",
         "scale_frames.h",
+    ],
+)
+
+facade_test(
+    name = "facade_heap_pool_test",
+    srcs = [
+        "facade_drawn.h",
+        "facade_heap_pool_test.cpp",
     ],
 )
 
