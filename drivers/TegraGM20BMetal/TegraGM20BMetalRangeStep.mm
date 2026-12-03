@@ -268,8 +268,8 @@ bool SwitchMetalRangeEncode::command(size_t at, const SwitchMetalPlanOperation &
                               p, a, w);
         return fail(p, w, a);
     };
-    // The predication records are the recording thread's until the commit (`own`). Encoded ahead no unit is withheld: a
-    // record stops the encode ahead at its own encoder (gm20bPipelineStop), and withholds nothing recorded before it.
+    // The predication records are the recording thread's until the commit (`own`), and what is encoded ahead of a
+    // command buffer that records one is thrown away (its record vetoes the encode ahead whole)
     if (at == from_)  // a range begun inside a compute encoder (open) is inside that encoder's unit
         unitWithheld_ =
             computeUnit_ && own && cb->_predicates.recorded() && gm20bComputeUnitWithheld(cb, at, serialCompute_);

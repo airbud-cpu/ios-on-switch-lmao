@@ -21,6 +21,15 @@
 #include <thread>
 #include <vector>
 
+// Predication, as MPSGraph encodes control flow with it
+@protocol GlassPredicatedEncoder
+- (void)encodeStartIf:(id<MTLBuffer>)buffer
+               offset:(NSUInteger)offset
+           comparison:(NSUInteger)comparison
+       referenceValue:(uint32_t)reference;
+- (BOOL)encodeEndIf;
+@end
+
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -365,6 +374,34 @@ TEST(GM20BFacadeGlassFrame, AnEncodeAheadPastAnEventTheCommitKeepsIsGivenBack)
         EXPECT_NE([p[@"given_back"] unsignedIntValue] & VetoOps, 0u) << [[p description] UTF8String];
         EXPECT_EQ([p[@"pipelined"] intValue], 0) << [[p description] UTF8String];
     }
+}
+
+// A predication record can withhold dispatches recorded before it, which the worker may have encoded already: a
+// command buffer that records one is encoded whole at its commit, nothing of it kept from the encode ahead.
+TEST(GM20BFacadeGlassFrame, APredicationRecordVetoesTheEncodeAheadWhole)
+{
+    ASSERT_TRUE(glass_frame::opened().device != nil);
+    id<MTLCommandQueue> queue = [glass_frame::opened().device newCommandQueue];
+    glass_frame::Scene scene = glass_frame::scene();
+    id<MTLBuffer> word = [glass_frame::opened().device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    for (int p = 0; p < 16; p++) {
+        if (p == 8) {
+            id<MTLComputeCommandEncoder, GlassPredicatedEncoder> compute =
+                (id<MTLComputeCommandEncoder, GlassPredicatedEncoder>)[cb computeCommandEncoder];
+            [compute encodeStartIf:word offset:0 comparison:0 referenceValue:1];
+            [compute encodeEndIf];
+            [compute endEncoding];
+        }
+        glass_frame::pass(cb, scene.offscreen, p == 0, nil, 4, 0);
+    }
+    (void)scale_frames::waitAhead(cb);
+    [cb commit];
+    [cb waitUntilCompleted];
+    EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted) << cb.error.description.UTF8String;
+    NSDictionary *p = ((NSDictionary * (*)(id, SEL)) objc_msgSend)((id)cb, sel_registerName("switchMetalPipelined"));
+    EXPECT_EQ([p[@"pipelined"] intValue], 0) << [[p description] UTF8String];
+    EXPECT_NE([p[@"veto"] unsignedIntValue] & VetoOps, 0u) << [[p description] UTF8String];
 }
 
 // A command buffer too short to be handed to the worker that begins with a reached wait: its one range, the wait's
