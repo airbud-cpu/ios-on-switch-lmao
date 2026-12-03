@@ -591,12 +591,28 @@ def write_tsv(out: Path, table: Table) -> int:
     return len(rows)
 
 
-def ipsw_symbol(line: str) -> str | None:
-    """Return `ipsw dyld symaddr`'s line (address, section, name, image, tab-separated) as an S row of code only."""
+# `ipsw dyld symaddr` prints a cache's exports space-aligned with no image column; a local symbol's line is
+# tab-separated and names its image. An export's image is the cache image whose range holds its address. Over the whole
+# cache it prints no export rows of some images (libsystem_platform on 24B119), only the rows of images that re-export
+# them, `0x…: (_platform_memmove re-exported from libsystem_platform.dylib)  _memmove`, which carry the address.
+IPSW_EXPORT = re.compile(r'^0x([0-9a-f]+):\s+\(([^)]*)\)\s+(\S+)\s*$')
+
+
+def ipsw_symbol(line: str, images: list[ImageRange] | None = None) -> str | None:
+    """Return a code symbol from `ipsw dyld symaddr`'s output as an S row, from either line form."""
     parts = line.rstrip('\n').split('\t')
-    if len(parts) < 4 or '__TEXT.__text' not in parts[1] or not parts[0].startswith('0x'):
+    if len(parts) >= 4:
+        if '__TEXT.__text' not in parts[1] or not parts[0].startswith('0x'):
+            return None
+        return f'S\t{parts[0][2:].rstrip(":")}\t{_base_name(parts[3])}\t{parts[2]}\n'
+    export = IPSW_EXPORT.match(line)
+    if not export or not images or not ('__TEXT.__text' in export.group(2) or 're-exported from' in export.group(2)):
         return None
-    return f'S\t{parts[0][2:].rstrip(":")}\t{_base_name(parts[3])}\t{parts[2]}\n'
+    addr = int(export.group(1), 16)
+    i = bisect.bisect_right(images, addr, key=lambda im: im.start) - 1
+    if i < 0 or addr >= images[i].end:
+        return None
+    return f'S\t{addr:x}\t{images[i].name}\t{export.group(3)}\n'
 
 
 def extract_dsc(dsc_path: Path, out_tsv: Path) -> int:
@@ -605,14 +621,21 @@ def extract_dsc(dsc_path: Path, out_tsv: Path) -> int:
     if not imgs:
         raise SystemExit(f'could not read shared cache images from {dsc_path} (is `ipsw` installed?)')
     rows = write_tsv(out_tsv, build_table((), imgs))
+    ranges = sorted(imgs, key=lambda im: im.start)
+    seen: set[str] = set()  # export rows: a re-exported function comes once per image re-exporting it
     with (
         subprocess.Popen(['ipsw', 'dyld', 'symaddr', str(dsc_path)], stdout=subprocess.PIPE, text=True) as proc,
         gzip.open(out_tsv.with_name(FUNCTIONS), 'wt') as out,
     ):
         for line in proc.stdout or ():
-            if row := ipsw_symbol(line):
-                out.write(row)
-                rows += 1
+            if not (row := ipsw_symbol(line, ranges)):
+                continue
+            if '\t' not in line:
+                if row in seen:
+                    continue
+                seen.add(row)
+            out.write(row)
+            rows += 1
     return rows
 
 
