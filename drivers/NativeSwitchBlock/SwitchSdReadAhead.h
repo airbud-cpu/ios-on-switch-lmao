@@ -78,6 +78,8 @@ struct SwitchSdReadAhead {
     void ended(bool ok)
     {
         state = state == SwitchSdAheadState::kFilling && ok ? SwitchSdAheadState::kValid : SwitchSdAheadState::kEmpty;
+        if (!ok)
+            run = 0;
     }
 
     // The run starts again too: a reader that writes as it goes would otherwise pay a fill for every write.

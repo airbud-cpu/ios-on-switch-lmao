@@ -571,6 +571,21 @@ TEST(SdReadAhead, AFailedFillSendsItsReadToTheCardAlone)
     EXPECT_EQ(m.wrong + m.failed, 0u);
 }
 
+// The next read of the run would otherwise send the same 256 KiB command straight back at whatever failed.
+TEST(SdReadAhead, AFailedFillStartsTheRunAgain)
+{
+    Model m;
+    for (unsigned i = 0; i < kSwitchSdAheadRun; ++i)
+        m.read(kFirst + i * kRead, kRead);
+    m.failFills = true;
+    const uint64_t at = kFirst + kSwitchSdAheadRun * kRead;
+    ASSERT_EQ(m.read(at, kRead), SwitchSdAheadRead::kQueued);
+    m.run();
+    for (unsigned i = 1; i < kSwitchSdAheadRun; ++i)
+        EXPECT_EQ(m.read(at + i * kRead, kRead), SwitchSdAheadRead::kAlone);
+    EXPECT_EQ(m.read(at + kSwitchSdAheadRun * kRead, kRead), SwitchSdAheadRead::kQueued);
+}
+
 // The same after a stop or shutdown, where the queue takes nothing more: the read fails with the fill.
 TEST(SdReadAhead, AFailedFillWhoseReadIsRefusedFailsIt)
 {
