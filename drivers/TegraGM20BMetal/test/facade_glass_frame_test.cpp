@@ -32,9 +32,13 @@ constexpr auto kPace = std::chrono::microseconds(120);
 std::atomic<pthread_t> gCommitter{nullptr};
 std::atomic<uint64_t> gCommitterCalls{0}, gOtherCalls{0};
 
-// kernel_model::arriving: every call into the kernel, by whether the committing thread made it
-int countCall(uint32_t, const void *)
+// kernel_model::arriving: the promise and job calls into the kernel, by whether the committing thread made them. A
+// call of any other method (memory, a channel) is a one-off no frame owes. What the model's kernel cannot see is not
+// counted either: an event's signaledValue is IOSurface's own, so the wait rows' counts are a lower bound for the device.
+int countCall(uint32_t method, const void *)
 {
+    if (method != TegraGM20BMethodSubmitJob && method != TegraGM20BMethodWriterPromise)
+        return KERN_SUCCESS;
     (pthread_equal(pthread_self(), gCommitter.load(std::memory_order_relaxed)) ? gCommitterCalls : gOtherCalls)
         .fetch_add(1, std::memory_order_relaxed);
     return KERN_SUCCESS;
@@ -203,6 +207,8 @@ const Row kRows[] = {
     {"signal", {.signal = true}},
     {"wait", {.wait = true}},
     {"wait-first", {.waitFirst = true}},
+    // the worker reads the command buffer's border flag as it enters each encoder ahead (the sanitized run's row)
+    {"border", {.border = true}},
     {"waits", {.waitEach = true}},
     {"all",
      {.heap = true, .backdrop = true, .mips = true, .xr = true, .signal = true, .wait = true, .waitFirst = true}},

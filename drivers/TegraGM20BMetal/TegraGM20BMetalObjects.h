@@ -612,6 +612,29 @@ struct SwitchMetalRenderSlots {
     }
 };
 
+// A fact about a command buffer that its recording thread raises as it records and its submit worker reads while it
+// encodes ahead of the commit. The order between the two is the publish's: the recording thread raises it before it
+// publishes the encoder the fact concerns (_published, a release store), and the worker reads it after the acquire
+// load that let it reach that encoder, so the flag itself is relaxed. For an encoder published earlier the worker may
+// read either value, and every reader takes a raised flag as "look closer", never as a promise. It never lowers.
+// Anything else of a command buffer the worker reads ahead is the published tape, an atomic, or the worker's own.
+class SwitchMetalAheadFlag {
+public:
+    void operator=(bool raised)
+    {
+        if (raised && !raised_.load(std::memory_order_relaxed))
+            raised_.store(true, std::memory_order_relaxed);
+    }
+
+    explicit operator bool() const
+    {
+        return raised_.load(std::memory_order_relaxed);
+    }
+
+private:
+    std::atomic<bool> raised_{false};
+};
+
 @interface SwitchMetalCommandBuffer : SwitchMetalObject {
 @public
     uint64_t _protection;  // setProtectionOptions: (kept, no effect)
@@ -667,9 +690,8 @@ struct SwitchMetalRenderSlots {
     std::atomic<bool> _promised;
     bool _promisesTaken;
     // it binds a texture sampled through a pool image (gm20b::Texture::sampled), which encodeRaw refreshes, or an
-    // extended-range one (gm20b::Texture::standIn), whose stand-in it draws. The recording thread sets them at the bind;
-    // the submit worker reads them as it encodes ahead, where only the encoders published since count
-    std::atomic<bool> _sampledShadows, _standIns;
+    // extended-range one (gm20b::Texture::standIn), whose stand-in it draws
+    SwitchMetalAheadFlag _sampledShadows, _standIns;
     // the two-plane RGB10A8_2P_XR10 textures a draw samples through the stand-in, its state having no ready " | xrs="
     // variant for them (xr_pass.h): only these of that format get their stand-in drawn
     std::set<SwitchMetalTexture *> _xrStandIns;
@@ -679,8 +701,8 @@ struct SwitchMetalRenderSlots {
     SwitchMetalRenderEncoder *_recycledRenderEncoder;
     gm20b::GrowList<SwitchMetalPass> _passes;  // OpRender's (Cmd::x)
     uint32_t _recordedPass;                    // the OpRender the draws being recorded belong to
-    bool
-        _borderSamplers;  // a sampler of an opaque border was bound: its headers for the range's textures before the encode
+    // a sampler of an opaque border was bound: its headers for the range's textures before the encode
+    SwitchMetalAheadFlag _borderSamplers;
     std::vector<SwitchMetalCounterMark> _counterMarks;  // in tape order
     SwitchMetalBytes _bytes;                            // OpBytes': chunk Cmd::c, offset Cmd::a, length Cmd::b
     // each submitted range's written resources, for its completion (captureWrittenRange): the first _retired of them
