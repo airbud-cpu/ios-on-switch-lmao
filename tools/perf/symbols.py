@@ -622,7 +622,7 @@ def extract_dsc(dsc_path: Path, out_tsv: Path) -> int:
         raise SystemExit(f'could not read shared cache images from {dsc_path} (is `ipsw` installed?)')
     rows = write_tsv(out_tsv, build_table((), imgs))
     ranges = sorted(imgs, key=lambda im: im.start)
-    seen: set[int] = set()  # an export row's hash: a re-exported function comes once per image re-exporting it
+    seen: set[str] = set()  # export rows: a re-exported function comes once per image re-exporting it
     with (
         subprocess.Popen(['ipsw', 'dyld', 'symaddr', str(dsc_path)], stdout=subprocess.PIPE, text=True) as proc,
         gzip.open(out_tsv.with_name(FUNCTIONS), 'wt') as out,
@@ -631,9 +631,9 @@ def extract_dsc(dsc_path: Path, out_tsv: Path) -> int:
             if not (row := ipsw_symbol(line, ranges)):
                 continue
             if '\t' not in line:
-                if hash(row) in seen:
+                if row in seen:
                     continue
-                seen.add(hash(row))
+                seen.add(row)
             out.write(row)
             rows += 1
     return rows

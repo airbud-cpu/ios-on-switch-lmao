@@ -57,6 +57,13 @@ class RingCpiTest(unittest.TestCase):
     def test_a_ring_without_counter_readings_gets_no_lines(self):
         self.assertEqual(ringcpi.lines(parsed(busy()), THREADS, tick(0), tick(50)), [])
 
+    def test_a_thread_whose_instruction_counter_never_ran_is_flagged(self):
+        ring = parsed([*busy(), reading(4, APP_MAIN, 7, 1_000_000), reading(12, APP_MAIN, 7, 5_000_000)])
+        self.assertEqual(
+            ringcpi.lines(ring, THREADS, tick(0), tick(50)),
+            ['cycles per instruction: Preferences main NO INSTRUCTIONS COUNTED over 4.0 M cycles (2 samples)'],
+        )
+
     def test_threads_with_one_reading_each_say_so(self):
         ring = parsed([*busy(), reading(4, APP_MAIN, 1, 3), reading(2, RENDER, 1, 1)])
         self.assertEqual(

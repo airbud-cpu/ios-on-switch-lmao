@@ -62,7 +62,9 @@ FAULT_KINDS = {
     10: 'swap-in',
 }
 PERF_TI_DATA = code(37, 1, 1)
-PERF_TI_INSCYC = code(37, 1, 17)  # SAMPLER_TH_INSCYC: the thread's instructions, cycles, then the same on P-cores
+# SAMPLER_TH_INSCYC: the thread's instructions and cycles, then the same on recount's performance CPU kind (on the
+# Tegra X1 every core is that kind, so the pairs are equal)
+PERF_TI_INSCYC = code(37, 1, 17)
 PERF_CS_KDATA, PERF_CS_UDATA = code(37, 2, 3), code(37, 2, 4)
 PERF_CS_KHDR, PERF_CS_UHDR = code(37, 2, 5), code(37, 2, 6)
 TRIGGER, DUMP, GPU_JOB, GPU_WAIT = code(6, 18, 0x3E0), code(6, 18, 0x3E1), code(6, 18, 0x3E8), code(6, 18, 0x3E9)

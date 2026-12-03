@@ -84,7 +84,10 @@ def lines(ring: ktrace.Ring, threads: dict[int, tuple[int, str, str]], lo: int, 
             continue
         _, proc, name = threads.get(tid, (0, '?', ''))
         who = f'{proc} {name}' if name == RENDER else f'{proc} main'
-        parts.append(f'{who} {c.cpi:.2f} ({c.instructions / 1e6:.1f} M instructions, {c.samples} samples)')
+        if c.instructions == 0:
+            parts.append(f'{who} NO INSTRUCTIONS COUNTED over {c.cycles / 1e6:.1f} M cycles ({c.samples} samples)')
+        else:
+            parts.append(f'{who} {c.cpi:.2f} ({c.instructions / 1e6:.1f} M instructions, {c.samples} samples)')
     if not parts:
         return ['cycles per instruction: no thread sampled twice in the window']
     return ['cycles per instruction: ' + '; '.join(parts)]
