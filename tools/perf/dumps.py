@@ -18,12 +18,11 @@ import tempfile
 from collections import Counter
 from dataclasses import dataclass, field
 
-from tools.perf import ktrace, recfile, symbols
+from tools.perf import ktrace, recfile, ringclocks, ringframes, symbols
 from tools.perf.source import TICK_HZ
 
 BEFORE_S = 1.0  # what the summary looks back over from the trigger
 GPU_BEFORE_S = 0.2
-FRAME_BEFORE_S = 0.1
 DSC_SPAN = 0x200000000  # a shared cache's mapped size is well under 8 GiB
 IMAGE_SPAN = 256 << 20
 TOP = 8
@@ -432,23 +431,14 @@ def unnest_lines(ring: ktrace.Ring, n: Names, lo: int, hi: int) -> list[str]:
     return out
 
 
-def frame_points(ring: ktrace.Ring, lo: int, hi: int) -> str:
-    points = [
-        (e.ts, ktrace.FRAME_POINTS[e.id]) for e in ring.events if e.id in ktrace.FRAME_POINTS and lo <= e.ts <= hi
-    ]
-    if not points:
-        return 'frame points: none in the window'
-    return 'frame points (ms before the trigger): ' + ', '.join(
-        f'{name} {ms(ts - hi):+.1f}' for ts, name in points[-24:]
-    )
-
-
-def summary(
+def summary(  # noqa: PLR0913  the dump, its stackshot decoder and what names its addresses and frames
     ring_path: str,
     shot_path: str,
     kcdata_py: str | None,
     uuid_paths: dict[str, str],
     syms: symbols.Symbols | None = None,
+    *,
+    passes: dict[int, int] | None = None,
 ) -> list[str]:
     ring, n, dump = load(ring_path, shot_path, kcdata_py)
     base = os.path.basename(ring_path)
@@ -465,8 +455,9 @@ def summary(
     else:
         at, reason, tid, value = ktrace.trigger(ring.events) or (last, 'none', 0, 0)
     lo = max(first, at - int(BEFORE_S * TICK_HZ))
+    shown = f'{value >> 32} presents in a second, {value & 0xFFFFFFFF} of them slow' if 'pacing' in reason else value
     out = [
-        f'{base}: {reason}, thread {n.who(tid) if tid else "-"}, value {value}; ring '
+        f'{base}: {reason}, thread {n.who(tid) if tid else "-"}, value {shown}; ring '
         f'{ms(last - first) / 1000:.2f} s, {len(ring.events)} events, trigger at {ms(at - first) / 1000:.2f} s'
         + ('' if n.thread else '; no stackshot read (pass --kcdata, XNU tools/lldbmacros/kcdata.py)'),
     ]
@@ -491,5 +482,6 @@ def summary(
     out += ['  ' + line for line in sd_lines(ring, lo, at)]
     out += ['  ' + line for line in unnest_lines(ring, n, lo, at)]
     out += ['  ' + line for line in gpu(ring, n, at - int(GPU_BEFORE_S * TICK_HZ), at)]
-    out.append('  ' + frame_points(ring, at - int(FRAME_BEFORE_S * TICK_HZ), at))
+    out += ['  ' + line for line in ringframes.lines(ring, lo, last, at, passes)]
+    out += ['  ' + line for line in ringclocks.lines(ring, dump.head if dump else {}, lo, at)]
     return out
