@@ -28,8 +28,8 @@
 #include "SwitchQueue.h"
 
 constexpr unsigned kSwitchSdPickClasses = 4;
-constexpr uint64_t kSwitchSdStarveNs = 100000000;  // 100 ms
-constexpr uint64_t kSwitchSdShareNs = 50000000;    // 50 ms
+constexpr uint64_t kSwitchSdStarveNs = 100000000;      // 100 ms
+constexpr uint64_t kSwitchSdShareNs = 50000000;        // 50 ms
 constexpr uint64_t kSwitchSdReadOwedCapNs = 20000000;  // 20 ms
 // What the chain counts already allow a share's chain: a read of up to 128 KiB, or a write the card's cache takes.
 constexpr uint64_t kSwitchSdShareChainNs = 2000000;  // 2 ms
@@ -250,6 +250,7 @@ inline SwitchSdPicked<Request> switchSdPick(Request *head, const uint64_t awaite
 {
     Request *first = head;
     Request *prev = nullptr;
+    const Request *rankOf = head;  // whose rank `first` goes at: its own, or the request's it holds back
     unsigned firstRank = switchSdRank(head, awaitedBeforeNs, urgentBeforeNs);
     for (Request *before = head, *candidate = head->next; candidate && firstRank;
          before = candidate, candidate = candidate->next) {
@@ -262,13 +263,15 @@ inline SwitchSdPicked<Request> switchSdPick(Request *head, const uint64_t awaite
             first = go;
             prev = goPrev;
             firstRank = rank;
+            rankOf = candidate;
         }
     }
 
     // The writes a tier-0 synchronize waits for rank with the tier-0 reads and are older, so they go in a row. Slow,
     // that is 6 to 22 ms each with no read between them: they owe the reads their time like an aged write's share
     // (kSwitchSdOweEven), and a tier-0 read that is owed goes first.
-    const bool awaitedFirst = first->write && firstRank == 0u;
+    // A write at rank 0 on loan from a page-in that overlaps it is that page-in's way to the card: it goes at once.
+    const bool awaitedFirst = first->write && firstRank == 0u && rankOf->write;
     if (awaitedFirst && state->readOwedNs != 0) {
         const SwitchSdPicked<Request> read = switchSdPickRead(head);
         if (read.first) {

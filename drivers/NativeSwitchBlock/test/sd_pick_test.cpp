@@ -591,8 +591,9 @@ TEST(SdPick, ALowerTierStreamCostsTierZeroNoMoreThanBefore)
     struct {
         unsigned tier0;
         uint64_t baseTier0Us, baseUiUs;
-    } const loads[] = {{57, 2600, 2700}, {65, 3400, 3400}, {75, 5100, 4900},
+    } const loads[] = {{57, 2600, 2700}, {65, 3400, 3400},   {75, 5100, 4900},
                        {80, 7500, 7100}, {85, 11400, 10800}, {90, 41400, 33700}};
+
     constexpr uint64_t kSlackUs = 100;  // the base figures were read to a tenth of a millisecond
     for (const auto &load : loads) {
         const Result over = runStreams(load.tier0, 49);
@@ -723,6 +724,21 @@ TEST(SdPick, AnOwedTierZeroReadGoesBetweenAwaitedWrites)
     q[2].next = nullptr;
     EXPECT_EQ(switchSdPick(q.data(), kSyncAfterAll, kMs, &state).first, &q[0]);
     EXPECT_EQ(state.readOwedNs, 0u);
+}
+
+// A write may also hold rank 0 on loan from a tier-0 page-in that overlaps it and cannot pass it. That one is the
+// page-in's way to the card, not a barrier's write: it goes at once whatever the reads are owed, and owes nothing.
+TEST(SdPick, AWriteLentItsRankByAPageInIsNotABarriersWrite)
+{
+    std::vector<Request> q(3);
+    q[0] = {&q[1], 100, 8, 3, true, false, 0, 0, false, 0};
+    q[1] = {&q[2], 100, 8, 0, false, false, 0, 1, false, 0};
+    q[2] = {nullptr, 700, 8, 0, false, false, 0, 2, false, 0};
+    SwitchSdPickState state = {};
+    state.readOwedNs = 4 * kMs;
+    const SwitchSdPicked<Request> picked = switchSdPick(q.data(), kNoSync, kMs, &state);
+    EXPECT_EQ(picked.first, &q[0]);
+    EXPECT_EQ(picked.owes, 0u);
 }
 
 // An aged write's share and the starved head's turn come due together after every read, and the one that went last
