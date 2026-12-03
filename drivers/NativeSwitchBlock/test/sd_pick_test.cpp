@@ -485,10 +485,11 @@ std::vector<Arrival> flusherUnderPageIns()
     for (int i = 0; i < 160; ++i)
         load.push_back({static_cast<uint64_t>(i) * 5 * kMs, 198000000 + static_cast<uint64_t>(i) * 24, 8, 0, true});
     for (int i = 0; i < 800; ++i)
-        load.push_back({static_cast<uint64_t>(i) * 2500 * kUs, 30000000 + static_cast<uint64_t>(i) * 977, 32, 0, false});
+        load.push_back(
+            {static_cast<uint64_t>(i) * 2500 * kUs, 30000000 + static_cast<uint64_t>(i) * 977, 32, 0, false});
     for (int i = 0; i < 60; ++i)
-        load.push_back({kMs + static_cast<uint64_t>(i) * 10 * kUs, 90000000 + static_cast<uint64_t>(i) * 4099, 32, 2,
-                        false});
+        load.push_back(
+            {kMs + static_cast<uint64_t>(i) * 10 * kUs, 90000000 + static_cast<uint64_t>(i) * 4099, 32, 2, false});
     return load;
 }
 
@@ -512,10 +513,11 @@ Result runSlow(const std::vector<Arrival> &load, int faults)
 TEST(SdPick, SlowWritesAreSharedByCardTimeNotByChains)
 {
     const Result after = runSlow(flusherUnderPageIns(), 10);
-    std::printf("slow writes under page-ins: UI 10 faults %.1f ms, worst UI request %.1f ms, worst tier-0 read %.1f ms, "
-                "worst tier-2 read %.1f ms, worst write %.1f ms\n",
-                after.uiTotalNs / 1e6, after.uiWorstNs / 1e6, after.worstReadByClass[0] / 1e6,
-                after.worstReadByClass[2] / 1e6, after.worstWriteNs / 1e6);
+    std::printf(
+        "slow writes under page-ins: UI 10 faults %.1f ms, worst UI request %.1f ms, worst tier-0 read %.1f ms, "
+        "worst tier-2 read %.1f ms, worst write %.1f ms\n",
+        after.uiTotalNs / 1e6, after.uiWorstNs / 1e6, after.worstReadByClass[0] / 1e6, after.worstReadByClass[2] / 1e6,
+        after.worstWriteNs / 1e6);
     EXPECT_LT(after.uiWorstNs, 45 * kMs);
     EXPECT_LT(after.worstReadByClass[0], 60 * kMs);
     EXPECT_LT(after.worstWriteNs, 1500 * kMs);
@@ -539,8 +541,8 @@ TEST(SdPick, AStarvedBacklogDrainsUnderATierZeroFlood)
     for (int i = 0; i < 4000; ++i)
         load.push_back({static_cast<uint64_t>(i) * 850 * kUs, 30000000 + static_cast<uint64_t>(i) * 977, 32, 0, false});
     for (int i = 0; i < 200; ++i)
-        load.push_back({kMs + static_cast<uint64_t>(i) * 10 * kUs, 90000000 + static_cast<uint64_t>(i) * 4099, 32, 2,
-                        false});
+        load.push_back(
+            {kMs + static_cast<uint64_t>(i) * 10 * kUs, 90000000 + static_cast<uint64_t>(i) * 4099, 32, 2, false});
     const Result after = run(Rule::kNew, load, false, 0);
     std::printf("tier-0 flood over 200 tier-2 reads: worst tier-2 read %.1f ms, worst tier-0 read %.1f ms\n",
                 after.worstReadByClass[2] / 1e6, after.worstReadByClass[0] / 1e6);

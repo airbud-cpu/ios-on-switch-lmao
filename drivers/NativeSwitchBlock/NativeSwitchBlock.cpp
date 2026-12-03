@@ -61,6 +61,7 @@
 #include "SwitchQueue.h"
 #include "SwitchSdPick.h"
 #include "SwitchSdPool.h"
+#include "SwitchSdReadAhead.h"
 #include "SwitchSdRoot.h"
 #include "SwitchSdVolume.h"
 #include "SwitchSdWindow.h"
@@ -465,6 +466,7 @@ struct Stats {
     uint64_t trimErases, trimSectors, trimNs;
     // Volatile write cache flushes (doSynchronize / suspend / shutdown).
     uint64_t cacheFlushes, cacheFlushNs;
+    uint64_t aheadFills, aheadHits;
     // Primary-IRQ fast-issued ADMA2 commands (SwitchSdPipeline.h).
     uint64_t fastIssued;
 #if SWITCH_STATS_IO
@@ -697,6 +699,16 @@ class NativeSwitchBlock : public IOService {
     // contiguous below 4 GiB, never read or written by the CPU after setup).
     switch_dma_buffer sinkMemory = {};
     uint64_t sinkPA = 0;
+    // SwitchSdReadAhead.h, under queueLock. aheadJob is the read the one fill in flight was made from.
+    switch_dma_buffer aheadMemory = {};
+    SwitchSdReadAhead ahead;
+
+    struct {
+        IOMemoryDescriptor *buffer;
+        IOStorageCompletion completion;
+        uint32_t sectors;
+    } aheadJob = {};
+
     bool gapsOn = false;
     // The interrupt status the last controlCommand() ended with, for the discard and erase refusal lines.
     uint32_t cardLastIrq = 0;
@@ -840,6 +852,7 @@ class NativeSwitchBlock : public IOService {
     Request *pickLocked(uint32_t *sectors, uint32_t *count, uint8_t *owes, const SwitchLbaRange *inFlight = nullptr,
                         unsigned inFlightCount = 0);
     Request *pickReadLocked(uint32_t *sectors, uint32_t *count);
+    static void aheadFilled(void *target, void *parameter, IOReturn status, UInt64 actualByteCount);
     void takenLocked(Request *first, uint32_t count, uint64_t pickNs);
     void finishFlushWaitersLocked(IOReturn result);
     void logFlushFailure(const SwitchSdFlush &flush);
@@ -960,6 +973,8 @@ public:
     bool setup();
     int transfer(uint64_t lba, uint32_t sectors, bool write, uint8_t *bytes, const SwitchSdWindow *window = nullptr);
     IOReturn submit(const Request &);
+    bool readFilesAhead(IOMemoryDescriptor *buffer, uint64_t lba, uint32_t sectors, uint8_t klass,
+                        const IOStorageCompletion &completion);
     IOReturn unmap(const IOBlockStorageDeviceExtent *extents, uint32_t count, uint64_t blocks);
     void promote(const SwitchSdWindow *window, const IOBlockStorageDeviceExtent *extents, uint32_t count, uint8_t klass,
                  bool cryptex);
@@ -1122,6 +1137,9 @@ IOReturn NativeSwitchBlockDevice::doAsyncReadWrite(IOMemoryDescriptor *buffer, U
     if (replay)
         switchSdAdd(&gIo.chosen, 1);
 #endif
+    if (shared && direction == kIODirectionIn &&
+        owner->readFilesAhead(buffer, window->first + block, static_cast<uint32_t>(count), klass, *completion))
+        return kIOReturnSuccess;
     const bool fua =
         direction == kIODirectionOut && attributes && (attributes->options & kIOStorageOptionForceUnitAccess) != 0;
     const Request spec = {nullptr,
@@ -1144,6 +1162,76 @@ IOReturn NativeSwitchBlockDevice::doAsyncReadWrite(IOMemoryDescriptor *buffer, U
         return status;
     }
     return kIOReturnSuccess;
+}
+
+// A small read of the files partition, answered from the read-ahead buffer or queued as the buffer's next fill
+// (SwitchSdReadAhead.h). False: the caller queues it as it is. The copy runs under queueLock, which is what keeps a new
+// fill from starting over the bytes being copied; the completion runs outside it, since it may send the next read.
+bool NativeSwitchBlock::readFilesAhead(IOMemoryDescriptor *buffer, uint64_t lba, uint32_t sectors, uint8_t klass,
+                                       const IOStorageCompletion &completion)
+{
+    if (!aheadMemory.va || sectors > kSwitchSdAheadMaxRead)
+        return false;
+    IOLockLock(queueLock);
+    if (shutdownDone || !filesPresent()) {
+        IOLockUnlock(queueLock);
+        return false;
+    }
+    const uint64_t writes = filesWrites.submitted;
+    if (ahead.holds(lba, sectors, writes)) {
+        const bool copied = stage(buffer, 0, aheadMemory.va + (lba - ahead.lba) * kSector, sectors * kSector, true);
+        (void)ahead.note(lba, sectors, filesWindow.first + filesWindow.count);
+#if SWITCH_SD_STATS
+        ++stats.aheadHits;
+#endif
+        IOLockUnlock(queueLock);
+        if (completion.action)
+            completion.action(completion.target, completion.parameter, copied ? kIOReturnSuccess : kIOReturnIOError,
+                              copied ? sectors * kSector : 0);
+        return true;
+    }
+    const uint32_t fill = ahead.note(lba, sectors, filesWindow.first + filesWindow.count);
+    if (!fill) {
+        IOLockUnlock(queueLock);
+        return false;
+    }
+    ahead.began(lba, fill, writes);
+    aheadJob = {buffer, completion, sectors};
+#if SWITCH_SD_STATS
+    ++stats.aheadFills;
+#endif
+    IOLockUnlock(queueLock);
+    buffer->retain();
+    aheadMemory.memory->retain();
+    const IOStorageCompletion filled = {this, &NativeSwitchBlock::aheadFilled, nullptr};
+    const Request spec = {
+        nullptr, aheadMemory.memory, lba, fill, klass, false, false, false, true, false, false, filled, 0};
+    if (submit(spec) == kIOReturnSuccess)
+        return true;
+    aheadMemory.memory->release();
+    buffer->release();
+    IOLockLock(queueLock);
+    ahead.ended(false, filesWrites.submitted);
+    IOLockUnlock(queueLock);
+    return false;
+}
+
+// The fill's completion (the worker thread, or whoever drains the queue at shutdown): the read it was made from gets
+// its bytes before the buffer may answer anyone else.
+void NativeSwitchBlock::aheadFilled(void *target, void *, IOReturn status, UInt64)
+{
+    auto *const self = static_cast<NativeSwitchBlock *>(target);
+    const auto job = self->aheadJob;
+    const bool copied =
+        status == kIOReturnSuccess && stage(job.buffer, 0, self->aheadMemory.va, job.sectors * kSector, true);
+    IOLockLock(self->queueLock);
+    self->ahead.ended(status == kIOReturnSuccess, self->filesWrites.submitted);
+    IOLockUnlock(self->queueLock);
+    job.buffer->release();
+    if (job.completion.action)
+        job.completion.action(job.completion.target, job.completion.parameter,
+                              copied ? kIOReturnSuccess : (status != kIOReturnSuccess ? status : kIOReturnIOError),
+                              copied ? job.sectors * kSector : 0);
 }
 
 namespace {
@@ -3792,6 +3880,10 @@ void NativeSwitchBlock::logThroughput()
         snprintf(extras + at, sizeof(extras) - at, " trim %llu/%lluM/%llums due %llu", stats.trimErases,
                  stats.trimSectors >> 11, stats.trimNs / 1000000, trimPending);
     }
+    if (stats.aheadFills) {
+        const size_t at = strlen(extras);
+        snprintf(extras + at, sizeof(extras) - at, " ahead %llu/%llu", stats.aheadFills, stats.aheadHits);
+    }
     if (writeCacheEnabled() || stats.cacheFlushes) {
         const size_t at = strlen(extras);
         snprintf(extras + at, sizeof(extras) - at, " cache %s %llu/%llums", writeCacheEnabled() ? "on" : "off",
@@ -5096,6 +5188,8 @@ void NativeSwitchBlock::releaseResources()
         trim = {};
     }
     freeAdma();
+    switch_dma_free(&aheadMemory);
+    ahead = {};
     switch_dma_free(&sinkMemory);
     sinkPA = 0;
     gapsOn = false;
@@ -5309,6 +5403,8 @@ void NativeSwitchBlock::resume()
         (void)enableCache(true);
     IOLockLock(queueLock);
     suspended = false;
+    // The card lost power: what the buffer holds is from before it.
+    ahead.valid = false;
     if (workerSleeping)
         IOLockWakeup(queueLock, &head, false);
     IOLockUnlock(queueLock);
@@ -5475,6 +5571,10 @@ bool NativeSwitchBlock::setup()
             }
         }
         gapsOn = sinkPA != 0;
+        if (!switch_dma_alloc(&aheadMemory, static_cast<size_t>(kSwitchSdAheadSectors) * kSector,
+                              0x00000000ffffffffULL & ~(kAdmaPage - 1)) ||
+            (aheadMemory.pa & (kAdmaPage - 1)) || !cacheableRam(aheadMemory.pa))
+            switch_dma_free(&aheadMemory);
         IOLog("SwitchSD: ADMA2 on: commands up to %u KiB read, %u KiB write, every page below %llu GiB straight to the "
               "card%s; multi-block commands framed by %s; gap reads %s\n",
               maxSectors * kSector / 1024, maxWriteSectors * kSector / 1024, kAdmaDmaLimit >> 30,

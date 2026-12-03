@@ -367,8 +367,8 @@ inline SwitchSdPicked<Request> switchSdPick(Request *head, const uint64_t awaite
     const bool headDue =
         state->lowerDueNs == 0 || (state->passes > 0 && now >= state->lowerDueNs) || state->passes >= headEvery;
     const bool readTurnBlocksHead = !first->write && state->turn != SwitchSdPickTurn::kOpen;
-    const bool takeHead = first != head && !readTurnBlocksHead && headWaited >= kSwitchSdStarveNs && headDue &&
-                          !(owed && head->write);
+    const bool takeHead =
+        first != head && !readTurnBlocksHead && headWaited >= kSwitchSdStarveNs && headDue && !(owed && head->write);
 
     // With both due the one that went last waits: an aged write's share must not keep the starved head out, nor the
     // head's turn the write.

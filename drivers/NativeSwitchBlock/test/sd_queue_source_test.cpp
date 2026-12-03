@@ -238,3 +238,27 @@ TEST(SdQueueSource, TheFilesPartitionQueuesBelowTierZero)
     EXPECT_THAT(io, HasSubstr("switchSdFilesClass("));
     EXPECT_LT(Index(io, "switchSdFilesClass("), Index(io, "owner->submit(spec)"));
 }
+
+// SwitchSdReadAhead.h in the driver: only the files partition's reads, the buffer's bytes copied under the queue's lock
+// (a fill cannot start over them), completions outside it, and the buffer judged against the write count read under the
+// same lock.
+TEST(SdQueueSource, TheFilesPartitionReadsAhead)
+{
+    const std::string io = body("IOReturn NativeSwitchBlockDevice::doAsyncReadWrite(");
+    EXPECT_TRUE(Search(io, R"(if \(shared && direction == kIODirectionIn &&\s*owner->readFilesAhead\()"));
+    EXPECT_LT(Index(io, "owner->readFilesAhead("), Index(io, "buffer->retain();"));
+
+    const std::string ahead = body("bool NativeSwitchBlock::readFilesAhead(");
+    EXPECT_THAT(ahead, HasSubstr("const uint64_t writes = filesWrites.submitted;"));
+    EXPECT_LT(Index(ahead, "IOLockLock(queueLock);"), Index(ahead, "ahead.holds(lba, sectors, writes)"));
+    EXPECT_LT(Index(ahead, "stage(buffer, 0, aheadMemory.va"),
+              Index(ahead, "IOLockUnlock(queueLock);\n        if (completion.action)"));
+    EXPECT_LT(Index(ahead, "ahead.began(lba, fill, writes);"), Index(ahead, "submit(spec)"));
+    EXPECT_THAT(ahead, HasSubstr("ahead.ended(false, filesWrites.submitted);"));
+
+    const std::string filled = body("void NativeSwitchBlock::aheadFilled(");
+    EXPECT_LT(Index(filled, "stage(job.buffer, 0, self->aheadMemory.va"), Index(filled, "self->ahead.ended("));
+    EXPECT_LT(Index(filled, "IOLockUnlock(self->queueLock);"), Index(filled, "job.completion.action("));
+
+    EXPECT_THAT(body("void NativeSwitchBlock::resume("), HasSubstr("ahead.valid = false;"));
+}

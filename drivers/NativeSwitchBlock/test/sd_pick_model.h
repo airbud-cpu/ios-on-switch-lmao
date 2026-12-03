@@ -107,9 +107,9 @@ struct Result {
     uint64_t lowerWorstNs = 0;  // one request of the background, queued to done
     uint64_t worstByClass[4] = {};
     uint64_t worstReadByClass[4] = {};  // background reads only
-    uint64_t worstWriteNs = 0;  // one write, queued to done
-    uint64_t replayWorstNs = 0;  // one boot replay read, queued to done
-    uint64_t syncWorstNs = 0;    // one synchronize barrier, began to completed
+    uint64_t worstWriteNs = 0;          // one write, queued to done
+    uint64_t replayWorstNs = 0;         // one boot replay read, queued to done
+    uint64_t syncWorstNs = 0;           // one synchronize barrier, began to completed
     uint64_t endNs = 0;
     size_t maxDepth = 0;
     bool ordered = true;      // no read started while an older overlapping write was still queued, and the reverse
