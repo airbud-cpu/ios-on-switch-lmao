@@ -6,6 +6,7 @@
 // rows wait for the worker before the commit, so what they report is the code's and not the host's speed; paced rows
 // record a pass every 120 us as Core Animation does and are printed only. The table goes to glass_frame.txt.
 #include "glass_frame.h"
+#include "kernel_event_signals.h"
 #include "../TegraGM20BMetalInternal.h"
 #include "../frame_cpu_counts.h"
 
@@ -39,13 +40,17 @@ constexpr int kFrames = 8, kWarm = 3;
 constexpr auto kPace = std::chrono::microseconds(120);
 
 std::atomic<pthread_t> gCommitter{nullptr};
-std::atomic<uint64_t> gCommitterCalls{0}, gOtherCalls{0};
+std::atomic<uint64_t> gCommitterCalls{0}, gOtherCalls{0}, gEventCalls{0};
 
 // kernel_model::arriving: the promise and job calls into the kernel, by whether the committing thread made them. A
 // call of any other method (memory, a channel) is a one-off no frame owes. What the model's kernel cannot see is not
 // counted either: an event's signaledValue is IOSurface's own, so the wait rows' counts are a lower bound for the device.
+// An event's import and its word are counted apart, on any thread: the worker makes them as it crosses an event ahead,
+// once for an event and not again in a steady frame.
 int countCall(uint32_t method, const void *)
 {
+    if (method == TegraGM20BMethodEventImport || method == TegraGM20BMethodEventWord)
+        gEventCalls.fetch_add(1, std::memory_order_relaxed);
     if (method != TegraGM20BMethodSubmitJob && method != TegraGM20BMethodWriterPromise)
         return KERN_SUCCESS;
     (pthread_equal(pthread_self(), gCommitter.load(std::memory_order_relaxed)) ? gCommitterCalls : gOtherCalls)
@@ -68,6 +73,7 @@ struct Frame {
     int early = -1;  // gm20b::EarlyOutcome its queue head's try came out as
     size_t jobsRecording = 0, jobs = 0, promises = 0;
     uint64_t committerCalls = 0, otherCalls = 0;
+    uint64_t eventCalls = 0;     // event imports and event words, from its first encoder to its completion
     uint64_t sleeps = 0;         // times that call slept for another thread
     bool handlerInside = false;  // its scheduled handler ran on the committing thread, inside that call
     // commitAndWaitUntilSubmitted, as backboardd's render thread calls it: its duration and its time on a core
@@ -125,6 +131,7 @@ Frame frame(id<MTLCommandQueue> queue, glass_frame::Scene &scene, const Features
         early0[k] = counts.early[k];
     Frame f;
     const size_t jobs0 = jobCount();
+    const uint64_t events0 = gEventCalls;
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     [cb enqueue];
     [cb addCompletedHandler:^(id<MTLCommandBuffer>){
@@ -154,7 +161,10 @@ Frame frame(id<MTLCommandQueue> queue, glass_frame::Scene &scene, const Features
     f.committerCalls = gCommitterCalls - mine0;
     [cb waitUntilCompleted];
     EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted) << cb.error.description.UTF8String;
+    if (features.signal)
+        EXPECT_EQ(scene.signalled.signaledValue, scene.signals) << "frame " << number << "'s signal was not delivered";
     f.otherCalls = gOtherCalls - other0;
+    f.eventCalls = gEventCalls - events0;
     f.jobsRecording = jobs1 - jobs0;
     f.jobs = jobCount() - jobs1;
     f.promises = promiseMakes() - promises0;
@@ -195,11 +205,12 @@ std::string line(const char *name, bool settled, const std::vector<Frame> &made)
     char out[640];
     snprintf(out, sizeof out,
              "%-10s %-7s encoders %3d ahead %3d stopped %-8s veto %-8s given back %-8s early %-7s jobs %zu (+%zu "
-             "recording) promises %zu calls %llu committing %llu worker; commitAndWaitUntilSubmitted %.0f us, %.0f "
-             "on a core (least %.0f; %llu sleeps), scheduled handler %s\n",
+             "recording) promises %zu calls %llu committing %llu worker %llu event; commitAndWaitUntilSubmitted %.0f "
+             "us, %.0f on a core (least %.0f; %llu sleeps), scheduled handler %s\n",
              name, settled ? "settled" : "paced", f.encoders, f.ahead, vetoNames(f.stopped).c_str(),
              vetoNames(f.veto).c_str(), vetoNames(f.givenBack).c_str(), f.early < 0 ? "none" : kEarly[f.early], f.jobs,
              f.jobsRecording, f.promises, (unsigned long long)f.committerCalls, (unsigned long long)f.otherCalls,
+             (unsigned long long)f.eventCalls,
              median(commit), median(onCore), *std::min_element(onCore.begin(), onCore.end()),
              (unsigned long long)f.sleeps, f.handlerInside ? "in the call" : "on another thread");
     return out;
@@ -232,6 +243,7 @@ void expectWhole(const Frame &f, const std::string &text)
     EXPECT_EQ(f.promises, 1u) << text;
     EXPECT_EQ(f.committerCalls, 0u) << "the committing thread calls the kernel: " << text;
     EXPECT_EQ(f.otherCalls, f.jobs + 1) << "the worker's promise and jobs: " << text;
+    EXPECT_EQ(f.eventCalls, 0u) << "an event import or event word call in a steady frame: " << text;
 }
 
 uint64_t draws()
@@ -241,8 +253,10 @@ uint64_t draws()
 
 void withKernelEvents(bool on = true)
 {
+    if (on)
+        return kernel_event_signals::on();
     std::lock_guard<std::mutex> l(kernel_model::callLock);
-    kernel_model::model.kernelEvents = on;
+    kernel_model::model.kernelEvents = false;
 }
 
 TEST(GM20BFacadeGlassFrame, WhatAControlCenterShapedFrameMeets)
@@ -269,6 +283,9 @@ TEST(GM20BFacadeGlassFrame, WhatAControlCenterShapedFrameMeets)
     const size_t n = metal_frame_rates(rates, sizeof rates);
     printf("%.*s\n", int(n), rates);
     kernel_model::arriving.store(nullptr);
+    // the rows with an event made these calls in their first frames: zero in a steady frame is a count that counts
+    EXPECT_GT(gEventCalls.load(), 0u) << "no event import or event word call was seen at all";
+    printf("event imports and event words over every row's frames: %llu\n", (unsigned long long)gEventCalls.load());
 }
 
 // A wait for a value its event does not hold yet stops the encode ahead and holds what follows it: nothing after it is

@@ -5607,6 +5607,7 @@ facade_test(
     srcs = [
         "facade_glass_frame_test.cpp",
         "glass_frame.h",
+        "kernel_event_signals.h",
         "scale_frames.h",
     ],
     copts = tsan,
@@ -5625,6 +5626,20 @@ facade_test(
         ["-fsanitize=thread"],
     ),
 ]]
+
+# Runs of shared events the submit worker encodes ahead across, on a kernel whose jobs deliver their signals
+# (kernel_event_signals.h): each crossed run completes with its draws once and its signal's value seen
+facade_test(
+    name = "facade_events_ahead_test",
+    size = "medium",
+    srcs = [
+        "facade_events_ahead_test.cpp",
+        "glass_frame.h",
+        "kernel_event_signals.h",
+        "scale_frames.h",
+    ],
+    plugin = "_host",
+)
 
 # Core Animation's catch-all state named by its label and its draws counted in the rates line (ca_catch_all.h)
 facade_test(
@@ -6733,6 +6748,7 @@ facade_test(
     srcs = [
         "facade_blit_engines.h",
         "facade_ended_encoder_test.cpp",
+        "kernel_event_signals.h",
         "scale_frames.h",
         "//drivers/TegraGM20B/test:gm20b_ce_model.h",
         "//drivers/TegraGM20B/test:gm20b_gpu_memory.h",

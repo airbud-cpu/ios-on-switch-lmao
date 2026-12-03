@@ -351,7 +351,7 @@ bool gm20bBindTexture(__unsafe_unretained SwitchMetalRenderEncoder *e, int stage
     if (x && (x->_raw.sampled || gm20b::xrPlanesPooled(x->_raw) || x->_raw.texelRows)) {
         if (!__atomic_load_n(&x->_shadowCurrent, __ATOMIC_ACQUIRE))
             gm20bPipelineStop(cb, VetoShadows);
-        cb->_sampledShadows = true;
+        cb->_sampledShadows.raise();
         cb->_directIneligible = true;
     }
     // Two-plane RGB10A8_2P_XR10 textures sample their plane headers directly; TegraGM20BMetalCubic.mm records
@@ -360,7 +360,7 @@ bool gm20bBindTexture(__unsafe_unretained SwitchMetalRenderEncoder *e, int stage
         __unsafe_unretained SwitchMetalTexture *holder = gm20bStandInHolder(x);
         if (!__atomic_load_n(&holder->_standInCurrent, __ATOMIC_ACQUIRE))
             gm20bPipelineStop(cb, VetoShadows);
-        cb->_standIns = true;
+        cb->_standIns.raise();
         cb->_directIneligible = true;
     }
     if (x && (x->_raw.nativePlane != ~0u || x->_raw.xrPlanes || x->_raw.converted() || x->_raw.rotation ||
@@ -465,7 +465,7 @@ bool gm20bBindSampler(__unsafe_unretained SwitchMetalRenderEncoder *e, int stage
         return false;
     }
     if (r && r->_raw.desc.border) {
-        cb->_borderSamplers = true;
+        cb->_borderSamplers.raise();
         cb->_directIneligible = true;
     }
     if (r && r->_raw.desc.cubic)
