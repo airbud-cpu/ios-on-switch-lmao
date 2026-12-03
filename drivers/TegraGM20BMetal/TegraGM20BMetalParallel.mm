@@ -47,7 +47,8 @@ static void splice(SwitchMetalCommandBuffer *cb, SwitchMetalSubRecorder *s)
         gm20bUseResidencySet(cb, set);
     const size_t chunkBase = cb->_bytes.chunks.size(), passBase = cb->_passes.size(), shadowBase = cb->_shadow.size();
     cb->_shadow.append(s->_shadow.ownData(), s->_shadow.ownData() + s->_shadow.size());
-    cb->_borderSamplers |= s->_borderSamplers;
+    if (s->_borderSamplers)
+        cb->_borderSamplers = true;
     if (!s->_bytes.chunks.empty()) {
         cb->_bytes.chunks.append(s->_bytes.chunks.ownData(), s->_bytes.chunks.ownData() + s->_bytes.chunks.size());
         cb->_bytes.at = cb->_bytes.chunks.size();  // a later setBytes takes a chunk of its own: these are full

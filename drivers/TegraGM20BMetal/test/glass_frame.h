@@ -26,12 +26,15 @@ struct Features {
     bool xrWritten = false;  // a pass samples an extended-range texture a blit of the frame wrote
     bool signal = false;     // a shared event signalled between two elements
     bool wait = false;       // a wait between two elements for a shared event value reached before the frame
+    bool waitFirst = false;  // such a wait before the frame's first encoder
+    bool waitEach = false;   // and one before every element
+    bool border = false;     // a pass samples through a sampler of an opaque border
 };
 
 struct Opened {
     id<MTLDevice> device;
     id<MTLRenderPipelineState> state;
-    id<MTLSamplerState> sampler;
+    id<MTLSamplerState> sampler, bordered;
 };
 
 // The process's render server device over a pack whose state samples fragment texture 0 and that holds BGR10_XR's
@@ -53,7 +56,11 @@ inline const Opened &opened()
         id<MTLRenderPipelineState> state =
             [device newRenderPipelineStateWithDescriptor:harness::descriptor(library, MTLPixelFormatBGRA8Unorm)
                                                    error:&error];
-        return Opened{device, state, [device newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]]};
+        MTLSamplerDescriptor *border = [MTLSamplerDescriptor new];
+        border.sAddressMode = border.tAddressMode = MTLSamplerAddressModeClampToBorderColor;
+        border.borderColor = MTLSamplerBorderColorOpaqueWhite;
+        return Opened{device, state, [device newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]],
+                      [device newSamplerStateWithDescriptor:border]};
     }();
     return made;
 }
@@ -77,7 +84,7 @@ struct Scene {
     id<MTLTexture> mipped, xr, xrSource, xrCopy;
     id<MTLHeap> heap;
     id<MTLSharedEvent> signalled, waited;
-    uint64_t signals = 0;
+    uint64_t signals = 0, waits = 0;
 };
 
 inline uint32_t levelSide(uint32_t side, int level)
@@ -122,10 +129,10 @@ inline Scene scene()
     return s;
 }
 
-// One pass into `target` (cleared, or loaded) of `draws` quads sampling `source` (nil: none), each by setBytes under a
-// scissor of its own, as Core Animation records them
+// One pass into `target` (cleared, or loaded) of `draws` quads sampling `source` (nil: none) through `sampler` (nil:
+// the plain one), each by setBytes under a scissor of its own, as Core Animation records them
 inline void pass(id<MTLCommandBuffer> cb, id<MTLTexture> target, bool clear, id<MTLTexture> source, int draws,
-                 uint32_t frame)
+                 uint32_t frame, id<MTLSamplerState> sampler = nil)
 {
     MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
     d.colorAttachments[0].texture = target;
@@ -135,7 +142,7 @@ inline void pass(id<MTLCommandBuffer> cb, id<MTLTexture> target, bool clear, id<
     [e setRenderPipelineState:opened().state];
     if (source) {
         [e setFragmentTexture:source atIndex:0];
-        [e setFragmentSamplerState:opened().sampler atIndex:0];
+        [e setFragmentSamplerState:sampler ?: opened().sampler atIndex:0];
     }
     for (int i = 0; i < draws; i++) {
         const float x = float((i * 37 + frame) % 97) / 97.0f - 0.5f, y = float(i * 13 % 89) / 89.0f;
@@ -161,11 +168,15 @@ inline void midway(id<MTLCommandBuffer> cb, Scene &s, const Features &features, 
     if (features.signal)
         [cb encodeSignalEvent:s.signalled value:++s.signals];
     if (features.wait) {
-        s.waited.signaledValue = frame + 1;
-        [cb encodeWaitForEvent:s.waited value:frame + 1];
+        s.waited.signaledValue = ++s.waits;
+        [cb encodeWaitForEvent:s.waited value:s.waits];
     }
     if (features.xr) {
         pass(cb, dest, false, s.xr, 1, frame);
+        ended();
+    }
+    if (features.border) {
+        pass(cb, dest, false, s.levels[0], 1, frame, opened().bordered);
         ended();
     }
     if (features.xrWritten) {
@@ -179,7 +190,7 @@ inline void midway(id<MTLCommandBuffer> cb, Scene &s, const Features &features, 
 }
 
 // Frame `frame` of `features` recorded on `cb`; `paced` runs after each encoder ends. Its encoders: two of the scene,
-// seven an element, one for each of mips and xr, two for xrWritten, then two over the scene and the framebuffer's.
+// seven an element, one for each of mips, xr and border, two for xrWritten, then two over the scene and the framebuffer's.
 // What a feature adds beside the elements comes halfway through them, so what it stops shows in the count.
 inline void record(id<MTLCommandBuffer> cb, Scene &s, const Features &features, uint32_t frame, void (^paced)(void))
 {
@@ -189,6 +200,12 @@ inline void record(id<MTLCommandBuffer> cb, Scene &s, const Features &features, 
         if (paced)
             paced();
     };
+    const auto reachedWait = [&] {
+        s.waited.signaledValue = ++s.waits;
+        [cb encodeWaitForEvent:s.waited value:s.waits];
+    };
+    if (features.waitFirst)
+        reachedWait();
     pass(cb, dest, true, nil, 4, frame);
     ended();
     pass(cb, dest, false, nil, 4, frame);
@@ -196,6 +213,8 @@ inline void record(id<MTLCommandBuffer> cb, Scene &s, const Features &features, 
     for (int element = 0; element < kElements; element++) {
         if (element == kElements / 2)
             midway(cb, s, features, dest, frame, paced);
+        if (features.waitEach)
+            reachedWait();
         std::vector<id<MTLTexture>> levels = s.levels;
         if (features.heap)
             for (int level = 0; level <= kLevels; level++)

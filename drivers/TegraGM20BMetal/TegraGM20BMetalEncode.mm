@@ -532,6 +532,18 @@ bool SwitchMetalRangeEncode::borderHeaders(size_t from, size_t to)
     return true;
 }
 
+// An event between two encoders the range goes on across: a wait for a value its event holds, or a signal released into
+// its event's word where it stands. From the commit on the range holds no other (gm20bFoldReachedWaits, inlineSignals);
+// ahead of it the worker judges the run of events the event stands in as the commit's turn will
+// (gm20bEventsCrossAhead), and a range the commit ends before where the worker reached is given back
+// (gm20bPipelineTake). Ahead, the commit's list of inlined signals is the committing thread's.
+bool SwitchMetalRangeEncode::crossesEvent(size_t at, Op op) const
+{
+    if (ahead_)
+        return gm20bEventsCrossAhead(cb_, at, ended_);
+    return op == OpWaitEvent || isInlineSignal(cb_, at);
+}
+
 // What an encode ahead cannot take from [from, until): work it is not built for, or what only the commit makes final;
 // `stopAt`: the first command of the encoder it is in, or the command itself between encoders (an event)
 uint32_t SwitchMetalRangeEncode::ineligible(size_t from, size_t until, size_t &stopAt)
@@ -547,9 +559,13 @@ uint32_t SwitchMetalRangeEncode::ineligible(size_t from, size_t until, size_t &s
             inside = true;
         }
         stopAt = inside ? begin : at;
-        if (op == OpSignalEvent || op == OpWaitEvent || op == OpExecuteCommands || op == OpDrawPatches ||
-            op == OpDrawPatchesIndirect || op == OpPredicate || op == OpExecuteKernels || op == OpResetCommands ||
-            op == OpCopyCommands)
+        if (op == OpSignalEvent || op == OpWaitEvent) {
+            if (!crossesEvent(at, op))
+                return VetoOps;
+            continue;
+        }
+        if (op == OpExecuteCommands || op == OpDrawPatches || op == OpDrawPatchesIndirect || op == OpPredicate ||
+            op == OpExecuteKernels || op == OpResetCommands || op == OpCopyCommands)
             return VetoOps;
         if (op == OpDispatch) {
             const auto &dispatch = plan.dispatch(at);
@@ -715,7 +731,7 @@ bool SwitchMetalRangeEncode::resume(size_t to, const char **why)
     why_ = why;
     to_ = to;
     ahead_ = false;
-    sampledShadows_ = cb_->_sampledShadows;
+    sampledShadows_ = bool(cb_->_sampledShadows);
     standIns_ = cb_->_standIns || !cb_->_xrStandIns.empty();
     if (!producersOrdered())
         return false;
@@ -882,7 +898,7 @@ SwitchMetalEncoded encodeRaw(SwitchMetalCommandBuffer *cb, size_t from, size_t t
     SwitchMetalRangeEncode &encode = gm20bRangeEncode();
     // what was encoded ahead of the commit goes on: the rest of the range, then the seal; one that stopped submitted
     // nothing, and the range is encoded whole
-    if (gm20bPipelineTake(cb, from)) {
+    if (gm20bPipelineTake(cb, from, to)) {
         const bool encoded = encode.resume(to, why) && encode.step(to) && encode.seal(to);
         const uint32_t veto = !encoded ? encode.vetoed() : 0;
         const bool waits = encode.producerPending();

@@ -2,10 +2,11 @@
 // What a Control Center shaped frame (glass_frame.h) does to the render server's submission path, a row per thing such
 // frames add: how many of its encoders the submit worker encoded ahead of its commit and what stopped the rest
 // (TegraGM20BMetalPipeline.mm), how its early schedule came out (TegraGM20BMetalSchedule.mm tryEarlySchedule), the kernel
-// calls its commit and its worker made, and what the commit and waitUntilScheduled cost the committing thread. Settled
+// calls its commit and its worker made, and what commitAndWaitUntilSubmitted costs the committing thread. Settled
 // rows wait for the worker before the commit, so what they report is the code's and not the host's speed; paced rows
 // record a pass every 120 us as Core Animation does and are printed only. The table goes to glass_frame.txt.
 #include "glass_frame.h"
+#include "../TegraGM20BMetalInternal.h"
 #include "../frame_cpu_counts.h"
 
 #include <gtest/gtest.h>
@@ -20,6 +21,15 @@
 #include <thread>
 #include <vector>
 
+// Predication, as MPSGraph encodes control flow with it
+@protocol GlassPredicatedEncoder
+- (void)encodeStartIf:(id<MTLBuffer>)buffer
+               offset:(NSUInteger)offset
+           comparison:(NSUInteger)comparison
+       referenceValue:(uint32_t)reference;
+- (BOOL)encodeEndIf;
+@end
+
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -31,9 +41,13 @@ constexpr auto kPace = std::chrono::microseconds(120);
 std::atomic<pthread_t> gCommitter{nullptr};
 std::atomic<uint64_t> gCommitterCalls{0}, gOtherCalls{0};
 
-// kernel_model::arriving: every call into the kernel, by whether the committing thread made it
-int countCall(uint32_t, const void *)
+// kernel_model::arriving: the promise and job calls into the kernel, by whether the committing thread made them. A
+// call of any other method (memory, a channel) is a one-off no frame owes. What the model's kernel cannot see is not
+// counted either: an event's signaledValue is IOSurface's own, so the wait rows' counts are a lower bound for the device.
+int countCall(uint32_t method, const void *)
 {
+    if (method != TegraGM20BMethodSubmitJob && method != TegraGM20BMethodWriterPromise)
+        return KERN_SUCCESS;
     (pthread_equal(pthread_self(), gCommitter.load(std::memory_order_relaxed)) ? gCommitterCalls : gOtherCalls)
         .fetch_add(1, std::memory_order_relaxed);
     return KERN_SUCCESS;
@@ -42,6 +56,10 @@ int countCall(uint32_t, const void *)
 struct Row {
     const char *name;
     Features features;
+    // settled, the frame reaches its commit encoded but for the two encoders a commit always finds unencoded
+    // (gm20bPublishEncoder), is scheduled early behind one promise, and leaves in the job of what was encoded ahead and
+    // at most one more
+    bool whole = true;
 };
 
 struct Frame {
@@ -50,7 +68,10 @@ struct Frame {
     int early = -1;  // gm20b::EarlyOutcome its queue head's try came out as
     size_t jobsRecording = 0, jobs = 0, promises = 0;
     uint64_t committerCalls = 0, otherCalls = 0;
-    double commitUs = 0, waitUs = 0;
+    uint64_t sleeps = 0;         // times that call slept for another thread
+    bool handlerInside = false;  // its scheduled handler ran on the committing thread, inside that call
+    // commitAndWaitUntilSubmitted, as backboardd's render thread calls it: its duration and its time on a core
+    double commitUs = 0, commitCpuUs = 0;
 };
 
 const char *const kEarly[] = {"made", "shape", "pending", "order", "small", "busy", "kernel"};
@@ -93,8 +114,8 @@ double median(std::vector<double> v)
     return v.empty() ? 0 : v[v.size() / 2];
 }
 
-// One frame as backboardd's render thread makes it: enqueued before its first encoder, a completed handler, committed
-// and waited for scheduled. `settled`: the worker has encoded ahead all it will before the commit.
+// One frame as backboardd's render thread makes it: enqueued before its first encoder, a scheduled and a completed
+// handler, committed and waited for scheduled in one call. `settled`: the worker has encoded ahead all it will before the commit.
 Frame frame(id<MTLCommandQueue> queue, glass_frame::Scene &scene, const Features &features, uint32_t number,
             bool settled)
 {
@@ -108,6 +129,10 @@ Frame frame(id<MTLCommandQueue> queue, glass_frame::Scene &scene, const Features
     [cb enqueue];
     [cb addCompletedHandler:^(id<MTLCommandBuffer>){
     }];
+    __block pthread_t handlerThread = nullptr;
+    [cb addScheduledHandler:^(id<MTLCommandBuffer>) {
+        handlerThread = pthread_self();
+    }];
     void (^paced)(void) = nil;
     if (!settled)
         paced = ^{
@@ -118,12 +143,14 @@ Frame frame(id<MTLCommandQueue> queue, glass_frame::Scene &scene, const Features
         (void)scale_frames::waitAhead(cb);
     const size_t jobs1 = jobCount(), promises0 = promiseMakes();
     const uint64_t mine0 = gCommitterCalls, other0 = gOtherCalls;
+    const uint64_t sleeps0 = gRM->stats.scheduledWaits.load(std::memory_order_relaxed);
     const auto committing = Clock::now();
-    [cb commit];
-    const auto committed = Clock::now();
-    [cb waitUntilScheduled];
-    f.waitUs = us(Clock::now() - committed);
-    f.commitUs = us(committed - committing);
+    const uint64_t onCore = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+    ((BOOL (*)(id, SEL))objc_msgSend)((id)cb, sel_registerName("commitAndWaitUntilSubmitted"));
+    f.commitCpuUs = double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - onCore) / 1000.0;
+    f.commitUs = us(Clock::now() - committing);
+    f.handlerInside = handlerThread && pthread_equal(handlerThread, pthread_self());
+    f.sleeps = gRM->stats.scheduledWaits.load(std::memory_order_relaxed) - sleeps0;
     f.committerCalls = gCommitterCalls - mine0;
     [cb waitUntilCompleted];
     EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted) << cb.error.description.UTF8String;
@@ -160,19 +187,21 @@ std::vector<Frame> frames(const Features &features, bool settled)
 std::string line(const char *name, bool settled, const std::vector<Frame> &made)
 {
     const Frame &f = made.back();
-    std::vector<double> commit, wait;
+    std::vector<double> commit, onCore;
     for (const Frame &each : made) {
         commit.push_back(each.commitUs);
-        wait.push_back(each.waitUs);
+        onCore.push_back(each.commitCpuUs);
     }
-    char out[512];
+    char out[640];
     snprintf(out, sizeof out,
              "%-10s %-7s encoders %3d ahead %3d stopped %-8s veto %-8s given back %-8s early %-7s jobs %zu (+%zu "
-             "recording) promises %zu calls %llu committing %llu worker; commit %.0f us, waitUntilScheduled %.0f us\n",
+             "recording) promises %zu calls %llu committing %llu worker; commitAndWaitUntilSubmitted %.0f us, %.0f "
+             "on a core (least %.0f; %llu sleeps), scheduled handler %s\n",
              name, settled ? "settled" : "paced", f.encoders, f.ahead, vetoNames(f.stopped).c_str(),
              vetoNames(f.veto).c_str(), vetoNames(f.givenBack).c_str(), f.early < 0 ? "none" : kEarly[f.early], f.jobs,
              f.jobsRecording, f.promises, (unsigned long long)f.committerCalls, (unsigned long long)f.otherCalls,
-             median(commit), median(wait));
+             median(commit), median(onCore), *std::min_element(onCore.begin(), onCore.end()),
+             (unsigned long long)f.sleeps, f.handlerInside ? "in the call" : "on another thread");
     return out;
 }
 
@@ -182,18 +211,43 @@ const Row kRows[] = {
     {"backdrop", {.backdrop = true}},
     {"mips", {.mips = true}},
     {"xr", {.xr = true}},
-    {"xr-written", {.xrWritten = true}},
+    // the stand-in of a texture the frame wrote is drawn again by the commit's encode alone (VetoShadows)
+    {"xr-written", {.xrWritten = true}, false},
     {"signal", {.signal = true}},
     {"wait", {.wait = true}},
-    {"all", {.heap = true, .backdrop = true, .mips = true, .xr = true, .signal = true, .wait = true}},
+    {"wait-first", {.waitFirst = true}},
+    // the worker reads the command buffer's border flag as it enters each encoder ahead (the sanitized run's row)
+    {"border", {.border = true}},
+    {"waits", {.waitEach = true}},
+    {"all",
+     {.heap = true, .backdrop = true, .mips = true, .xr = true, .signal = true, .wait = true, .waitFirst = true}},
 };
+
+void expectWhole(const Frame &f, const std::string &text)
+{
+    EXPECT_EQ(f.ahead, f.encoders - 2) << text;
+    EXPECT_EQ(f.stopped | f.veto | f.givenBack, 0u) << text;
+    EXPECT_EQ(f.early, int(gm20b::EarlyOutcome::Made)) << text;
+    EXPECT_LE(f.jobs, 2u) << text;
+    EXPECT_EQ(f.promises, 1u) << text;
+    EXPECT_EQ(f.committerCalls, 0u) << "the committing thread calls the kernel: " << text;
+    EXPECT_EQ(f.otherCalls, f.jobs + 1) << "the worker's promise and jobs: " << text;
+}
+
+uint64_t draws()
+{
+    return gRM->stats.draws.load(std::memory_order_relaxed);
+}
+
+void withKernelEvents(bool on = true)
+{
+    std::lock_guard<std::mutex> l(kernel_model::callLock);
+    kernel_model::model.kernelEvents = on;
+}
 
 TEST(GM20BFacadeGlassFrame, WhatAControlCenterShapedFrameMeets)
 {
-    {
-        std::lock_guard<std::mutex> l(kernel_model::callLock);
-        kernel_model::model.kernelEvents = true;
-    }
+    withKernelEvents();
     ASSERT_TRUE(glass_frame::opened().device != nil);
     ASSERT_TRUE(((SwitchMetalTexture *)glass_frame::scene().xr)->_raw.standIn != nullptr)
         << "the pack's conversion state gives BGR10_XR its stand-in";
@@ -207,11 +261,171 @@ TEST(GM20BFacadeGlassFrame, WhatAControlCenterShapedFrameMeets)
             const std::string text = line(row.name, settled, made);
             report << text;
             printf("%s", text.c_str());
+            if (settled && row.whole)
+                for (const Frame &f : made)
+                    expectWhole(f, text);
         }
     char rates[4096];
     const size_t n = metal_frame_rates(rates, sizeof rates);
     printf("%.*s\n", int(n), rates);
     kernel_model::arriving.store(nullptr);
+}
+
+// A wait for a value its event does not hold yet stops the encode ahead and holds what follows it: nothing after it is
+// submitted until the value is signalled, and then the rest runs.
+TEST(GM20BFacadeGlassFrame, AWaitNotYetReachedHoldsWhatFollowsIt)
+{
+#if __has_feature(thread_sanitizer)
+    // IOSurfaceSharedEvent delivers its notification through IOSurface.framework, which the sanitizer does not see
+    GTEST_SKIP();
+#endif
+    ASSERT_TRUE(glass_frame::opened().device != nil);
+    // the event is the CPU's here: the model's kernel hears no value the test sets
+    withKernelEvents(false);
+    id<MTLCommandQueue> queue = [glass_frame::opened().device newCommandQueue];
+    glass_frame::Scene scene = glass_frame::scene();
+    id<MTLSharedEvent> event = [glass_frame::opened().device newSharedEvent];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    for (int p = 0; p < 12; p++) {
+        if (p == 6)
+            [cb encodeWaitForEvent:event value:1];
+        glass_frame::pass(cb, scene.offscreen, p == 0, nil, 4, 0);
+    }
+    (void)scale_frames::waitAhead(cb);
+    const uint64_t drawn = draws();
+    [cb commit];
+    for (int spin = 0; spin < 2000 && draws() - drawn < 24; spin++)
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    EXPECT_EQ(draws() - drawn, 24u) << "the six passes before the wait, and none after it";
+    EXPECT_NE(cb.status, MTLCommandBufferStatusCompleted);
+    event.signaledValue = 1;
+    [cb waitUntilCompleted];
+    EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted) << cb.error.description.UTF8String;
+    EXPECT_EQ(draws() - drawn, 48u);
+    withKernelEvents();
+}
+
+// The worker stops ahead of a wait not reached as the frame records; the value is reached before the commit. The
+// commit's turn takes the wait out of the frame's ranges: scheduled early, every draw once.
+TEST(GM20BFacadeGlassFrame, AWaitReachedBeforeTheCommitNoLongerSplitsTheFrame)
+{
+    withKernelEvents();
+    ASSERT_TRUE(glass_frame::opened().device != nil);
+    id<MTLCommandQueue> queue = [glass_frame::opened().device newCommandQueue];
+    glass_frame::Scene scene = glass_frame::scene();
+    id<MTLSharedEvent> event = [glass_frame::opened().device newSharedEvent];
+    gm20b::FrameCpuCounts &counts = gm20b::frameCpuCounts();
+    for (uint32_t n = 0; n < 3; n++) {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [cb enqueue];
+        for (int p = 0; p < 24; p++) {
+            if (p == 12)
+                [cb encodeWaitForEvent:event value:n + 1];
+            glass_frame::pass(cb, scene.offscreen, p == 0, nil, 4, n);
+        }
+        (void)scale_frames::waitAhead(cb);
+        event.signaledValue = n + 1;
+        const uint64_t drawn = draws(), made = counts.early[size_t(gm20b::EarlyOutcome::Made)];
+        [cb commit];
+        [cb waitUntilCompleted];
+        EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted) << cb.error.description.UTF8String;
+        EXPECT_EQ(draws() - drawn, 96u);
+        EXPECT_EQ(counts.early[size_t(gm20b::EarlyOutcome::Made)] - made, 1u);
+        NSDictionary *p =
+            ((NSDictionary * (*)(id, SEL)) objc_msgSend)((id)cb, sel_registerName("switchMetalPipelined"));
+        EXPECT_EQ([p[@"pipelined"] intValue], 12) << [[p description] UTF8String];
+        EXPECT_NE([p[@"stopped"] unsignedIntValue] & VetoOps, 0u) << [[p description] UTF8String];
+    }
+}
+
+// The worker goes on across a signal it will release into its event's word, and the commit then keeps that signal as a
+// range of its own (the kernel's event words gone): what the worker encoded past the signal is not the first range's.
+// The encode ahead is given back and the frame encoded range by range, every draw once.
+TEST(GM20BFacadeGlassFrame, AnEncodeAheadPastAnEventTheCommitKeepsIsGivenBack)
+{
+    withKernelEvents();
+    ASSERT_TRUE(glass_frame::opened().device != nil);
+    id<MTLCommandQueue> queue = [glass_frame::opened().device newCommandQueue];
+    glass_frame::Scene scene = glass_frame::scene();
+    const Features features{.signal = true};
+    uint64_t each = 0;
+    for (uint32_t n = 0; n < 4; n++) {
+        const bool kept = n == 3;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [cb enqueue];
+        glass_frame::record(cb, scene, features, n, nil);
+        (void)scale_frames::waitAhead(cb);
+        const uint64_t drawn = draws();
+        if (kept)
+            gRM->eventWords.store(false, std::memory_order_relaxed);
+        [cb commit];
+        [cb waitUntilCompleted];
+        gRM->eventWords.store(true, std::memory_order_relaxed);
+        EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted) << cb.error.description.UTF8String;
+        NSDictionary *p =
+            ((NSDictionary * (*)(id, SEL)) objc_msgSend)((id)cb, sel_registerName("switchMetalPipelined"));
+        if (!kept) {
+            each = draws() - drawn;
+            EXPECT_EQ([p[@"given_back"] unsignedIntValue], 0u) << [[p description] UTF8String];
+            continue;
+        }
+        EXPECT_EQ(draws() - drawn, each) << "every draw of the frame once";
+        EXPECT_NE([p[@"given_back"] unsignedIntValue] & VetoOps, 0u) << [[p description] UTF8String];
+        EXPECT_EQ([p[@"pipelined"] intValue], 0) << [[p description] UTF8String];
+    }
+}
+
+// A predication record can withhold dispatches recorded before it, which the worker may have encoded already: a
+// command buffer that records one is encoded whole at its commit, nothing of it kept from the encode ahead.
+TEST(GM20BFacadeGlassFrame, APredicationRecordVetoesTheEncodeAheadWhole)
+{
+    ASSERT_TRUE(glass_frame::opened().device != nil);
+    id<MTLCommandQueue> queue = [glass_frame::opened().device newCommandQueue];
+    glass_frame::Scene scene = glass_frame::scene();
+    id<MTLBuffer> word = [glass_frame::opened().device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    for (int p = 0; p < 16; p++) {
+        if (p == 8) {
+            id<MTLComputeCommandEncoder, GlassPredicatedEncoder> compute =
+                (id<MTLComputeCommandEncoder, GlassPredicatedEncoder>)[cb computeCommandEncoder];
+            [compute encodeStartIf:word offset:0 comparison:0 referenceValue:1];
+            [compute encodeEndIf];
+            [compute endEncoding];
+        }
+        glass_frame::pass(cb, scene.offscreen, p == 0, nil, 4, 0);
+    }
+    (void)scale_frames::waitAhead(cb);
+    [cb commit];
+    [cb waitUntilCompleted];
+    EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted) << cb.error.description.UTF8String;
+    NSDictionary *p = ((NSDictionary * (*)(id, SEL)) objc_msgSend)((id)cb, sel_registerName("switchMetalPipelined"));
+    EXPECT_EQ([p[@"pipelined"] intValue], 0) << [[p description] UTF8String];
+    EXPECT_NE([p[@"veto"] unsignedIntValue] & VetoOps, 0u) << [[p description] UTF8String];
+}
+
+// A command buffer too short to be handed to the worker that begins with a reached wait: its one range, the wait's
+// command at its front, is encoded whole at the commit.
+TEST(GM20BFacadeGlassFrame, AShortFrameThatBeginsWithAReachedWaitIsOneJob)
+{
+    withKernelEvents();
+    ASSERT_TRUE(glass_frame::opened().device != nil);
+    id<MTLCommandQueue> queue = [glass_frame::opened().device newCommandQueue];
+    glass_frame::Scene scene = glass_frame::scene();
+    id<MTLSharedEvent> event = [glass_frame::opened().device newSharedEvent];
+    event.signaledValue = 7;
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    [cb encodeWaitForEvent:event value:7];
+    glass_frame::pass(cb, scene.offscreen, true, nil, 1, 0);
+    [cb encodeWaitForEvent:event value:5];
+    glass_frame::pass(cb, scene.offscreen, false, nil, 1, 0);
+    const size_t jobs = jobCount();
+    const uint64_t drawn = draws();
+    [cb commit];
+    [cb waitUntilCompleted];
+    EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted) << cb.error.description.UTF8String;
+    EXPECT_EQ(jobCount() - jobs, 1u);
+    EXPECT_EQ(draws() - drawn, 2u);
 }
 
 }  // namespace
