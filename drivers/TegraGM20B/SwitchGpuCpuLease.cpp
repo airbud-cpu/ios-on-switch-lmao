@@ -15,11 +15,15 @@ bool enter_sleeping(switch_gpu_backing *backing, bool sleeps)
 
 switch_gpu_cpu_lease *take_lease(switch_gpu_backing *backing)
 {
-	auto *spare = __atomic_exchange_n(&backing->spare_lease, nullptr, __ATOMIC_ACQUIRE);
-	return spare ? spare : IONew(switch_gpu_cpu_lease, 1);
+	if (auto *spare = __atomic_exchange_n(&backing->spare_lease, nullptr, __ATOMIC_ACQUIRE))
+		return spare;
+	auto *lease = IONew(switch_gpu_cpu_lease, 1);
+	if (lease)
+		lease->generation = 0;
+	return lease;
 }
 
-// The caller is done with every field of the lease and still holds the backing.
+// Snapshot storage only: the caller is done with every field of the lease and still holds the backing.
 void give_lease(switch_gpu_backing *backing, switch_gpu_cpu_lease *lease)
 {
 	if (auto *displaced = __atomic_exchange_n(&backing->spare_lease, lease, __ATOMIC_ACQ_REL))
@@ -64,7 +68,7 @@ extern "C" int switch_gpu_backing_cpu_release_owned(switch_gpu_cpu_lease **owned
 	auto **at = &backing->cpu_leases;
 	while (*at && *at != lease)
 		at = &(*at)->next;
-	int result = *at ? 0 : -22;
+	int result = *at && !lease->snapshot ? 0 : -22;
 	if (!result && cancels)
 		switch_gpu_backing_cpu_cancel_locked(backing, lease->access);
 	else if (!result)
@@ -75,8 +79,39 @@ extern "C" int switch_gpu_backing_cpu_release_owned(switch_gpu_cpu_lease **owned
 	switch_gpu_backing_leave(backing, claimed);
 	if (result)
 		return result;
-	const switch_gpu_backing_token producer = lease->producer;
+	switch_gpu_backing_release(backing);
+	if (lease->producer.engine)
+		switch_gpu_backing_drop_token(lease->producer);
 	*owned = nullptr;
+	IODelete(lease, switch_gpu_cpu_lease, 1);
+	return 0;
+}
+
+extern "C" int switch_gpu_backing_snapshot_release(switch_gpu_snapshot_lease *held)
+{
+	if (!held || !held->lease || !held->backing)
+		return -22;
+	auto *backing = held->backing;
+	const bool claimed = switch_gpu_backing_enter_releasing(
+		backing, SWITCH_GPU_BACKING_READ | SWITCH_GPU_BACKING_CPU_NO_CACHE);
+	auto **at = &backing->cpu_leases;
+	while (*at && *at != held->lease)
+		at = &(*at)->next;
+	auto *lease = *at;
+	int result = lease && lease->snapshot && lease->generation == held->generation ? 0 : -22;
+	if (!result)
+		result = switch_gpu_backing_cpu_release_locked(backing, lease->offset, lease->bytes,
+							       lease->access);
+	switch_gpu_backing_token producer = {};
+	if (!result) {
+		*at = lease->next;
+		++lease->generation;
+		producer = lease->producer;
+	}
+	switch_gpu_backing_leave(backing, claimed);
+	if (result)
+		return result;
+	*held = {};
 	give_lease(backing, lease);
 	switch_gpu_backing_release(backing);
 	if (producer.engine)
@@ -123,14 +158,14 @@ extern "C" int switch_gpu_backing_cpu_publish_generation(switch_gpu_backing *bac
 // CPU reader (`cpu`: the display's CPU copy) cannot, and sleeps until the promised job is submitted, as a reader that
 // may wait (`!avoid`) does for a CPU writer.
 static int snapshot_read(switch_gpu_backing *backing, switch_gpu_backing_token *producer,
-			 switch_gpu_cpu_lease **out, bool allow_cpu, bool avoid, bool cpu = false,
-			 switch_gpu_backing_token *promises = nullptr, uint32_t capacity = 0,
-			 uint32_t *promised = nullptr)
+			 switch_gpu_snapshot_lease *out, bool allow_cpu, bool avoid,
+			 bool cpu = false, switch_gpu_backing_token *promises = nullptr,
+			 uint32_t capacity = 0, uint32_t *promised = nullptr)
 {
 	if (!backing || !producer || !out)
 		return -22;
 	*producer = {};
-	*out = nullptr;
+	*out = {};
 	auto *lease = take_lease(backing);
 	if (!lease)
 		return -12;
@@ -193,6 +228,7 @@ static int snapshot_read(switch_gpu_backing *backing, switch_gpu_backing_token *
 		}
 		switch_gpu_backing_cpu_owners_add(backing->cpu_readers, 1);
 		backing->promised_readers += pending > 0;
+		const uint32_t generation = lease->generation;
 		*lease = {backing->cpu_leases,
 			  backing,
 			  0,
@@ -208,9 +244,11 @@ static int snapshot_read(switch_gpu_backing *backing, switch_gpu_backing_token *
 		look.promised = pending;
 		lease->look = look;
 #endif
+		lease->generation = generation;
+		lease->snapshot = true;
 		backing->cpu_leases = lease;
 		*producer = lease->producer;
-		*out = lease;
+		*out = {lease, backing, generation};
 		if (promised)
 			*promised = promises && pending > 0 ? uint32_t(pending) : 0u;
 	}
@@ -224,21 +262,21 @@ static int snapshot_read(switch_gpu_backing *backing, switch_gpu_backing_token *
 
 extern "C" int switch_gpu_backing_export_read(switch_gpu_backing *backing,
 					      switch_gpu_backing_token *producer,
-					      switch_gpu_cpu_lease **out)
+					      switch_gpu_snapshot_lease *out)
 {
 	return snapshot_read(backing, producer, out, false, true);
 }
 
 extern "C" int switch_gpu_backing_snapshot_read(switch_gpu_backing *backing,
 						switch_gpu_backing_token *producer,
-						switch_gpu_cpu_lease **out)
+						switch_gpu_snapshot_lease *out)
 {
 	return snapshot_read(backing, producer, out, true, true);
 }
 
 extern "C" int switch_gpu_backing_snapshot_read_promises(switch_gpu_backing *backing,
 							 switch_gpu_backing_token *producer,
-							 switch_gpu_cpu_lease **out,
+							 switch_gpu_snapshot_lease *out,
 							 switch_gpu_backing_token *promises,
 							 uint32_t capacity)
 {
@@ -258,14 +296,14 @@ extern "C" void switch_gpu_cpu_lease_look(const switch_gpu_cpu_lease *lease,
 
 extern "C" int switch_gpu_backing_snapshot_read_wait(switch_gpu_backing *backing,
 						     switch_gpu_backing_token *producer,
-						     switch_gpu_cpu_lease **out)
+						     switch_gpu_snapshot_lease *out)
 {
 	return snapshot_read(backing, producer, out, true, false);
 }
 
 extern "C" int switch_gpu_backing_snapshot_read_cpu(switch_gpu_backing *backing,
 						    switch_gpu_backing_token *producer,
-						    switch_gpu_cpu_lease **out)
+						    switch_gpu_snapshot_lease *out)
 {
 	return snapshot_read(backing, producer, out, true, false, true);
 }

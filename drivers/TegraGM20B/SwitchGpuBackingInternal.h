@@ -82,9 +82,9 @@ struct switch_gpu_backing {
 	uint64_t refused_content;
 	// Monotonic latch under switch_gpu_backing_enter: once direct PA addresses this backing, SMMU IOVA is forbidden.
 	bool gpu_direct_pa;
-	// The last lease given back, which the next snapshot takes instead of allocating (SwitchGpuCpuLease.cpp); freed
-	// with the backing. Exchanged, never locked: leases are taken and given back on different threads (the display's
-	// gate and worker, VIC and NVDEC readers), outside the backing's lock.
+	// The last snapshot lease given back, which the next snapshot takes instead of allocating (SwitchGpuCpuLease.cpp);
+	// freed with the backing. Exchanged, never locked: leases are taken and given back on different threads (the
+	// display's gate and worker, VIC and NVDEC readers), outside the backing's lock.
 	switch_gpu_cpu_lease *spare_lease;
 };
 
@@ -100,6 +100,10 @@ struct switch_gpu_cpu_lease {
 	uint64_t offset, bytes;
 	uint32_t access;
 	switch_gpu_backing_token producer;
+	// A snapshot lease's (snapshot_read), under the backing's lock: the storage is reused, and each release moves the
+	// generation on so a stale copy of the holder's switch_gpu_snapshot_lease releases nothing.
+	uint32_t generation = 0;
+	bool snapshot = false;
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
 	// a snapshot's (snapshot_read); initialized here so the leases' positional brace inits need not name it
 	switch_gpu_scanout_look look = {};

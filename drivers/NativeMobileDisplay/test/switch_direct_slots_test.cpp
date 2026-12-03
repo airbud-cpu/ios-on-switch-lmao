@@ -275,7 +275,7 @@ protected:
         for (unsigned p = 0; p < pages.size(); ++p)
             pages[p] = 0x80000000ULL + p * 4096;
         next = {};
-        next.lease = reinterpret_cast<switch_gpu_cpu_lease *>(1);
+        next.lease.lease = reinterpret_cast<switch_gpu_cpu_lease *>(1);
         next.allocation.pages = pages.data();
         next.allocation.page_count = unsigned(pages.size());
         next.allocation.allocation_id = 1;
@@ -633,7 +633,9 @@ TEST_F(DirectSlots, ThePresentWorkerAndTheGateNeverRunTheSlotCodeAtOnce)
                 continue;
             }
             int entry = 0;
-            exclusive([&] { entry = offer(); });
+            exclusive([&] {
+                entry = offer();
+            });
             while (!fromWorker.push(entry))
                 std::this_thread::yield();
         }
@@ -645,7 +647,9 @@ TEST_F(DirectSlots, ThePresentWorkerAndTheGateNeverRunTheSlotCodeAtOnce)
             ++drained;
             EXPECT_EQ(entry, 3);
             if (owner.drained())
-                exclusive([&] { display->releaseIdleDirectReadsWorker(); });
+                exclusive([&] {
+                    display->releaseIdleDirectReadsWorker();
+                });
         }
     };
     for (int step = 0; step < 4000; ++step) {
@@ -662,11 +666,15 @@ TEST_F(DirectSlots, ThePresentWorkerAndTheGateNeverRunTheSlotCodeAtOnce)
             break;
         case 1:
             if (owner.releaseNow())
-                exclusive([&] { display->releaseIdleDirectReadsWorker(); });
+                exclusive([&] {
+                    display->releaseIdleDirectReadsWorker();
+                });
             break;
         default:
             if (owner.gateOwns())
-                exclusive([&] { EXPECT_EQ(offer(), 3); });
+                exclusive([&] {
+                    EXPECT_EQ(offer(), 3);
+                });
             break;
         }
     }

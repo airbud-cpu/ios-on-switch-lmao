@@ -28,7 +28,7 @@ int directSlotFor(OSObject *surface, IOMemoryDescriptor *memory, uint64_t stride
         return kNoBuffer;
     }
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
-    switch_gpu_cpu_lease_look(snapshot.lease, lookOut ? lookOut : &directLook);
+    switch_gpu_cpu_lease_look(snapshot.lease.lease, lookOut ? lookOut : &directLook);
 #endif
     const uint64_t offset = snapshot.pitchOffset;
     const uint32_t pages = static_cast<uint32_t>((allocation + 4095) / 4096);

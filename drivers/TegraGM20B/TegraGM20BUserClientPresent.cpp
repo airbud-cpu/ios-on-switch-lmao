@@ -576,7 +576,7 @@ PresentShown presentLooks(int ret, uint32_t dependencies, bool alsoWritten)
 	if (ret)
 		return shown;
 	for (; shown.looked < gPresentSnapshot.leaseCount; ++shown.looked)
-		switch_gpu_cpu_lease_look(gPresentSnapshot.leases[shown.looked],
+		switch_gpu_cpu_lease_look(gPresentSnapshot.leases[shown.looked].lease,
 					  &shown.looks[shown.looked]);
 	shown.dependencies = dependencies;
 	shown.alsoWritten = alsoWritten;
