@@ -13,8 +13,8 @@
 #include <malloc/malloc.h>
 #include <gtest/gtest.h>
 #include <array>
+#include <chrono>
 #include <condition_variable>
-#include <cstring>
 #include <fstream>
 #include <mutex>
 
@@ -280,11 +280,12 @@ void lastTextureOverALetGoSurface()
     EXPECT_EQ(kernel_model::model.imports.size(), importsBefore) << "the surface's pages are still imported";
 }
 
-// The setBytes pool's grow ahead, held as it begins until the release has returned (the order a busy system can give
-// them) wherever a release could overtake it: anywhere but the release's own queue (GpuMemoryRelease::later)
+// The setBytes pool's grow ahead, held at one of its stages until the release has returned: the order a busy system can
+// give them, since nothing orders the grow (a global queue) against the release
 struct Overtaking {
     std::mutex lock;
     std::condition_variable changed;
+    SwitchMetalGrowStage holdAt = SwitchMetalGrowStage::Begins;
     bool released = false;
     int begun = 0, held = 0, ended = 0;
 };
@@ -295,30 +296,27 @@ Overtaking &overtaking()
     return *o;
 }
 
-void holdAGrowAReleaseCouldOvertake(bool begins)
+constexpr auto kBound = std::chrono::seconds(10);
+
+void holdTheGrowUntilTheRelease(SwitchMetalGrowStage stage)
 {
     Overtaking &o = overtaking();
     std::unique_lock<std::mutex> l(o.lock);
-    if (!begins) {
-        o.ended++;
-        o.changed.notify_all();
-        return;
-    }
-    o.begun++;
-    const char *label = dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL);
-    const bool ordered = label && !strcmp(label, "com.brunostjohn.switch.gpu-memory");
-    if (!ordered)
-        o.held++;
+    o.begun += stage == SwitchMetalGrowStage::Begins;
+    o.ended += stage == SwitchMetalGrowStage::Ends;
     o.changed.notify_all();
-    if (!ordered)
-        o.changed.wait(l, [&] {
-            return o.released;
-        });
+    if (stage != o.holdAt || o.released)
+        return;
+    o.held++;
+    o.changed.notify_all();
+    o.changed.wait_for(l, kBound, [&] {
+        return o.released;
+    });
 }
 
-// The setBytes pool's grow ahead, which the icons' completions ask for, and then the release the going-clean warning
-// runs: whatever order a busy system gives them, nothing the grow made stays after the release
-void releaseNotOvertaken()
+// The setBytes pool's grow ahead, which the icons' completions ask for, held at `holdAt` while the release the
+// going-clean warning runs goes by: nothing the grow made stays after it
+void releaseNotOvertaken(SwitchMetalGrowStage holdAt)
 {
     const std::string metallib = writeMetallib();
     id<MTLDevice> device = open(writePack(packKey(kFormat)));
@@ -330,7 +328,8 @@ void releaseNotOvertaken()
     ASSERT_NE(state, nil);
     id<MTLCommandQueue> queue = [device newCommandQueue];
     Overtaking &o = overtaking();
-    gm20bBytesGrowProbe.store(holdAGrowAReleaseCouldOvertake, std::memory_order_release);
+    o.holdAt = holdAt;
+    gm20bBytesGrowProbe.store(holdTheGrowUntilTheRelease, std::memory_order_release);
     @autoreleasepool {
         id<MTLBuffer> readback = [device newBufferWithLength:kIcon * kIcon * 4 options:MTLResourceStorageModeShared];
         for (int i = 0; i < 6; i++)
@@ -338,23 +337,22 @@ void releaseNotOvertaken()
     }
     {
         std::unique_lock<std::mutex> l(o.lock);
-        o.changed.wait(l, [&] {
-            return o.begun > 0;
-        });
+        ASSERT_TRUE(o.changed.wait_for(l, kBound, [&] {
+            return o.held > 0;
+        })) << "no grow of the setBytes pool reached the stage held: the icons asked for none";
     }
     gRawRelease.release(GpuMemoryRelease::Pressure::Critical);
     {
         std::unique_lock<std::mutex> l(o.lock);
         o.released = true;
         o.changed.notify_all();
-        o.changed.wait(l, [&] {
+        ASSERT_TRUE(o.changed.wait_for(l, kBound, [&] {
             return o.ended == o.begun;
-        });
+        })) << "the held grow did not end";
     }
     gm20bBytesGrowProbe.store(nullptr, std::memory_order_release);
     gm20b::Device::Held held;
     ASSERT_TRUE(gRM->raw->held(held, true));
-    EXPECT_EQ(o.held, 0) << "the setBytes pool grew where a release can overtake it";
     EXPECT_EQ(held.writeCombined, 0u) << "a setBytes chunk made around the release stays";
     EXPECT_LE(gRM->raw->controlMappedBytes() + held.writeCombined, 960u << 10)
         << "the rings and tables alone stay mapped after the release";
@@ -362,9 +360,18 @@ void releaseNotOvertaken()
 
 }  // namespace
 
-TEST(GM20BFacadeSmallProcess, NothingMadeAheadOutlivesTheReleaseThatFollowsIt)
+TEST(GM20BFacadeSmallProcess, AGrowAskedBeforeAReleaseAndBegunAfterItMakesNothing)
 {
-    switch_ios::test::ExpectPassesInFreshProcess(releaseNotOvertaken);
+    switch_ios::test::ExpectPassesInFreshProcess([] {
+        releaseNotOvertaken(SwitchMetalGrowStage::Begins);
+    });
+}
+
+TEST(GM20BFacadeSmallProcess, AChunkMadeAsAReleaseRunsIsGivenBackAfterIt)
+{
+    switch_ios::test::ExpectPassesInFreshProcess([] {
+        releaseNotOvertaken(SwitchMetalGrowStage::Made);
+    });
 }
 
 TEST(GM20BFacadeSmallProcess, TheLastTextureOverALetGoSurfaceTakesItsImportWithIt)

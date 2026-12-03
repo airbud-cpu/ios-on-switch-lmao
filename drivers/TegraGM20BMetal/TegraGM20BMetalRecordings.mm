@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #import "TegraGM20BMetalInternal.h"
+#include "made_ahead.h"
 #include "take_pool.h"
 
 struct SwitchMetalRecording {
@@ -134,6 +135,9 @@ static gm20b::TakePool<gm20b::Buffer, kChunksKept> &gBytesChunks = *new gm20b::T
 static std::atomic<uint64_t> gBytesChunkBytes{0};
 
 static std::atomic<bool> gBytesGrowing{false};
+// The pool's releases (releaseRecordings), and how many chunks the last one left
+static gm20b::ReleaseEpoch gBytesReleases;
+static std::atomic<uint32_t> gBytesKeptByRelease{0};
 
 // The length of the chunk taken last, up to kChunkMost: what a chunk made for the pool, or for a command buffer it had none
 // for, is made at. A recording that coalesced past 64 KB (coalesceBytes) given a 64 KB one outgrows it and coalesces
@@ -159,36 +163,66 @@ static void keepBytesChunk(const gm20b::Buffer &chunk)
     gBytesChunks.keep(node);
 }
 
-#if SWITCH_METAL_DIAGNOSTICS
-std::atomic<void (*)(bool begins)> gm20bBytesGrowProbe{nullptr};
-#endif
-
-static void growBytesChunks(void *)
+static void drainBytesChunksTo(uint32_t keep)
 {
-#if SWITCH_METAL_DIAGNOSTICS
-    if (const auto probe = gm20bBytesGrowProbe.load(std::memory_order_acquire))
-        probe(true);
-#endif
-    gm20b::Buffer chunk;
-    if (gRM->raw->createControlBuffer(gBytesChunkLength.load(std::memory_order_relaxed), chunk)) {
-        SWITCH_METAL_CHUNK_COUNT(gChunksMadeAhead, 1);
-        SWITCH_METAL_CHUNK_COUNT(gChunkBytesLive, chunk.length);
-        keepBytesChunk(chunk);
+    while (gBytesChunks.kept() > keep) {
+        uint32_t node;
+        gm20b::Buffer *kept = gBytesChunks.take(node);
+        if (!kept)
+            break;
+        gBytesChunkBytes.fetch_sub(kept->length, std::memory_order_relaxed);
+        SwitchMetalBytes one;
+        one.chunks.push_back(*kept);
+        dropBytes(one);
+        *kept = {};
+        gBytesChunks.giveBack(node);
     }
-    gBytesGrowing.store(false, std::memory_order_release);
-#if SWITCH_METAL_DIAGNOSTICS
-    if (const auto probe = gm20bBytesGrowProbe.load(std::memory_order_acquire))
-        probe(false);
-#endif
 }
 
-// The pool is grown by a chunk, on the memory release's queue (GpuMemoryRelease::later), when a completion that gave
-// chunks back leaves it at its last chunk or none: the completion side decides, so a recording thread only ever takes a
-// chunk (or, finding none, makes its own: a miss)
+#if SWITCH_METAL_DIAGNOSTICS
+std::atomic<void (*)(SwitchMetalGrowStage)> gm20bBytesGrowProbe{nullptr};
+
+static void growProbe(SwitchMetalGrowStage stage)
+{
+    if (const auto probe = gm20bBytesGrowProbe.load(std::memory_order_acquire))
+        probe(stage);
+}
+#else
+static void growProbe(SwitchMetalGrowStage)
+{}
+#endif
+
+static void growBytesChunks(void *context)
+{
+    const gm20b::ReleaseEpoch::Stamp asked = uintptr_t(context);
+    growProbe(SwitchMetalGrowStage::Begins);
+    gm20b::Buffer chunk;
+    if (!gBytesReleases.outlived(asked) &&
+        gRM->raw->createControlBuffer(gBytesChunkLength.load(std::memory_order_relaxed), chunk)) {
+        SWITCH_METAL_CHUNK_COUNT(gChunksMadeAhead, 1);
+        SWITCH_METAL_CHUNK_COUNT(gChunkBytesLive, chunk.length);
+        growProbe(SwitchMetalGrowStage::Made);
+        gBytesReleases.handOver(
+            asked,
+            [&] {
+                keepBytesChunk(chunk);
+            },
+            [] {
+                drainBytesChunksTo(gBytesKeptByRelease.load(std::memory_order_relaxed));
+            });
+    }
+    gBytesGrowing.store(false, std::memory_order_release);
+    growProbe(SwitchMetalGrowStage::Ends);
+}
+
+// The pool is grown by a chunk, on the utility queue, when a completion that gave chunks back leaves it at its last chunk
+// or none: the completion side decides, so a recording thread only ever takes a chunk (or, finding none, makes its own: a
+// miss). Nothing orders the grow against a release; the pool's release epoch gives back what it makes after one.
 static void growBytesChunksAhead()
 {
     if (gBytesChunks.kept() <= 1 && !gBytesGrowing.exchange(true, std::memory_order_acq_rel))
-        gRawRelease.later(growBytesChunks, nullptr);
+        dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+                         reinterpret_cast<void *>(uintptr_t(gBytesReleases.asked())), growBytesChunks);
 }
 
 void gm20bBytesDone(SwitchMetalCommandBuffer *cb)
@@ -290,18 +324,9 @@ void releaseRecordings(bool dropAll)
 {
     const uint32_t keepChunks = dropAll ? 0u : kChunksIdle;
     const uint32_t keepRecordings = dropAll ? 0u : kKeptIdle;
-    while (gBytesChunks.kept() > keepChunks) {
-        uint32_t node;
-        gm20b::Buffer *kept = gBytesChunks.take(node);
-        if (!kept)
-            break;
-        gBytesChunkBytes.fetch_sub(kept->length, std::memory_order_relaxed);
-        SwitchMetalBytes one;
-        one.chunks.push_back(*kept);
-        dropBytes(one);
-        *kept = {};
-        gBytesChunks.giveBack(node);
-    }
+    gBytesKeptByRelease.store(keepChunks, std::memory_order_relaxed);
+    gBytesReleases.releasing();
+    drainBytesChunksTo(keepChunks);
     if (dropAll)
         gBytesChunkLength.store(kRMBytesChunk, std::memory_order_relaxed);
     while (gRecordings.kept() > keepRecordings) {

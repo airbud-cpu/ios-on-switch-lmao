@@ -55,13 +55,16 @@ public:
         background_.store(false, std::memory_order_release);
     }
 
-    // On the release's queue, as memory pressure runs it, so it gives back what work queued before it (later) made
+    // On the release's queue, as memory pressure runs it: one release at a time
     void release(Pressure pressure = Pressure::Explicit)
     {
         if (!queue_) {
             run(pressure);
             return;
         }
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+        dispatch_assert_queue_not(queue_);
+#endif
 
         struct Ask {
             GpuMemoryRelease *self;
@@ -71,16 +74,6 @@ public:
         dispatch_sync_f(queue_, &ask, [](void *a) {
             static_cast<Ask *>(a)->self->run(static_cast<Ask *>(a)->pressure);
         });
-    }
-
-    // Memory made ahead of need (a pool's grow): on the release's queue, so a release can never overtake it and leave
-    // what it made behind; one asked for before a release is made before it and given back by it
-    void later(void (*work)(void *), void *context)
-    {
-        if (queue_)
-            dispatch_async_f(queue_, context, work);
-        else
-            work(context);
     }
 
 private:
