@@ -383,6 +383,29 @@ TEST_F(CACompute, TheCapturesKernelIsMadeInEachStateOrRefusedForItsDerivatives)
     EXPECT_GT(made, refused);
 }
 
+// The capture reads one surface and writes another, each of a format the context or the backdrop has: the kernel is
+// made over every pair, an extended-range source it samples and an extended-range destination it stores among them
+TEST_F(CACompute, TheCapturesKernelIsMadeOverEverySurfaceFormat)
+{
+    const std::vector<std::string> lines = compiler_test::corpusLines(getenv("SWITCH_CA_CAPTURE"));
+    size_t states = 0;
+    for (const char *state : {"Kbd_TimgA2Xh_Isrc", "Kbdd_Tm1aA2Xh_Icir_Icir", "Kbdsde_TimgA3Xhx_Ialp"}) {
+        const std::string label = std::string("label=com.apple.coreanimation.") + state + " ";
+        for (const std::string &line : lines) {
+            if (line.find(label) == std::string::npos)
+                continue;
+            states++;
+            for (unsigned source : {80u, 81u, 115u, 550u, 551u, 552u, 553u, 554u, 555u})
+                for (unsigned destination : {80u, 81u, 115u, 550u, 552u, 554u}) {
+                    std::string why;
+                    EXPECT_EQ(compile(over(line, source, destination), why), TegraGM20BCompileMade)
+                        << state << " from " << source << " into " << destination << ": " << why;
+                }
+        }
+    }
+    EXPECT_EQ(states, 3u);
+}
+
 #else
 
 TEST(CACompute, TheKernelsAreQuartzCore24B119s)
