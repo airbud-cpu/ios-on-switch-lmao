@@ -29,6 +29,8 @@ constexpr uint32_t kNintendoCpuMaxKhz = 1785000;  // Horizon's boost-mode CPU cl
 constexpr uint32_t kCpuVminMv = 620;              // CPUB01_CVB_TABLE vmin_coefficients {620000, 0, 0}
 constexpr uint32_t kCpuColdFloorMv = 800;         // tegra210b01_thermal_floor_table: below 20 C
 constexpr uint32_t kCpuCapsMv[2] = {1060, 1010};  // tegra210b01_thermal_cap_table: from 64 C, from 84 C
+constexpr uint32_t kRungKhz = 1963500;            // L4T r32.7.4 tegra210b01_cpu_max_freq_table[0]: speedo 0
+constexpr uint32_t kRungMaxMv = 1120;             // L4T r32.7.4 tegra210b01_cpu_cvb_tables max_millivolts
 constexpr uint64_t kMs = 1000;                    // the tests' time unit is the microsecond
 
 // L4T CTCaer/switch-l4t-kernel-4.9 clk-tegra124-dfll-fcpu.c CPUB01_CVB_TABLE (the row every T210B01 speedo id 0/3
@@ -204,6 +206,33 @@ TEST(SwitchGovernor, CpuTableNeverAboveHorizonBoost)
             EXPECT_NE(std::find(rows.begin(), rows.end(), std::make_pair(t.khz[i], t.mv[i])), rows.end())
                 << speedo << ": " << t.khz[i] << " kHz at " << t.mv[i] << " mV";
     }
+}
+
+// The interaction rung: NVIDIA's speedo-0 maximum, at the CVB voltage cvb.c gives it, only where that fits under NVIDIA's
+// max_millivolts; this console's chip (speedo 1659) at 1045 mV, the LUT's top. A slow chip gets none, never a point
+// in between.
+TEST(SwitchGovernor, InteractionRungOnlyWhereTheVendorTableAllowsIt)
+{
+    const auto rung = [](int64_t speedo) -> std::pair<uint32_t, uint32_t> {
+        const Rows rows = cpuRows(speedo);
+        std::vector<uint32_t> khz, mv;
+        for (const auto &[k, v] : rows) {
+            khz.push_back(k);
+            mv.push_back(v);
+        }
+        const unsigned at = gov_cpu_rung(khz.data(), mv.data(), (unsigned)khz.size(), kRungKhz, kRungMaxMv);
+        return at < khz.size() ? std::make_pair(khz[at], mv[at]) : std::make_pair(0u, 0u);
+    };
+    EXPECT_EQ(rung(1659), std::make_pair(kRungKhz, 1045u));
+    EXPECT_EQ(rung(1460), std::make_pair(kRungKhz, 1120u));
+    EXPECT_EQ(rung(1450), std::make_pair(0u, 0u)) << "1125 mV, over NVIDIA's 1120";
+    for (int64_t speedo = 1400; speedo <= 1950; speedo += 10) {
+        const auto [khz, mv] = rung(speedo);
+        EXPECT_TRUE(khz == 0 || (khz == kRungKhz && mv <= kRungMaxMv)) << speedo;
+    }
+    const uint32_t noRow[] = {1785000};
+    const uint32_t noRowMv[] = {940};
+    EXPECT_EQ(gov_cpu_rung(noRow, noRowMv, 1, kRungKhz, kRungMaxMv), 1u);
 }
 
 // L4T's caps (1060 mV from 64 C, 1010 mV from 84 C) never bind on this chip (1785 MHz needs 940 mV); on a slow chip

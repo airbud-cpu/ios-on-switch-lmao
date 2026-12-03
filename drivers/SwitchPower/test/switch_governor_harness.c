@@ -88,3 +88,8 @@ unsigned gov_index_at_mv(const uint32_t *mv, unsigned count, uint32_t limit_mv)
 {
     return switch_gov_index_at_mv(mv, count, limit_mv);
 }
+
+unsigned gov_cpu_rung(const uint32_t *khz, const uint32_t *mv, unsigned rows, uint32_t rung_khz, uint32_t max_mv)
+{
+    return switch_gov_cpu_rung(khz, mv, rows, rung_khz, max_mv);
+}
