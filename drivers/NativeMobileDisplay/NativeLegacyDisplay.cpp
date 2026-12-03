@@ -4106,9 +4106,9 @@ public:
     // NOLINTNEXTLINE(misc-no-recursion): kickSwapQueue's kicking flag stops re-entry; a nested kick only loops
     void kickSwapQueue() override
     {
-        [[maybe_unused]] const SwitchSwapStage stage(switch_swap_stage::kKick);
         if (primary)
             kickUnmaskFrameEnd();
+        [[maybe_unused]] const SwitchSwapStage stage(switch_swap_stage::kKick);
         armVsync();
         if (kicking) {
             rekick = true;
