@@ -450,7 +450,7 @@
       },
       "switch_external_complete_current": {
         "at": "0xfffffff0099758d4",
-        "body": "d503245f d503237f d10303ff a9066ffc a90767fa a9085ff8 a90957f6 a90a4ff4 a90b7bfd 9102c3fd aa0103f6 aa0003f3",
+        "body": "d503237f d10303ff a9066ffc a90767fa a9085ff8 a90957f6 a90a4ff4 a90b7bfd 9102c3fd aa0103f6 aa0003f3 f0ff3448",
         "why": "completeCurrentSwap tail-calls this with shown=true; the current swap is +0x1a40"
       }
     },
