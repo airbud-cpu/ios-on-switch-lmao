@@ -29,6 +29,8 @@ MACH_SCHED = code(1, 0x40, 0)
 MACH_STACK_HANDOFF = code(1, 0x40, 2)  # a context switch that hands the kernel stack over: thread_invoke's fast path
 SWITCHES = {MACH_SCHED, MACH_STACK_HANDOFF}
 MACH_MAKE_RUNNABLE = code(1, 0x40, 6)
+MACH_IDLE = code(1, 0x40, 9)  # START and END around a core's idle period
+INTERRUPT = code(1, 0x05, 0)  # START and END around an interrupt's handling
 MACH_MSG2 = code(1, 0x0C, 47)  # mach_msg2_trap: a MIG call, an IOKit method among them
 VM_PMAP_UNNEST = code(1, 0x30, 0x161)
 SHARED_CACHE_LAYOUT = code(1, 0xA8, 0)
@@ -69,6 +71,9 @@ SD_CLASSES = ('high', 'default', 'low', 'background')
 ENGINES = {1: 'GM20B', 2: 'copy engine', 3: 'VIC', 4: 'NVDEC', 5: 'display', 6: 'NVENC', 7: 'promise', 8: 'NVJPG'}
 CLOCK = code(6, 18, 0x3E2)  # kernel/switch/include/switch/recorder_clock.h: clock, value, the value before
 CLOCKS = ('CPU', 'GPU', 'memory', 'SFI')
+# kernel/switch/idle/idle.c: a core's power-down ended. How (0 an interrupt, 1 its wake timer, 2 the firmware returned
+# at once), the idle period so far, the timer's lead, and its cost (1: back this long after the timer; 2: the request)
+IDLE_EXIT = code(6, 18, 0x3E3)
 VSYNC, SUBMIT, GPU_DONE, SWAP = code(6, 18, 0x3F0), code(6, 18, 0x3F1), code(6, 18, 0x3F2), code(6, 18, 0x3F3)
 PRESENT, PRESENT_DONE, FLIP, LATCH = code(6, 18, 0x3F4), code(6, 18, 0x3F5), code(6, 18, 0x3F6), code(6, 18, 0x3F7)
 FRAME_TICKET = code(6, 18, 0x3F8)
