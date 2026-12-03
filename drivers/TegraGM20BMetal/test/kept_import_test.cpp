@@ -144,7 +144,7 @@ TEST_F(KeptImport, ASurfaceOnlyTheImportHoldsIsNotKept)
     free(pages);
 }
 
-TEST_F(KeptImport, AKeptSurfaceItsCreatorLetsGoGoesBackAtTheNextKeepOrTrim)
+TEST_F(KeptImport, AKeptSurfaceItsCreatorLetsGoGoesBackAtTheNextKeep)
 {
     Surface dropped[2];
     uint64_t handles[2] = {};
@@ -160,12 +160,9 @@ TEST_F(KeptImport, AKeptSurfaceItsCreatorLetsGoGoesBackAtTheNextKeepOrTrim)
     const uint64_t held = frame(surfaces[0]);
     EXPECT_EQ(kernel_model::model.bos.count(handles[0]), 0u) << "the next keep left a surface no one holds";
     EXPECT_EQ(dev.keptImports().keptImports, 2u);
-    CFRelease(dropped[1].owner);
-    const gm20b::Device::Trimmed mild = dev.trim(false);
-    EXPECT_EQ(mild.keptImports, 0u);
-    EXPECT_EQ(kernel_model::model.bos.count(handles[1]), 0u) << "a mild trim left a surface no one holds";
-    EXPECT_EQ(dev.keptImports().keptImports, 1u);
     EXPECT_EQ(kernel_model::model.bos.count(held), 1u) << "a surface its creator still holds stays kept";
+    CFRelease(dropped[1].owner);
+    dev.trim();
     for (Surface &s : dropped)
         free(s.pages);
 }

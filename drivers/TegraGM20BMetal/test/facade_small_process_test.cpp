@@ -255,7 +255,38 @@ Stages measure()
     return st;
 }
 
+// The last texture over a surface its creator already let go (the icon service's last icon before it idles): the
+// import goes back as the texture does, with no later keep or trim to find it
+void lastTextureOverALetGoSurface()
+{
+    id<MTLDevice> device = open(writePack(packKey(kFormat)));
+    ASSERT_NE(device, nil);
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:kFormat
+                                                                                  width:kIcon
+                                                                                 height:kIcon
+                                                                              mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    const size_t importsBefore = kernel_model::model.imports.size();
+    @autoreleasepool {
+        IOSurfaceRef surface = iconSurface();
+        ASSERT_NE(surface, nullptr);
+        id<MTLTexture> texture = [device newTextureWithDescriptor:td iosurface:surface plane:0];
+        CFRelease(surface);
+        ASSERT_NE(texture, nil);
+        EXPECT_EQ(kernel_model::model.imports.size(), importsBefore + 1) << "the texture imported its surface";
+        texture = nil;
+    }
+    EXPECT_EQ(gRM->raw->keptImports().keptImports, 0u) << "an import kept a surface no one else holds";
+    EXPECT_EQ(kernel_model::model.imports.size(), importsBefore) << "the surface's pages are still imported";
+}
+
 }  // namespace
+
+TEST(GM20BFacadeSmallProcess, TheLastTextureOverALetGoSurfaceTakesItsImportWithIt)
+{
+    switch_ios::test::ExpectPassesInFreshProcess(lastTextureOverALetGoSurface);
+}
 
 TEST(GM20BFacadeSmallProcess, WhatOpeningDrawingAndGivingBackCosts)
 {

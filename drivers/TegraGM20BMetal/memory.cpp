@@ -384,8 +384,6 @@ Device::Trimmed Device::trim(bool dropKept)
         retireScrubs(&deferred);
         if (dropKept)
             trimmed = dropKeptImports(deferred);
-        else if (role_ == Role::Client)
-            dropOrphanedKept(deferred, keptImports_.size());
         std::vector<Bo> nativeBos;
         reapNativeSurfaces(nativeBos);
         for (const Bo &bo : nativeBos)
