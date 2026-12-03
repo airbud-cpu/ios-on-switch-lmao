@@ -150,8 +150,7 @@ static void recordDrawIndexed(__unsafe_unretained SwitchMetalRenderEncoder *e, M
         if (![e checkDraw])
             return;
     } else {
-        SWITCH_METAL_DIAGNOSTIC(if (e->_pipe->_caCatchAll)
-                                    gm20b::gCaCatchAllDraws.fetch_add(1, std::memory_order_relaxed));
+        SWITCH_METAL_STAT(if (e->_pipe->_caCatchAll) gm20b::gCaCatchAllDraws.fetch_add(1, std::memory_order_relaxed));
     }
     gm20bRetainObject(cb, indexBuffer);
     if (!cb->_commandLog) {
@@ -256,7 +255,7 @@ static void recordDrawIndexed(__unsafe_unretained SwitchMetalRenderEncoder *e, M
     // ended, whose draws are refused
     if (!_pipe || _cb->_encFailed)
         return !gm20bDrawAfterParallelEnd(_cb);
-    SWITCH_METAL_DIAGNOSTIC(if (_pipe->_caCatchAll) gm20b::gCaCatchAllDraws.fetch_add(1, std::memory_order_relaxed));
+    SWITCH_METAL_STAT(if (_pipe->_caCatchAll) gm20b::gCaCatchAllDraws.fetch_add(1, std::memory_order_relaxed));
     if (_checkedEligibility == _eligibility && _checkedEpoch == _cb->_plan.stateEpoch() &&
         _checkedPipeline == _pipe->_raw)
         return YES;
@@ -470,8 +469,7 @@ static void recordDraw(__unsafe_unretained SwitchMetalRenderEncoder *e, MTLPrimi
         if (![e checkDraw])
             return;
     } else {
-        SWITCH_METAL_DIAGNOSTIC(if (e->_pipe->_caCatchAll)
-                                    gm20b::gCaCatchAllDraws.fetch_add(1, std::memory_order_relaxed));
+        SWITCH_METAL_STAT(if (e->_pipe->_caCatchAll) gm20b::gCaCatchAllDraws.fetch_add(1, std::memory_order_relaxed));
     }
     if (!cb->_commandLog) {
         const SwitchMetalRenderSlots &slots = cb->_renderSlots;
