@@ -1993,13 +1993,18 @@ private:
     // Surface imports no texture holds, kept for the surface's next texture: Core Animation makes a texture over its
     // pooled surface every frame after it drops the last, and an import made again is bound, untiled, cleaned and laid
     // out again (boot 21: 3.4-4 ms of each app-close frame). Oldest first, at most kKeptImports and kKeptImportBytes;
-    // trim (idle, memory pressure) gives them all back. Each holds its surface (Import::owner) until then.
+    // trim (idle, memory pressure) gives them all back. Each holds its surface (Import::owner) and wires its pages, so
+    // a client never keeps a surface no one else holds: Metal holds a surface only while a resource over it lives, and
+    // its pages stay charged to its creator's footprint while we hold them (wired pages count as non-volatile even when
+    // the surface is volatile). keepImport looks at kKeptSweep of the kept ones for such a surface each time.
     static constexpr size_t kKeptImports = 256;
     static constexpr uint64_t kKeptImportBytes = 64ull << 20;
     static constexpr size_t kClientKeptImports = 16;
     static constexpr uint64_t kClientKeptImportBytes = 16ull << 20;
+    static constexpr size_t kKeptSweep = 4;
     std::vector<Import *> keptImports_;
     uint64_t keptImportBytes_ = 0;
+    size_t keptSweep_ = 0;
     std::vector<std::unique_ptr<NativeSurface>> nativeSurfaces_;
     uint64_t nativeGeneration_ = 0;
     const Texture *nativeRead(const Texture &source, NativeSurface *&owner, int &error);
@@ -2466,6 +2471,7 @@ private:
     void keepImport(Import *i, DeferredFrees &deferred);
     void dropImport(Import *i, DeferredFrees &deferred, bool wasKept = false);
     Trimmed dropKeptImports(DeferredFrees &deferred);
+    size_t dropOrphanedKept(DeferredFrees &deferred, size_t most);
     static bool surfaceVolatile(const Import *i);
     // lock_ held (alias.cpp): a hold on a span's lease, made at its first alias; the last drop frees what the lease holds
     Lease *leaseSpan(Lease *&lease, const Span &span, Memory from);

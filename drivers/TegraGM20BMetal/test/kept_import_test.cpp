@@ -126,6 +126,50 @@ TEST_F(KeptImport, MildTrimPreservesHotKeptImportsWhileFullTrimDropsAll)
     EXPECT_EQ(dev.keptImports().keptImports, 0u);
 }
 
+// A surface its creator let go (an icon the icon service rendered, stored and dropped): the import was all that held
+// it, its pages wired and charged to the creator's footprint
+TEST_F(KeptImport, ASurfaceOnlyTheImportHoldsIsNotKept)
+{
+    void *pages = nullptr;
+    ASSERT_EQ(posix_memalign(&pages, size_t(getpagesize()), kBytes), 0);
+    CFTypeRef owner = CFDataCreate(nullptr, nullptr, 0);
+    gm20b::Texture t;
+    ASSERT_TRUE(dev.createSurfaceTexture(7001, pages, kBytes, owner, 0, kWidth, kHeight, kPitch, kRGBA8, t, true));
+    ASSERT_NE(t.import, nullptr);
+    const uint64_t handle = t.import->bo.handle;
+    CFRelease(owner);
+    dev.destroyTexture(t);
+    EXPECT_EQ(dev.keptImports().keptImports, 0u);
+    EXPECT_EQ(kernel_model::model.bos.count(handle), 0u);
+    free(pages);
+}
+
+TEST_F(KeptImport, AKeptSurfaceItsCreatorLetsGoGoesBackAtTheNextKeepOrTrim)
+{
+    Surface dropped[2];
+    uint64_t handles[2] = {};
+    for (uint32_t k = 0; k < 2; k++) {
+        ASSERT_EQ(posix_memalign(&dropped[k].pages, size_t(getpagesize()), kBytes), 0);
+        dropped[k].owner = CFDataCreate(nullptr, nullptr, 0);
+        dropped[k].id = 7100 + k;
+        handles[k] = frame(dropped[k]);
+        ASSERT_NE(handles[k], 0u);
+    }
+    EXPECT_EQ(dev.keptImports().keptImports, 2u);
+    CFRelease(dropped[0].owner);
+    const uint64_t held = frame(surfaces[0]);
+    EXPECT_EQ(kernel_model::model.bos.count(handles[0]), 0u) << "the next keep left a surface no one holds";
+    EXPECT_EQ(dev.keptImports().keptImports, 2u);
+    CFRelease(dropped[1].owner);
+    const gm20b::Device::Trimmed mild = dev.trim(false);
+    EXPECT_EQ(mild.keptImports, 0u);
+    EXPECT_EQ(kernel_model::model.bos.count(handles[1]), 0u) << "a mild trim left a surface no one holds";
+    EXPECT_EQ(dev.keptImports().keptImports, 1u);
+    EXPECT_EQ(kernel_model::model.bos.count(held), 1u) << "a surface its creator still holds stays kept";
+    for (Surface &s : dropped)
+        free(s.pages);
+}
+
 TEST_F(KeptImport, VolatileIOSurfaceIsDroppedImmediatelyInsteadOfKeptWired)
 {
     const uint32_t w = 64, h = 64, bpp = 4, bpr = w * bpp, size = bpr * h;
