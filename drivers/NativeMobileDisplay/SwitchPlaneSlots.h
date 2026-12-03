@@ -137,7 +137,7 @@ void planeHoldScanoutBacking(unsigned k, switch_gpu_backing *backing)
 int planeSlotFor(IOMemoryDescriptor *memory, uint64_t low, uint64_t high, bool clean, OSObject *surface = nullptr,
                  bool tiled = false)
 {
-    if (!memory || !memory->metaCast("IOMemoryDescriptor") || high <= low || high - low > kPlaneSlotSpan)
+    if (!memory || !switch_is_memory_descriptor(memory) || high <= low || high - low > kPlaneSlotSpan)
         return -1;
     const uint64_t pages = (memory->getLength() + 4095) & ~4095ULL;
     const uint64_t end = high < pages ? high : pages;

@@ -604,7 +604,7 @@ void tryPipelineNextSwap()
     bool present[native_planes::kLayers] = {};
     native_planes::Layer layers[native_planes::kLayers];
     for (unsigned i = 0; i < native_planes::kLayers; ++i) {
-        OSObject *e = effective[i] && effective[i]->metaCast("IOSurface") ? effective[i] : nullptr;
+        OSObject *e = effective[i] && switch_is_iosurface(effective[i]) ? effective[i] : nullptr;
         if (updated & (1u << i)) {
             present[i] = e != nullptr;
             if (e) {
@@ -624,12 +624,12 @@ void tryPipelineNextSwap()
     if (roles.ui < 0 || roles.plane >= 0 || roles.second >= 0)
         return;
     OSObject *surface = effective[roles.ui];
-    if (!surface || !surface->metaCast("IOSurface") || !directCandidate(surface))
+    if (!surface || !switch_is_iosurface(surface) || !directCandidate(surface))
         return;
     IOMemoryDescriptor *memory = native_legacy_surface_descriptor(surface);
     const uint64_t sourceStride = native_legacy_surface_stride(surface);
     const uint64_t allocation = native_legacy_surface_allocation(surface);
-    if (!memory || !memory->metaCast("IOMemoryDescriptor") ||
+    if (!memory || !switch_is_memory_descriptor(memory) ||
         !native_legacy_surface_bounds(width, height, sourceStride, allocation, memory->getLength()) ||
         native_legacy_surface_width(surface) < width || native_legacy_surface_height(surface) < height ||
         !nativeBgra(native_legacy_surface_format(surface), native_legacy_surface_planes(surface)))
