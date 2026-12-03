@@ -177,6 +177,37 @@ TEST(SdFence, WriteFenceReleasesOnceTargetCompletesAndTracksBarrierClass)
     fence.end(bg, false);
 }
 
+// APFS's transaction flush with the card's cache full (captures 5 and 6 of 2 Dec): 60 metadata writes, then the
+// barrier, with page-ins at tier 0 throughout. What the reads are owed for the slow writes must not hold the barrier's
+// own writes back for long: 60 slow writes are 0.57 s of card time alone. A tier-0 barrier's writes rank with the
+// tier-0 reads and are older, so they go in a row and a UI read waits out what is left of them.
+TEST(SdFence, ASynchronizeWhileWritesAreSlowIsNotHeldByWhatReadsAreOwed)
+{
+    std::vector<Arrival> background;
+    for (int i = 0; i < 60; ++i)
+        background.push_back({static_cast<uint64_t>(i) * 5 * kMs, 198000000 + static_cast<uint64_t>(i) * 24, 8, 0, true});
+    for (int i = 0; i < 600; ++i)
+        background.push_back(
+            {static_cast<uint64_t>(i) * 2500 * kUs, 30000000 + static_cast<uint64_t>(i) * 977, 32, 0, false});
+    for (uint8_t syncKlass : {uint8_t{0}, uint8_t{2}}) {
+        Card card(Rule::kNew, background, 10, 350 * kMs);
+        card.slowWrites();
+        card.syncAt({{300 * kMs, false, syncKlass}});
+        const Result result = card.run();
+        EXPECT_TRUE(result.fenced);
+        EXPECT_TRUE(result.ordered);
+        EXPECT_TRUE(result.writesFirst);
+        EXPECT_TRUE(result.intact);
+        EXPECT_EQ(result.syncsEnded, 1u);
+        std::printf("sync barrier (tier %u) after 60 slow writes under page-ins: sync %.1f ms, worst write %.1f ms, UI "
+                    "10 faults %.1f ms, worst UI request %.1f ms\n",
+                    syncKlass, result.syncWorstNs / 1e6, result.worstWriteNs / 1e6, result.uiTotalNs / 1e6,
+                    result.uiWorstNs / 1e6);
+        EXPECT_LT(result.syncWorstNs, (syncKlass ? 700 : 450) * kMs);
+        EXPECT_LT(result.uiWorstNs, (syncKlass ? 60 : 400) * kMs);
+    }
+}
+
 TEST(SdFence, SyncBarrierNeverStarvesUnderContinuousTierZeroReadFlood)
 {
     std::vector<Arrival> background = scattered(10, kMs, 64, 2, false, 31);
