@@ -32,7 +32,8 @@ TEST(SwitchKindCheck, IOSurfaceIsLookedUpOnceAndIOMemoryDescriptorNever)
 {
     const std::string check = SourceText("../SwitchKindCheck.h");
     const CodeText meta = Block(check, "inline const OSMetaClass *switch_iosurface_meta()");
-    EXPECT_TRUE(meta.before("__atomic_load_n(&switch_iosurface_meta_cache, __ATOMIC_ACQUIRE);", "getMetaClassWithName"));
+    EXPECT_TRUE(
+        meta.before("__atomic_load_n(&switch_iosurface_meta_cache, __ATOMIC_ACQUIRE);", "getMetaClassWithName"));
     EXPECT_TRUE(meta.has("if (meta)\n        return meta;"));
     EXPECT_TRUE(Block(check, "inline bool switch_is_iosurface(const OSMetaClassBase *object)").has("metaCast(meta)"));
     EXPECT_TRUE(Block(check, "inline bool switch_is_memory_descriptor(const OSMetaClassBase *object)")
