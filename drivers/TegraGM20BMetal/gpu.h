@@ -1994,7 +1994,7 @@ private:
     // pooled surface every frame after it drops the last, and an import made again is bound, untiled, cleaned and laid
     // out again (boot 21: 3.4-4 ms of each app-close frame). Oldest first, at most kKeptImports and kKeptImportBytes;
     // trim (idle, memory pressure) gives them all back. Each holds its surface (Import::owner) and wires its pages, so
-    // a client never keeps a surface no one else holds: Metal holds a surface only while a resource over it lives, and
+    // no surface no one else holds is kept: Metal holds a surface only while a resource over it lives, and
     // its pages stay charged to its creator's footprint while we hold them (wired pages count as non-volatile even when
     // the surface is volatile). keepImport looks at kKeptSweep of the kept ones for such a surface each time.
     static constexpr size_t kKeptImports = 256;

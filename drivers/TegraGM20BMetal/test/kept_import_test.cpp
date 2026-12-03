@@ -205,6 +205,37 @@ TEST_F(KeptImport, VolatileIOSurfaceIsDroppedImmediatelyInsteadOfKeptWired)
     CFRelease(surf);
 }
 
+// The render server's kept imports are of apps' surfaces, charged to the app that made each one
+TEST(RenderServerKeptImport, ASurfaceItsAppLetGoIsNotKept)
+{
+    kernel_model::model = {};
+    gm20b::Device dev;
+    std::string err;
+    ASSERT_TRUE(dev.open(harness::emptyPack().c_str(), 0, err, gm20b::Device::Role::RenderServer)) << err;
+    void *pages[2] = {};
+    CFTypeRef owners[2] = {};
+    uint64_t handles[2] = {};
+    for (uint32_t k = 0; k < 2; k++) {
+        ASSERT_EQ(posix_memalign(&pages[k], size_t(getpagesize()), kBytes), 0);
+        owners[k] = CFDataCreate(nullptr, nullptr, 0);
+        gm20b::Texture t;
+        ASSERT_TRUE(dev.createSurfaceTexture(7200 + k, pages[k], kBytes, owners[k], 0, kWidth, kHeight, kPitch, kRGBA8,
+                                             t, true));
+        handles[k] = t.import->bo.handle;
+        if (k == 0)
+            CFRelease(owners[k]);
+        dev.destroyTexture(t);
+    }
+    EXPECT_EQ(kernel_model::model.bos.count(handles[0]), 0u) << "the app's surface outlived the app's hold on it";
+    EXPECT_EQ(dev.keptImports().keptImports, 1u);
+    CFRelease(owners[1]);
+    dev.trim(false);
+    EXPECT_EQ(dev.keptImports().keptImports, 0u);
+    dev.trim();
+    for (void *p : pages)
+        free(p);
+}
+
 TEST(RenderServerKeptImport, Keeps256SmallSurfacesAndDropsOnTrim)
 {
     kernel_model::model = {};
