@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 // QuartzCore 24B119's compute kernels (testdata/ca_compute_24B119.corpus: its blur chain's, its variable blur pyramid's
-// and its backdrop capture's, each at the threadgroup and imageblock size its caller sets) through the system shader
-// compiler's engine, the translator alone: which of them this device makes, and what refuses the rest. A kernel's
-// explicit imageblock is compiled for the encoder's size (setImageblockWidth:height:, compute_key.h's ib field), which
-// the translator places in the threadgroup's shared memory.
+// and its backdrop capture's, each at the threadgroup and imageblock size its caller sets on this device) through the
+// system shader compiler's engine, the translator alone: which of them this device makes, and what refuses the rest. A
+// kernel's explicit imageblock is compiled for the encoder's size (setImageblockWidth:height:, compute_key.h's ib
+// field), which the translator places in the threadgroup's shared memory.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "TegraGM20BCompilerABI.h"
@@ -13,6 +13,7 @@
 #include <gtest/gtest.h>
 #include <cstdio>
 #include <map>
+#include <set>
 
 namespace {
 
@@ -43,15 +44,34 @@ struct CACompute : testing::Test {
         ASSERT_TRUE(engine.open(0, {compiler_test::emptyPack(getenv("TEST_TMPDIR")), root, {}}, why)) << why;
     }
 
-    int32_t compile(const std::string &line, std::string &why, std::string *key = nullptr)
+    // `levels`: the level count of each texture slot the line binds, where it is not the line's own one level (the
+    // pack's reader takes one-level textures alone; the runtime asks with the bound texture's)
+    int32_t compile(const std::string &line, std::string &why, std::string *key = nullptr,
+                    const std::map<uint32_t, uint32_t> &levels = {})
     {
         const std::vector<gm20b::CompileRequest> asked = made.of({line});
         if (asked.size() != 1)
             return why = "the line makes " + std::to_string(asked.size()) + " requests", TegraGM20BCompileFailed;
+        gm20b::CompileRequest r = asked[0];
+        for (NmbDirectBoundTexture &t : r.kernel.textures) {
+            const auto deeper = levels.find(t.slot);
+            if (deeper == levels.end())
+                continue;
+            char was[64], now[64];
+            snprintf(was, sizeof was, "%u:%llu:%llu:1:", t.slot, (unsigned long long)t.pixelFormat,
+                     (unsigned long long)t.textureType);
+            snprintf(now, sizeof now, "%u:%llu:%llu:%u:", t.slot, (unsigned long long)t.pixelFormat,
+                     (unsigned long long)t.textureType, deeper->second);
+            const size_t at = r.key.find(was);
+            if (at == std::string::npos)
+                return why = "no texture " + std::to_string(t.slot) + " in the key", TegraGM20BCompileFailed;
+            r.key.replace(at, strlen(was), now);
+            t.levels = deeper->second;
+        }
         if (key)
-            *key = asked[0].key;
+            *key = r.key;
         switch_compiler::Prepared p;
-        if (!switch_compiler::prepare(gm20b::encodeRequest(asked[0]), 0, system, p, why))
+        if (!switch_compiler::prepare(gm20b::encodeRequest(r), 0, system, p, why))
             return TegraGM20BCompileFailed;
         std::string entry;
         return engine.compile(p, entry, why);
@@ -61,7 +81,7 @@ struct CACompute : testing::Test {
 TEST_F(CACompute, EachKernelIsMadeAtItsCallersImageblockSizeOrRefusedForItsNamedReason)
 {
     const std::vector<std::string> lines = compiler_test::corpusLines(getenv("SWITCH_CA_COMPUTE"));
-    ASSERT_GE(lines.size(), 30u);
+    ASSERT_EQ(lines.size(), 24u);
     for (const std::string &line : lines) {
         const std::string function = functionOf(line);
         std::string why;
@@ -97,6 +117,55 @@ TEST_F(CACompute, AKernelsKeyNamesItsImageblockSizeAndTheKernelIsNotMadeWithoutO
     unsized.erase(at, strlen(" ib=32,32"));
     EXPECT_EQ(compile(unsized, why, &key), TegraGM20BCompileRefused) << why;
     EXPECT_EQ(key.find(" | ib="), std::string::npos) << key;
+}
+
+// The variable blur's pyramid is one texture of several levels: its copy writes level 0 of it and its downsample reads
+// a level and writes the next, both through texture 1. The runtime asks for each kernel with the pyramid's level count
+// (compute_key.h computeTextures), and the engine makes it at any
+TEST_F(CACompute, TheVariableBlursKernelsAreMadeOverAPyramidOfLevels)
+{
+    size_t made = 0;
+    for (const std::string &line : compiler_test::corpusLines(getenv("SWITCH_CA_COMPUTE"))) {
+        const std::string function = functionOf(line);
+        const bool copy = function == "variable_blur_copy_base_mip_compute";
+        if (!copy && function != "variable_blur_downsample_compute_agx2")
+            continue;
+        for (uint32_t levels : {2u, 4u, 7u}) {
+            std::string why, key;
+            const std::map<uint32_t, uint32_t> pyramid = copy ? std::map<uint32_t, uint32_t>{{1, levels}}
+                                                              : std::map<uint32_t, uint32_t>{{0, levels}, {1, levels}};
+            EXPECT_EQ(compile(line, why, &key, pyramid), TegraGM20BCompileMade)
+                << function << " at " << levels << " levels: " << why;
+            EXPECT_NE(key.find("1:115:2:" + std::to_string(levels) + ":1:"), std::string::npos) << key;
+            ++made;
+        }
+    }
+    EXPECT_EQ(made, 6u);
+}
+
+// The pack's lines (precompile/corpus.log) hold each kernel of the blur chain at the three formats the device has
+// bound Core Animation's luma kernels over (which of them a blur surface has is the device's to show): every such line
+// is made, so the pack's making of them refuses none. Not the variable blur's two: the pack's reader takes one-level
+// textures alone (pack/kernel_shapes.h parseTextures), so no line can name their pyramid and the device's compiler
+// makes them where they are first dispatched
+TEST_F(CACompute, ThePacksLinesOfTheseKernelsAreEachMade)
+{
+    std::set<std::string> listed, packed;
+    for (const std::string &line : compiler_test::corpusLines(getenv("SWITCH_CA_COMPUTE")))
+        if (!kRefused.count(functionOf(line)))
+            listed.insert(functionOf(line));
+    for (const std::string &line : compiler_test::corpusLines(getenv("SWITCH_CORPUS"))) {
+        if (line.rfind("D ", 0) != 0 || line.find(" ib=") == std::string::npos ||
+            line.find(" os=24B119 ") == std::string::npos ||
+            line.find("lib=/System/Library/Frameworks/QuartzCore.framework/default.metallib") == std::string::npos)
+            continue;
+        std::string why;
+        EXPECT_EQ(compile(line, why), TegraGM20BCompileMade) << line << ": " << why;
+        packed.insert(functionOf(line));
+    }
+    listed.erase("variable_blur_copy_base_mip_compute");
+    listed.erase("variable_blur_downsample_compute_agx2");
+    EXPECT_EQ(packed, listed);
 }
 
 #else
