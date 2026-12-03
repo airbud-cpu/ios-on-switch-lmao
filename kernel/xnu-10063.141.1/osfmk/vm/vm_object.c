@@ -103,6 +103,7 @@
 #include <vm/vm_phantom_cache.h>
 #endif
 #include <switch/prefetch_vm.h>
+#include <switch/pmap_hint.h>
 
 #if VM_OBJECT_ACCESS_TRACKING
 uint64_t vm_object_access_tracking_reads = 0;
@@ -6616,20 +6617,24 @@ uint64_t switch_decmpfs_aligned, switch_decmpfs_aligned_pages;
 #define SWITCH_DECMPFS_CHUNK_ALIGN 1  /* 0: page-ins as XNU sizes them (an A/B build); the counters stay */
 #endif
 
-static void
-switch_cluster_chunk_align(vm_object_t object, vm_object_offset_t *start, vm_size_t *length, vm_size_t limit,
-    vm_object_fault_info_t fault_info)
+/*
+ * Switch: grows a page-in [*start, *start + *length) towards [lo, hi) through the absent pages around it only (never
+ * bridging a resident or busy page), within the file, the faulting map entry's range and the pager's (and a throttled
+ * thread's) limit, and not when free memory is below the free target (where preheat backs off too). The object is
+ * locked. Returns whether it grew.
+ */
+static bool
+switch_cluster_grow(vm_object_t object, vm_object_offset_t *start, vm_size_t *length, vm_size_t limit,
+    vm_object_fault_info_t fault_info, vm_object_offset_t lo, vm_object_offset_t hi)
 {
-	const uint32_t          chunk = vnode_pager_get_decmpfs_chunk(object->pager);
-	vm_object_offset_t      object_size, lo, hi, s, e;
+	vm_object_offset_t      object_size, s, e;
 	uint32_t                throttle_limit = (uint32_t)MIN(limit, UINT32_MAX);
 
-	if (!SWITCH_DECMPFS_CHUNK_ALIGN || chunk == 0 || chunk < PAGE_SIZE ||
-	    vm_page_free_count + vm_page_cleaned_count < vm_page_free_target) {
-		return;
+	if (vm_page_free_count + vm_page_cleaned_count < vm_page_free_target) {
+		return false;
 	}
 	if (vnode_pager_get_object_size(object->pager, &object_size) != KERN_SUCCESS) {
-		return;
+		return false;
 	}
 	/* a throttled thread's page-in stays within its throttle size, as preheat does */
 	if (vnode_pager_get_throttle_io_limit(object->pager, &throttle_limit) == KERN_SUCCESS && throttle_limit < limit) {
@@ -6638,8 +6643,6 @@ switch_cluster_chunk_align(vm_object_t object, vm_object_offset_t *start, vm_siz
 	object_size = round_page_64(object_size);
 	s = *start;
 	e = *start + *length;
-	lo = s & ~(vm_object_offset_t)(chunk - 1);
-	hi = (e + chunk - 1) & ~(vm_object_offset_t)(chunk - 1);
 	if (hi > object_size) {
 		hi = object_size;
 	}
@@ -6653,7 +6656,7 @@ switch_cluster_chunk_align(vm_object_t object, vm_object_offset_t *start, vm_siz
 		}
 	}
 	if (hi <= lo || s < lo || e > hi || hi - lo > limit) {
-		return;
+		return false;
 	}
 	while (s > lo && vm_page_lookup(object, s - PAGE_SIZE_64) == VM_PAGE_NULL) {
 		s -= PAGE_SIZE_64;
@@ -6662,15 +6665,72 @@ switch_cluster_chunk_align(vm_object_t object, vm_object_offset_t *start, vm_siz
 		e += PAGE_SIZE_64;
 	}
 	if (s == *start && e == *start + *length) {
+		return false;
+	}
+	*start = s;
+	*length = (vm_size_t)(e - s);
+	return true;
+}
+
+static void
+switch_cluster_chunk_align(vm_object_t object, vm_object_offset_t *start, vm_size_t *length, vm_size_t limit,
+    vm_object_fault_info_t fault_info)
+{
+	const uint32_t          chunk = vnode_pager_get_decmpfs_chunk(object->pager);
+	const vm_size_t         asked = *length;
+
+	if (!SWITCH_DECMPFS_CHUNK_ALIGN || chunk == 0 || chunk < PAGE_SIZE) {
+		return;
+	}
+	if (!switch_cluster_grow(object, start, length, limit, fault_info,
+	    *start & ~(vm_object_offset_t)(chunk - 1),
+	    (*start + asked + chunk - 1) & ~(vm_object_offset_t)(chunk - 1))) {
 		return;
 	}
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_KPROF) && SWITCH_KPROF
 	os_atomic_inc(&switch_decmpfs_aligned, relaxed);
-	os_atomic_add(&switch_decmpfs_aligned_pages, (uint64_t)((e - s - *length) >> PAGE_SHIFT), relaxed);
+	os_atomic_add(&switch_decmpfs_aligned_pages, (uint64_t)((*length - asked) >> PAGE_SHIFT), relaxed);
+#else
+	(void)asked;
 #endif
-	*start = s;
-	*length = (vm_size_t)(e - s);
 }
+
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
+/*
+ * Switch: a fault on a shared cache object asks for its 64 KiB block (vm_fault_page: the whole block from the shared
+ * region pager, a cluster hint of the block's size from the file behind it), and the shared region pager then faults
+ * that block's pages from the file one at a time, each with what is left of its request as the hint. Preheat ignores a
+ * hint for default behaviour: at its floor it centres two pages on the first and stops at a resident page, so one
+ * block reached the card as up to four commands of 0.6 to 0.8 ms each. A page-in of a file marked for blocks grows to
+ * the whole blocks it touches, so its pages are all there for a 64 KiB mapping; one of a shared cache file that is not
+ * (it is only ever read through the pager) grows forward over the hint. Either way the block is one command.
+ */
+static void
+switch_cluster_hint_align(vm_object_t object, vm_object_offset_t *start, vm_size_t *length, vm_size_t limit,
+    vm_object_fault_info_t fault_info, vm_object_offset_t fault_offset)
+{
+	uint64_t        first = 0, last = 0;
+
+	if (PAGE_SHIFT != 14 || fault_info == NULL || fault_info->cluster_size <= PAGE_SIZE) {
+		return;
+	}
+	if (!object->vo_contig_eligible) {
+		const vm_object_offset_t wanted = fault_offset + round_page(fault_info->cluster_size);
+
+		if (object->object_is_shared_cache) {
+			(void)switch_cluster_grow(object, start, length, limit, fault_info, *start,
+			    MAX(*start + *length, wanted));
+		}
+		return;
+	}
+	if (fault_info->cluster_size != SWITCH_PMAP_HINT_SIZE ||
+	    !switch_vm_contig_block_start(*start, object->vo_contig_phase, PAGE_SHIFT, &first) ||
+	    !switch_vm_contig_block_start(*start + *length - PAGE_SIZE_64, object->vo_contig_phase, PAGE_SHIFT, &last)) {
+		return;
+	}
+	(void)switch_cluster_grow(object, start, length, limit, fault_info, first, last + SWITCH_PMAP_HINT_SIZE);
+}
+#endif
 
 
 __private_extern__ void
@@ -7008,6 +7068,9 @@ out:
 		*length = max_length;
 	}
 	if (object->pager != MEMORY_OBJECT_NULL && !object->internal) {
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
+		switch_cluster_hint_align(object, start, length, switch_limit, fault_info, orig_start);
+#endif
 		switch_cluster_chunk_align(object, start, length, switch_limit, fault_info);
 	}
 
