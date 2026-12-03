@@ -4223,6 +4223,7 @@ reactivate_secluded_page:
 		/* it's been used but we do need to grab a page... */
 	}
 
+	SWITCH_VM_PAGE_HOT_CLEAR(mem);
 	vm_page_unlock_queues();
 
 
@@ -4369,6 +4370,15 @@ vm_page_release(
 			mem->vmp_realtime = false;
 			vm_page_realtime_count--;
 		}
+		if (!page_queues_locked) {
+			vm_page_unlock_queues();
+		}
+	}
+	if (__improbable(mem->vmp_switch_hot)) {
+		if (!page_queues_locked) {
+			vm_page_lock_queues();
+		}
+		SWITCH_VM_PAGE_HOT_CLEAR(mem);
 		if (!page_queues_locked) {
 			vm_page_unlock_queues();
 		}
@@ -4822,6 +4832,7 @@ vm_page_free_prepare_queues(
 	if (__improbable(mem->vmp_switch_prefetched)) {
 		mem->vmp_switch_prefetched = FALSE;
 	}
+	SWITCH_VM_PAGE_HOT_CLEAR(mem);
 
 	if (VM_PAGE_WIRED(mem)) {
 		assert(mem->vmp_wire_count > 0);
@@ -5032,6 +5043,11 @@ vm_page_free_list(
 					mem->vmp_realtime = false;
 					vm_page_realtime_count--;
 				}
+				vm_page_unlock_queues();
+			}
+			if (__improbable(mem->vmp_switch_hot)) {
+				vm_page_lock_queues();
+				SWITCH_VM_PAGE_HOT_CLEAR(mem);
 				vm_page_unlock_queues();
 			}
 
@@ -7122,6 +7138,8 @@ did_consider:
 					m1->vmp_realtime = false;
 					m2->vmp_switch_prefetched = m1->vmp_switch_prefetched;
 					m1->vmp_switch_prefetched = FALSE;
+					m2->vmp_switch_hot = m1->vmp_switch_hot;
+					m1->vmp_switch_hot = FALSE;
 
 					/*
 					 * If m1 had really been reusable,
@@ -7563,6 +7581,9 @@ vm_page_do_delayed_work(
 			} else if (dwp->dw_mask & DW_vm_page_speculate) {
 				if (__improbable(dwp->dw_mask & DW_vm_page_switch_prefetched)) {
 					m->vmp_switch_prefetched = TRUE;
+					if (switch_vm_resident_replay_marks() && !VM_PAGE_OBJECT(m)->internal) {
+						SWITCH_VM_PAGE_HOT_SET_LOCKED(m);
+					}
 				}
 				vm_page_speculate(m, TRUE);
 			} else if (dwp->dw_mask & DW_enqueue_cleaned) {

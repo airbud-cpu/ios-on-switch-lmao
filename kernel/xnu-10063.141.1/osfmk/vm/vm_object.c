@@ -1157,6 +1157,9 @@ vm_object_cache_evict(
 
 				ep_moved++;
 			} else {
+#if SWITCH_RESIDENT_COUNTS
+				switch_vm_resident_count_reclaim(object->object_is_shared_cache, p->vmp_switch_hot, true);
+#endif
 #if CONFIG_PHANTOM_CACHE
 				vm_phantom_cache_add_ghost(p);
 #endif

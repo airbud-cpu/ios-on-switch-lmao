@@ -339,7 +339,7 @@ struct vm_page {
 #if HAS_MTE
 		uint8_t                 vmp_ts_wanted:1;    /* This tag storage page is wanted for reclaim (O&P) */
 #else
-		uint8_t                 __vmp_reserved2:1;
+		uint8_t                 vmp_switch_hot:1;   /* in the resident set, switch/resident.h (P) */
 #endif
 		uint8_t                 vmp_switch_prefetched:1; /* page brought in by boot prefetch (O&P) */
 	};

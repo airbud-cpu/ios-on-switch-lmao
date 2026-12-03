@@ -47,6 +47,9 @@
 #   xnu_cluster_hint_source_test  both trees' vm_object.c: a page-in carrying a 64 KiB block hint grows to whole blocks
 #                            (or forward over the shared region pager's hint) through absent pages only, under the
 #                            chunk alignment's limits
+#   switch_resident_test     kernel/switch/include/switch/resident.h: when the scan passes over a page of the
+#                            resident set, its budget and how it gives way; both trees' hooks and where they clear
+#                            the page bit
 #   xnu_diag_pagein_test     kernel/switch/diag/pagein.h: a window's file pager reads and busy-page waits by process
 #                            and file, a file named by a read, full tables counted, the line; both trees' file pager
 #                            and page sleep reporting to it
@@ -1608,6 +1611,48 @@ host_test(
         "//kernel/xnu-12377.121.6/osfmk:vm/vm_pageout.c",
         "//kernel/xnu-12377.121.6/osfmk:vm/vm_resident.c",
         "//kernel/xnu-12377.121.6/osfmk:vm/vm_upl.c",
+    ],
+    includes = ["."],
+)
+
+# --- kernel/switch/include/switch/resident.h, kernel/switch/vm/resident_line.h -------------------------------------
+copy_file(
+    name = "switch_resident_hdr",
+    src = "//kernel/switch:include/switch/resident.h",
+    out = "switch/resident.h",
+)
+
+copy_file(
+    name = "switch_resident_line_hdr",
+    src = "//kernel/switch:vm/resident_line.h",
+    out = "switch/resident_line.h",
+)
+
+host_test(
+    name = "switch_resident_test",
+    srcs = [
+        "switch/resident.h",
+        "switch/resident_line.h",
+        "switch_resident_test.cpp",
+    ],
+    data = [
+        "//kernel/switch:include/switch/resident.h",
+        "//kernel/switch:objects.bzl",
+        "//kernel/switch:vm/resident.c",
+        "//kernel/xnu-10063.141.1/osfmk:vm/bsd_vm.c",
+        "//kernel/xnu-10063.141.1/osfmk:vm/vm_fault.c",
+        "//kernel/xnu-10063.141.1/osfmk:vm/vm_object.c",
+        "//kernel/xnu-10063.141.1/osfmk:vm/vm_page.h",
+        "//kernel/xnu-10063.141.1/osfmk:vm/vm_pageout.c",
+        "//kernel/xnu-10063.141.1/osfmk:vm/vm_phantom_cache.c",
+        "//kernel/xnu-10063.141.1/osfmk:vm/vm_resident.c",
+        "//kernel/xnu-12377.121.6/osfmk:vm/bsd_vm.c",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_fault.c",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_object.c",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_page_internal.h",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_pageout.c",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_phantom_cache.c",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_resident.c",
     ],
     includes = ["."],
 )
