@@ -73,6 +73,8 @@ struct AsyncPresentState {
     uint64_t activeGeneration = 1;
     uint32_t directSlotPinnedMask = 0;
     switch_display::DirectSlotOwner slotOwner;
+    static_assert(switch_display::DirectSlotOwner::kMostOut + 1 <= decltype(fromWorker)::kCapacity,
+                  "every prepare out and the one failed offer must fit in the result queue");
     IOWorkLoop *workerLoop = nullptr;
     IOInterruptEventSource *workerSource = nullptr;
     IOInterruptEventSource *gateDoneSource = nullptr;
@@ -382,7 +384,7 @@ void presentWorkerRun()
                 }
             }
         }
-        // The gate gets the slots back only by draining this result.
+        // The gate gets the slots back only by draining this result. Cannot fail: DirectSlotOwner::kMostOut.
         if (!asyncPresent->fromWorker.push(res))
             panic("SwitchDisplay: the present worker's result queue is full; the gate stopped draining it");
         if (asyncPresent->gateDoneSource)
@@ -479,7 +481,7 @@ bool queueAsyncPrepare(const OriginalLegacySwapRequest *request, OSObject *surfa
                        uint64_t stride, uint64_t allocation, uint32_t width, uint32_t height, bool directAllowed,
                        bool gpuCopyAllowed, bool bypass, uint64_t kickAt, bool hasPlaneChange)
 {
-    if (!asyncPresentReady() || !asyncPresent->pipeline.canQueuePrepare())
+    if (!asyncPresentReady() || !asyncPresent->pipeline.canQueuePrepare() || !asyncPresent->slotOwner.canPost())
         return false;
     const int slotIndex = asyncPresent->pipeline.queuePrepare(request, kickAt, hasPlaneChange);
     if (slotIndex == switch_display::AsyncPresentPipeline<const OriginalLegacySwapRequest *>::kNone)
