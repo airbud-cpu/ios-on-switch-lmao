@@ -275,7 +275,7 @@ TEST(SwitchPrefetchRecordSource, TheSaveCarriesNothingFromTheLastList)
     EXPECT_THAT(next, HasSubstr("switch_prefetch_log_ranges(log, groups, group_count, ranges"));
 
     const std::string prefetch = SourceText("../switch/vm/prefetch.c");
-    const std::string replay = between(prefetch, "static uint32_t switch_prefetch_replay_runs(", "\n}\n");
+    const std::string replay = between(prefetch, "uint32_t switch_prefetch_replay_runs(", "\n}\n");
     const size_t vget = replay.find("switch_prefetch_vget_regular(");
     const size_t kept = replay.find("files[file_count++] = file;");
     ASSERT_NE(kept, std::string::npos);

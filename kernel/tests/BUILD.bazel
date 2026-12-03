@@ -1586,7 +1586,10 @@ host_test(
     data = [
         "//kernel/switch:shutdown/shutdown.c",
         "//kernel/switch:vm/prefetch.c",
+        "//kernel/switch:vm/prefetch_load.c",
+        "//kernel/switch:vm/prefetch_pace.h",
         "//kernel/switch:vm/prefetch_save.c",
+        "//kernel/switch:vm/prefetch_user.c",
         "//kernel/switch:vm/prefetch_vnode.c",
         "//kernel/switch:vm/prefetch_vm.c",
         "//kernel/xnu-10063.141.1/bsd:kern/kern_exec.c",

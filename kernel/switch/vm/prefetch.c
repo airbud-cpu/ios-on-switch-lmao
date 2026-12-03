@@ -19,6 +19,7 @@
 #include <sys/param.h>
 #include <sys/resource.h>
 #include <sys/systm.h>
+#include <switch/resident.h>
 #include <sys/vnode.h>
 #include <vm/vnode_pager.h>
 #if XNU_12377_121_6
@@ -26,11 +27,6 @@
 #endif
 
 extern kern_return_t thread_terminate(thread_t);
-
-static const char *const k_cryptex_images[SWITCH_PREFETCH_CRYPTEX_COUNT] = {
-    SWITCH_SYSTEM_CRYPTEX_IMAGE,
-    SWITCH_APP_CRYPTEX_IMAGE,
-};
 
 static struct {
     struct switch_prefetch_ready ready;
@@ -57,6 +53,26 @@ static struct {
 void switch_prefetch_list_path(char *out, size_t size)
 {
     (void)snprintf(out, size, "%s.boot-prefetch", SWITCH_SYSTEM_CRYPTEX_IMAGE);
+}
+
+void switch_prefetch_user_list_path(char *out, size_t size)
+{
+    (void)snprintf(out, size, "%s.user-prefetch", SWITCH_SYSTEM_CRYPTEX_IMAGE);
+}
+
+uint64_t switch_prefetch_replay_list_bytes(void)
+{
+    return g_prefetch.replay_list_bytes;
+}
+
+static inline mount_t switch_prefetch_mount_at(unsigned index);
+
+void switch_prefetch_mounts(mount_t *mounts, const fsid_t **fsids)
+{
+    for (unsigned v = 0; v < SWITCH_PREFETCH_VOLUME_COUNT; ++v) {
+        mounts[v] = switch_prefetch_mount_at(v);
+    }
+    *fsids = g_prefetch.fsids;
 }
 
 static inline mount_t switch_prefetch_mount_at(unsigned index)
@@ -160,153 +176,8 @@ static void switch_prefetch_diag_tick(thread_call_param_t p0 __unused, thread_ca
 }
 #endif
 
-static bool switch_prefetch_mount_uuid(mount_t mp, fsid_t fsid, const char *pinned_uuid_str, uint8_t out[16],
-                                       vfs_context_t ctx)
-{
-    mount_t busy_mp = switch_prefetch_busy_mount(mp, fsid);
-    if (busy_mp != NULL) {
-        struct vfs_attr vfa;
-        VFSATTR_INIT(&vfa);
-        VFSATTR_WANTED(&vfa, f_uuid);
-        const bool ok = vfs_getattr(busy_mp, &vfa, ctx) == 0 && VFSATTR_IS_SUPPORTED(&vfa, f_uuid) &&
-                        !switch_prefetch_uuid_is_zero(vfa.f_uuid);
-        vfs_unbusy(busy_mp);
-        if (ok) {
-            memcpy(out, vfa.f_uuid, 16u);
-            return true;
-        }
-    }
-    return pinned_uuid_str != NULL && switch_prefetch_parse_uuid(pinned_uuid_str, out) &&
-           !switch_prefetch_uuid_is_zero(out);
-}
-
-static bool switch_prefetch_expected_key(struct switch_prefetch_header *key)
-{
-    memset(key, 0, sizeof(*key));
-    memcpy(key->magic, SWITCH_PREFETCH_LIST_V3_MAGIC, 8);
-    key->version = SWITCH_PREFETCH_LIST_VERSION;
-    key->header_bytes = sizeof(*key);
-    vfs_context_t ctx = vfs_context_kernel();
-    for (unsigned i = 0; i < SWITCH_PREFETCH_CRYPTEX_COUNT; ++i) {
-        vnode_t vp = NULLVP;
-        if (vnode_open(k_cryptex_images[i], FREAD | O_NOFOLLOW_ANY, 0, 0, &vp, ctx) != 0) {
-            return false;
-        }
-        struct vnode_attr va;
-        VATTR_INIT(&va);
-        VATTR_WANTED(&va, va_data_size);
-        VATTR_WANTED(&va, va_fileid);
-        VATTR_WANTED(&va, va_modify_time);
-        const bool ok = vnode_isreg(vp) && vnode_getattr(vp, &va, ctx) == 0 && VATTR_IS_SUPPORTED(&va, va_data_size) &&
-                        VATTR_IS_SUPPORTED(&va, va_fileid) && VATTR_IS_SUPPORTED(&va, va_modify_time);
-        vnode_close(vp, FREAD, ctx);
-        if (!ok) {
-            return false;
-        }
-        key->images[i].bytes = va.va_data_size;
-        key->images[i].file_id = va.va_fileid;
-        key->images[i].mtime_sec = va.va_modify_time.tv_sec;
-        key->images[i].mtime_nsec = va.va_modify_time.tv_nsec;
-    }
-    if (!switch_prefetch_mount_uuid(switch_prefetch_mount_at(SWITCH_PREFETCH_VOL_ROOT),
-                                    g_prefetch.fsids[SWITCH_PREFETCH_VOL_ROOT], SWITCH_OS_VOLUME_UUID, key->root_uuid,
-                                    ctx)) {
-        return false;
-    }
-    if (!switch_prefetch_mount_uuid(switch_prefetch_mount_at(SWITCH_PREFETCH_VOL_DATA),
-                                    g_prefetch.fsids[SWITCH_PREFETCH_VOL_DATA], NULL, key->data_uuid, ctx)) {
-        return false;
-    }
-    return true;
-}
-
-static int switch_prefetch_read_all(vnode_t vp, void *buf, size_t len, off_t offset, vfs_context_t ctx)
-{
-    uint8_t *dst = (uint8_t *)buf;
-    size_t done = 0;
-    while (done < len) {
-        const size_t remain = len - done;
-        const int chunk = remain > (1u << 20) ? (int)(1u << 20) : (int)remain;
-        int resid = chunk;
-        const int err = vn_rdwr(UIO_READ, vp, (caddr_t)(dst + done), chunk, offset + (off_t)done, UIO_SYSSPACE,
-                                IO_NOAUTH, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
-        if (err != 0) {
-            return err;
-        }
-        if (resid != 0) {
-            return EIO;
-        }
-        done += (size_t)chunk;
-    }
-    return 0;
-}
-
-static struct switch_prefetch_run *switch_prefetch_load_list(const struct switch_prefetch_header *expected,
-                                                             uint32_t *count_out, size_t *alloc_bytes_out,
-                                                             const char **why_out)
-{
-    *count_out = 0;
-    *alloc_bytes_out = 0;
-    *why_out = "absent";
-    char path[192];
-    switch_prefetch_list_path(path, sizeof(path));
-    vfs_context_t ctx = vfs_context_kernel();
-    vnode_t vp = NULLVP;
-    if (vnode_open(path, FREAD | O_NOFOLLOW_ANY, 0, 0, &vp, ctx) != 0) {
-        return NULL;
-    }
-    struct switch_prefetch_run *runs = NULL;
-    size_t body_bytes = 0;
-    const char *why = NULL;
-    struct vnode_attr va;
-    VATTR_INIT(&va);
-    VATTR_WANTED(&va, va_data_size);
-    struct switch_prefetch_header header;
-    char magic[8];
-    if (!vnode_isreg(vp) || vnode_getattr(vp, &va, ctx) != 0 || !VATTR_IS_SUPPORTED(&va, va_data_size)) {
-        why = "not a regular file";
-    } else if (va.va_data_size < 8u) {
-        why = "too short";
-    } else if (switch_prefetch_read_all(vp, magic, sizeof(magic), 0, ctx) != 0) {
-        why = "read failed";
-    } else if (memcmp(magic, SWITCH_PREFETCH_LIST_V2_MAGIC, 8) == 0) {
-        why = "another format";
-    } else if (va.va_data_size < sizeof(header)) {
-        why = "too short";
-    } else if (switch_prefetch_read_all(vp, &header, sizeof(header), 0, ctx) != 0) {
-        why = "read failed";
-    } else if ((why = switch_prefetch_header_refusal(&header, expected, SWITCH_PREFETCH_MAX_RUNS)) != NULL) {
-    } else if (va.va_data_size != sizeof(header) + (size_t)header.runs * sizeof(struct switch_prefetch_run)) {
-        why = "torn (short list)";
-    } else {
-        body_bytes = (size_t)header.runs * sizeof(struct switch_prefetch_run);
-        runs = (struct switch_prefetch_run *)kalloc_data(body_bytes, Z_WAITOK);
-        if (runs == NULL) {
-            why = "no memory";
-        } else if (switch_prefetch_read_all(vp, runs, body_bytes, (off_t)sizeof(header), ctx) != 0) {
-            why = "read failed";
-        }
-    }
-    vnode_close(vp, FREAD, ctx);
-    if (why == NULL) {
-        why = switch_prefetch_validate_runs(&header, runs, body_bytes);
-    }
-    if (why != NULL) {
-        if (runs != NULL) {
-            kfree_data(runs, body_bytes);
-        }
-        *why_out = why;
-        return NULL;
-    }
-    *count_out = header.runs;
-    *alloc_bytes_out = body_bytes;
-    *why_out = NULL;
-    return runs;
-}
-
-/* files: run_count slots for the files it opens, which the save names this boot's reads by. Returns how many. */
-static uint32_t switch_prefetch_replay_runs(const struct switch_prefetch_run *runs, uint32_t run_count,
-                                            struct switch_named_file *files)
+uint32_t switch_prefetch_replay_runs(const struct switch_prefetch_run *runs, uint32_t run_count,
+                                     struct switch_named_file *files, bool user)
 {
     uint64_t list_bytes = 0;
     for (uint32_t i = 0; i < run_count; ++i) {
@@ -315,7 +186,8 @@ static uint32_t switch_prefetch_replay_runs(const struct switch_prefetch_run *ru
     g_prefetch.replay_list_bytes = list_bytes;
     g_prefetch.replay_skipped_bytes = 0;
     const uint64_t list_vm_pages = (list_bytes + PAGE_SIZE - 1u) >> PAGE_SHIFT;
-    const uint64_t bound = switch_vm_prefetch_begin(list_vm_pages, current_thread());
+    const uint64_t bound = user ? (switch_vm_prefetch_begin_user(current_thread()) ? list_vm_pages : 0u)
+                                : switch_vm_prefetch_begin(list_vm_pages, current_thread());
     if (bound == 0u) {
         switch_vm_prefetch_end_replay();
         switch_vm_prefetch_forget_replay_thread();
@@ -337,7 +209,8 @@ static uint32_t switch_prefetch_replay_runs(const struct switch_prefetch_run *ru
 
     for (uint32_t i = 0; i < run_count; ++i) {
         const uint64_t due_abs =
-            start_abs + switch_pace_run_due_s(runs[i].when, SWITCH_PREFETCH_LOOKAHEAD_S) * second_abs;
+            user ? start_abs
+                 : start_abs + switch_pace_run_due_s(runs[i].when, SWITCH_PREFETCH_LOOKAHEAD_S) * second_abs;
         if (mach_absolute_time() < due_abs) {
             if (vp != NULLVP) {
                 vnode_put(vp);
@@ -348,6 +221,10 @@ static uint32_t switch_prefetch_replay_runs(const struct switch_prefetch_run *ru
             if (!switch_vm_prefetch_wait_until(due_abs)) {
                 break;
             }
+        }
+        /* The user list's pages are only worth reading while the resident set would keep them. */
+        if (user && !switch_vm_resident_has_room()) {
+            break;
         }
         if (!switch_vm_prefetch_can_issue_now()) {
             /* Release any vnode iocount before blocking so unmount never waits on the replay thread. */
@@ -443,7 +320,9 @@ static void switch_prefetch_thread(void *parameter, wait_result_t w __unused)
             os_log(OS_LOG_DEFAULT, "SwitchBootPrefetch: off this boot (volume identity unavailable)");
         } else if (switch_vm_prefetch_boot_stop_reason() == SWITCH_PREFETCH_STOP_NONE) {
             const char *why = NULL;
-            runs = switch_prefetch_load_list(&key, &run_count, &runs_bytes, &why);
+            char path[192];
+            switch_prefetch_list_path(path, sizeof(path));
+            runs = switch_prefetch_load_list(path, &key, &run_count, &runs_bytes, &why);
             if (runs == NULL) {
                 os_log(OS_LOG_DEFAULT, "SwitchBootPrefetch: no list to replay (%s); this boot records one", why);
             } else if (run_count != 0u) {
@@ -467,7 +346,7 @@ static void switch_prefetch_thread(void *parameter, wait_result_t w __unused)
 #endif
 
     if (runs != NULL && switch_vm_prefetch_replay_stop_reason() == SWITCH_PREFETCH_STOP_NONE) {
-        file_count = switch_prefetch_replay_runs(runs, run_count, files);
+        file_count = switch_prefetch_replay_runs(runs, run_count, files, false);
     }
     if (runs != NULL) {
         kfree_data(runs, runs_bytes);
@@ -490,43 +369,56 @@ static void switch_prefetch_thread(void *parameter, wait_result_t w __unused)
     switch_vm_prefetch_finish();
 
     const uint32_t appended = switch_cluster_record_stop();
-    if (stop_reason == SWITCH_PREFETCH_STOP_BOOT_COMPLETE && have_key && log != NULL) {
+    const bool boot_complete = stop_reason == SWITCH_PREFETCH_STOP_BOOT_COMPLETE && have_key;
+    struct switch_prefetch_coverage coverage = {0};
+    bool save_boot = false;
+    if (boot_complete && log != NULL) {
         uint64_t replayed_pages = 0;
         uint64_t used_pages = 0;
         uint64_t reclaimed_pages = 0;
         switch_vm_prefetch_counts(&replayed_pages, &used_pages, &reclaimed_pages);
         const uint32_t entries = appended < SWITCH_PREFETCH_LOG_ENTRIES ? appended : SWITCH_PREFETCH_LOG_ENTRIES;
-        const struct switch_prefetch_coverage coverage = {
-            .list_loaded = list_loaded,
-            .replay_stopped_by_pressure = switch_vm_prefetch_replay_stop_reason() == SWITCH_PREFETCH_STOP_PRESSURE,
-            .list_bytes = g_prefetch.replay_list_bytes,
-            .skipped_bytes = g_prefetch.replay_skipped_bytes,
-            .replayed_bytes = replayed_pages << PAGE_SHIFT,
-            .used_bytes = used_pages << PAGE_SHIFT,
-            .reclaimed_bytes = reclaimed_pages << PAGE_SHIFT,
-            .logged_bytes = switch_prefetch_logged_bytes(log, entries),
-            .appended = appended,
-            .log_capacity = SWITCH_PREFETCH_LOG_ENTRIES,
-        };
-        if (switch_prefetch_should_save(&coverage)) {
-            mount_t mounts[SWITCH_PREFETCH_VOLUME_COUNT];
-            for (unsigned v = 0; v < SWITCH_PREFETCH_VOLUME_COUNT; ++v) {
-                mounts[v] = switch_prefetch_mount_at(v);
-            }
-            switch_prefetch_save_next(&log, log_bytes, appended, files, file_count, &key, mounts, g_prefetch.fsids,
-                                      SWITCH_PREFETCH_VOLUME_COUNT);
-        }
-#if DEVELOPMENT || DEBUG
-        else {
-            const uint64_t miss_bytes =
-                coverage.logged_bytes > coverage.used_bytes ? coverage.logged_bytes - coverage.used_bytes : 0u;
-            os_log(OS_LOG_DEFAULT,
-                   "SwitchBootPrefetch: list kept (warm: %llu MiB replayed, %llu used, %llu miss, %llu skipped)",
-                   coverage.replayed_bytes >> 20, coverage.used_bytes >> 20, miss_bytes >> 20,
-                   coverage.skipped_bytes >> 20);
-        }
-#endif
+        coverage.list_loaded = list_loaded;
+        coverage.replay_stopped_by_pressure = switch_vm_prefetch_replay_stop_reason() == SWITCH_PREFETCH_STOP_PRESSURE;
+        coverage.list_bytes = g_prefetch.replay_list_bytes;
+        coverage.skipped_bytes = g_prefetch.replay_skipped_bytes;
+        coverage.replayed_bytes = replayed_pages << PAGE_SHIFT;
+        coverage.used_bytes = used_pages << PAGE_SHIFT;
+        coverage.reclaimed_bytes = reclaimed_pages << PAGE_SHIFT;
+        coverage.logged_bytes = switch_prefetch_logged_bytes(log, entries);
+        coverage.appended = appended;
+        coverage.log_capacity = SWITCH_PREFETCH_LOG_ENTRIES;
+        save_boot = switch_prefetch_should_save(&coverage);
     }
+
+    /* The window's record starts before the boot list's save, which waits up to a minute for the system to go quiet:
+     * the first unlock falls in that minute. The coverage above is read first, as the user replay restarts the pace. */
+    struct switch_prefetch_user user = {0};
+    if (boot_complete) {
+        switch_prefetch_user_begin(&key, &user);
+    }
+
+    if (save_boot) {
+        char path[192];
+        switch_prefetch_list_path(path, sizeof(path));
+        const struct switch_prefetch_save_target target = {path, "boot", SWITCH_PREFETCH_CAP_PAGES,
+                                                           SWITCH_PREFETCH_LOG_ENTRIES};
+        mount_t mounts[SWITCH_PREFETCH_VOLUME_COUNT];
+        const fsid_t *fsids = NULL;
+        switch_prefetch_mounts(mounts, &fsids);
+        switch_prefetch_save_next(&log, log_bytes, appended, files, file_count, &key, mounts, fsids,
+                                  SWITCH_PREFETCH_VOLUME_COUNT, &target);
+    }
+#if DEVELOPMENT || DEBUG
+    else if (boot_complete && log != NULL) {
+        const uint64_t miss_bytes =
+            coverage.logged_bytes > coverage.used_bytes ? coverage.logged_bytes - coverage.used_bytes : 0u;
+        os_log(OS_LOG_DEFAULT,
+               "SwitchBootPrefetch: list kept (warm: %llu MiB replayed, %llu used, %llu miss, %llu skipped)",
+               coverage.replayed_bytes >> 20, coverage.used_bytes >> 20, miss_bytes >> 20,
+               coverage.skipped_bytes >> 20);
+    }
+#endif
 
     if (log != NULL) {
         kfree_data(log, log_bytes);
@@ -534,6 +426,7 @@ static void switch_prefetch_thread(void *parameter, wait_result_t w __unused)
     if (files != NULL) {
         kfree_data(files, files_bytes);
     }
+    switch_prefetch_user_finish(&key, &user);
 
     __atomic_store_n(&g_prefetch.thread_done, 1u, __ATOMIC_SEQ_CST);
     thread_wakeup((event_t)&g_prefetch.done_event);
