@@ -450,6 +450,8 @@ static void splitCommittedRange(SwitchMetalCommandBuffer *cb)
         return;
 #endif
     SwitchMetalSegment &range = cb->_segs[cb->_segNext];
+    if (range.afterAhead)
+        return;
     const SwitchMetalCommandPlan &plan = cb->_plan;
     size_t count = 0;
     for (size_t at = range.from; at < range.to;) {
@@ -549,6 +551,7 @@ void gm20bPipelineSplit(SwitchMetalCommandBuffer *cb)
                 SwitchMetalSegment rest = range;
                 rest.from = range.to = uint32_t(at);
                 rest.gpuWait = false;
+                rest.afterAhead = true;
                 cb->_segs.insert(cb->_segs.begin() + ptrdiff_t(cb->_segNext) + 1, rest);
                 SWITCH_METAL_STAT(gm20b::frameCpuCounts().splits.fetch_add(1, std::memory_order_relaxed));
             }

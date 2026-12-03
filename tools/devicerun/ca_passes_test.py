@@ -156,6 +156,21 @@ class Report(unittest.TestCase):
         self.assertIn('    2  format 115 with 4 levels', report)
         self.assertIn('    1  copy_base reads format 550 with 1 levels, stores format 115 with 4 levels', report)
 
+    def test_the_fresh_queue_is_reported_by_process(self) -> None:
+        records = [record('[switch] fresh waiting 3 named 0', 1), record('[switch] fresh waiting 2 named 1', 2)]
+        records += [record('[switch] fresh waiting 0 named 2', 3), off(3)]
+        records += [record('[switch] fresh waiting 7 named 0', 4, pid=90), off(1, pid=90)]
+        capture = ca_passes.parse(records)
+        self.assertEqual(capture.fresh, {69: [(3, 0), (2, 1), (0, 2)], 90: [(7, 0)]})
+        self.assertEqual((capture.frames, capture.unparsed, capture.missing), ([], [], 0))
+        text = ca_passes.report(capture, each=False)
+        self.assertIn(
+            'fresh queue, pid 69: 3 submissions; waiting after each: min 0 median 2 max 3; 2 named a waiting object '
+            '(3 objects)',
+            text,
+        )
+        self.assertIn('fresh queue, pid 90: 1 submissions; waiting after each: min 7 median 7 max 7; 0 named', text)
+
     def test_unmatched_and_lost_lines_are_reported(self) -> None:
         text = ca_passes.report(ca_passes.parse([record('[9][RENDER] odd', 100), off(4, dropped=3)]), each=False)
         self.assertIn('1 lines the pattern does not match', text)

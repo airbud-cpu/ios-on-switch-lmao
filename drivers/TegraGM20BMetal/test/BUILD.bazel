@@ -6124,6 +6124,32 @@ BUDGET_BUILDS = RECORD_COST_BUILDS + [
     deps = ["//kits/SwitchGM20B:classes"],
 ) for suffix, extra in BUDGET_BUILDS]
 
+# What a capture of Core Animation's passes keeps of the fresh queue at each raw submission, and the frame line's count
+# (facade_fresh_count_test.cpp)
+facade_test(
+    name = "facade_fresh_count_test",
+    srcs = [
+        "facade_compute.h",
+        "facade_fresh_count_test.cpp",
+        "glass_frame.h",
+        "scale_frames.h",
+    ],
+)
+
+# What a glass frame costs the submit worker encoded ahead of its commit against encoded whole at the commit, and
+# with Private textures the process holds that no frame names (frame_ahead_cost_test.cpp), in the same three builds
+[facade_test(
+    name = "frame_ahead_cost" + suffix.replace("_o2", "") + "_test",
+    size = "medium",
+    srcs = [
+        "frame_ahead_cost_test.cpp",
+        "frame_budget.h",
+        "scale_frames.h",
+    ],
+    copts = extra,
+    plugin = "_host" + suffix,
+) for suffix, extra in BUDGET_BUILDS]
+
 # The budget of a render state's first use (frame_budget_states_test.cpp), in the same three builds: a test of its own
 # because the kernel model's header defines its calls, so one test holds it in one source file
 [facade_test(

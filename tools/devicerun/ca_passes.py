@@ -27,6 +27,11 @@ While a capture is open the driver adds lines of its own among them (ca_pass_log
 may store as it is made, with its format and level count, and each dispatch over one, with the formats of the texture
 it reads and of the pyramid it stores. The report prints them as two small tables: what Core Animation's compute
 variable blur was handed.
+
+It also adds a line at each raw submission of a command buffer: how many textures and buffers the process has made
+that no submission has named yet (they wait in the driver's fresh queue for their first contents), and how many of
+them this submission named. Any process with the driver can be asked (the notification's last part is its name), so
+the report says, by process, whether anything waited while it drew.
 """
 
 import argparse
@@ -46,6 +51,7 @@ FACT_TEXTURE = re.compile(
     r'^\[switch\] texture format (?P<format>\d+) levels (?P<levels>\d+) size (?P<size>\d+x\d+) '
     r'usage (?P<usage>0x[0-9a-f]+)$'
 )
+FACT_FRESH = re.compile(r'^\[switch\] fresh waiting (?P<waiting>\d+) named (?P<named>\d+)$')
 FACT_DISPATCH = re.compile(
     r'^\[switch\] dispatch (?P<kernel>\S+) source format (?P<source>\d+) levels (?P<source_levels>\d+) '
     r'into format (?P<format>\d+) levels (?P<levels>\d+)$'
@@ -151,6 +157,8 @@ class Capture:
     # levels, format, levels) of each dispatch over one
     textures: Counter = field(default_factory=Counter)
     dispatches: Counter = field(default_factory=Counter)
+    # by process, each raw submission's (waiting, named): what waited in the fresh queue and what it named of that
+    fresh: dict[int, list[tuple[int, int]]] = field(default_factory=dict)
 
     @property
     def missing(self) -> int:
@@ -175,6 +183,11 @@ def parse(records: Iterable[dict]) -> Capture:
             continue
         capture.seen += 1
         texture, dispatch = FACT_TEXTURE.match(kept['line']), FACT_DISPATCH.match(kept['line'])
+        fresh = FACT_FRESH.match(kept['line'])
+        if fresh:
+            at = capture.fresh.setdefault(record.get('processID', 0), [])
+            at.append((int(fresh['waiting']), int(fresh['named'])))
+            continue
         if texture:
             capture.textures[(int(texture['format']), int(texture['levels']))] += 1
             continue
@@ -229,6 +242,20 @@ def pyramid_tables(capture: Capture) -> list[str]:
     return out
 
 
+def fresh_table(capture: Capture) -> list[str]:
+    """Return, by process, what waited in the fresh queue at its submissions and what they named of it."""
+    out = []
+    for process, submissions in sorted(capture.fresh.items()):
+        waiting = [w for w, _ in submissions]
+        naming = sum(1 for _, n in submissions if n)
+        out.append(
+            f'fresh queue, pid {process}: {len(submissions)} submissions; waiting after each: min {min(waiting)} '
+            f'median {_median(waiting)} max {max(waiting)}; {naming} named a waiting object '
+            f'({sum(n for _, n in submissions)} objects)'
+        )
+    return out
+
+
 def report(capture: Capture, each: bool) -> str:
     frames, unparsed = capture.frames, capture.unparsed
     out = [f'{len(frames)} frames, {sum(len(f.passes) for f in frames)} pass lines']
@@ -238,6 +265,7 @@ def report(capture: Capture, each: bool) -> str:
         out.append(f'{len(unparsed)} lines the pattern does not match, the first:')
         out += [f'  {line}' for line in unparsed[:5]]
     out += pyramid_tables(capture)
+    out += fresh_table(capture)
     if not frames:
         return '\n'.join(out)
     counted = [f.counted for f in frames]
@@ -275,7 +303,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     capture = parse(records)
     print(report(capture, args.frames))
-    return 0 if capture.frames else 1
+    return 0 if capture.frames or capture.fresh else 1
 
 
 if __name__ == '__main__':

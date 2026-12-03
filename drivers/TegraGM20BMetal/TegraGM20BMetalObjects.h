@@ -160,11 +160,53 @@ inline uint32_t gm20bPlanSlotOf(void *object)
 }
 @end
 
+class SwitchMetalFreshMark;
+// TegraGM20BMetalFresh.mm: the queue's entry of the object that holds `mark`, which is being freed, removed
+void gm20bFreshGone(const SwitchMetalFreshMark *mark);
+
+// Whether a texture or a buffer may wait in the fresh queue for its first contents (TegraGM20BMetalFresh.mm), held by
+// the object and naming its entry there. Raised before the object is queued and lowered only by the thread that took
+// it out, after it did: while it is queued its mark is up, so nothing looks in the queue for an object whose mark is
+// down. A mark that is up may be stale (the object taken out and its mark not yet lowered), which costs a look that
+// finds nothing. Whatever handed a thread the object ordered that thread after the object's creation, which raised
+// the mark. An object freed while it waits takes its entry with it, so the queue holds no entry of a freed object.
+class SwitchMetalFreshMark {
+public:
+    SwitchMetalFreshMark() = default;
+    SwitchMetalFreshMark(const SwitchMetalFreshMark &) = delete;
+    SwitchMetalFreshMark &operator=(const SwitchMetalFreshMark &) = delete;
+
+    ~SwitchMetalFreshMark()
+    {
+        if (raised())
+            gm20bFreshGone(this);
+    }
+
+    void raise()
+    {
+        waits_.store(true, std::memory_order_release);
+    }
+
+    void lower()
+    {
+        waits_.store(false, std::memory_order_release);
+    }
+
+    bool raised() const
+    {
+        return waits_.load(std::memory_order_acquire);
+    }
+
+private:
+    std::atomic<bool> waits_{false};
+};
+
 @interface SwitchMetalBuffer : SwitchMetalObject {
 @public
     gm20b::Buffer _raw;
     MTLResourceOptions _options;
     std::atomic<bool> _gpuDirty;  // the GPU wrote it since the CPU last read it
+    SwitchMetalFreshMark _freshWaits;
     void (^_deallocator)(void *, NSUInteger);
     SwitchMetalHeap *_heap;
     uint64_t _heapBytes;  // what it counts against its heap outside the arena
@@ -200,6 +242,7 @@ enum class SwitchMetalShareable : uint8_t {
     SwitchMetalTextureKind _kind;
     std::atomic<bool> _gpuWrites;   // its surface was declared GPU-written (surfaceGpuWrites)
     std::atomic<bool> _readAsData;  // a blit copied out of it or a kernel took it, as recorded (resolve_rule.h)
+    SwitchMetalFreshMark _freshWaits;
     MTLTextureDescriptor *_descriptor;
     IOSurfaceRef _surface;
     IOSurfaceRef _vicDstSurface;
@@ -484,6 +527,8 @@ struct SwitchMetalSegment {
     // The range before it laid predicated loops: it waits for the ranges before it to retire, and where one of their
     // loops would have run past its copies what follows that loop is laid down first (loop_ranges.h continuation)
     bool held = false;
+    // The remainder inserted after an ahead prefix: kept as one committed range rather than sliced into extra jobs.
+    bool afterAhead = false;
 };
 
 // A counter sample a pass descriptor's attachment asks for (TegraGM20BMetalCounterEncode.mm): at the tape position of its encoder's

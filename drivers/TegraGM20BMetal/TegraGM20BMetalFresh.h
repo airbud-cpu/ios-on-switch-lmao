@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 // A new Private texture of the driver's own memory starts as Apple's GPUs start one (fresh.h), and a new buffer on a span
-// no CPU zeroed reads zeros: both written by the copy engine on the raw channel ahead of the first submission that may
-// reach them (fresh_queue.h). Stale pool memory never shows through.
+// no CPU zeroed reads zeros: both written by the copy engine on the raw channel ahead of the first submission that
+// names them (fresh_queue.h). Stale pool memory never shows through. One that waits for its first use is found by its
+// own mark (SwitchMetalFreshMark), from the resources a submission names: it costs a submission that does not name it
+// nothing.
 #pragma once
 #import "TegraGM20BMetalInternal.h"
 #include <vector>
@@ -14,6 +16,10 @@ void establishFreshBuffer(SwitchMetalBuffer *b);
 // ahead of its first use
 bool freshFills(SwitchMetalTexture *t, MTLTextureDescriptor *d);
 bool gm20bHasFreshPending();
+// Whether `cb`'s recorded operations name any texture or buffer currently waiting for its first contents
+bool gm20bCommandBufferNamesFresh(SwitchMetalCommandBuffer *cb);
+// How many textures and buffers wait for their first use: for a diagnostic, as it takes the queue's lock
+size_t gm20bFreshWaiting();
 
 // The fresh textures a raw submission writes ahead of its commands: made after the submission began and before its first
 // command, kept by the command buffer until it completes once submitted() says it went through, else given back.
