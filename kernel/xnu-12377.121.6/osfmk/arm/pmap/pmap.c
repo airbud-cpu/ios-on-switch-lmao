@@ -6957,16 +6957,11 @@ switch_pmap_enter_unmanaged_hint64(
 		pmap_unlock(pmap, PMAP_LOCK_EXCLUSIVE);
 		return KERN_FAILURE;
 	}
-	for (uint32_t i = 0; i < SWITCH_PMAP_HINT_HW_PTES; ++i) {
-		if (os_atomic_load(&pte_p[i], relaxed) != ARM_PTE_EMPTY) {
-			pmap_unlock(pmap, PMAP_LOCK_EXCLUSIVE);
-			return KERN_FAILURE;
-		}
+	switch_pmap_hint_bbm_ctx_t bbm_ctx = { .pmap = pmap };
+	if (!switch_pmap_hint_install_block((uint64_t *)pte_p, va, base_pte, &switch_pmap_hint_bbm_ops, &bbm_ctx)) {
+		pmap_unlock(pmap, PMAP_LOCK_EXCLUSIVE);
+		return KERN_FAILURE;
 	}
-	for (uint32_t i = 0; i < SWITCH_PMAP_HINT_HW_PTES; ++i) {
-		os_atomic_store(&pte_p[i], base_pte + ((pt_entry_t)i << SWITCH_PMAP_HINT_HW_SHIFT), relaxed);
-	}
-	FLUSH_PTE();
 	__builtin_arm_isb(ISB_SY);
 	SWITCH_HINT_COUNT(switch_hint_installed);
 
