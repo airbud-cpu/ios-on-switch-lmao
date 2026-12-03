@@ -316,11 +316,13 @@ std::vector<std::array<uint32_t, 3>> textureEntries(const gm20b::PackKernel &ker
 }
 
 // The pack's lines (precompile/corpus.log) hold each kernel of the blur chain at the three formats the device has
-// bound Core Animation's luma kernels over (which of them a blur surface has is the device's to show), and the variable
+// bound Core Animation's luma kernels over (which of them a blur surface has is the device's to show), the variable
 // blur's two over pyramids of every level count Core Animation gives one (one to seven:
-// CA::OGL::compute_variable_blur_parameters 0x184523554) in each: every such line is made, so the pack's making of
-// them refuses none, and the build's own pack (//gpu/seed:pack) holds the kernel each names with the texture entries
-// the engine gave it, each level view's level among them
+// CA::OGL::compute_variable_blur_parameters 0x184523554) in each, and its base copy from each extended-range format
+// into a half-float pyramid, an extended-range context's. Every such line is made, so the pack's making of them refuses
+// none, and the build's own pack (//gpu/seed:pack) holds the kernel each names with the texture entries the engine gave
+// it, each level view's level among them. A copy from another format than its pyramid's is the device's compiler's at
+// its first dispatch, and the harvest's after.
 TEST_F(CACompute, ThePacksLinesOfTheseKernelsAreEachMade)
 {
     static const std::string kKernel = "kernel | ";
