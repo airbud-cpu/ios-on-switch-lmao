@@ -3,9 +3,14 @@
 //
 // UVFSService reads that partition from the raw device, one small read at a time, each sent after the one before
 // has returned: the queue never holds two to merge. A walk of the FAT in 8 KiB reads, or of a directory in single
-// sectors, was one card command and one interrupt per read (capture 34 of 2 Dec: 1073 commands in 1.3 s). Once a run of
-// reads continues from where the last ended, one command reads kSwitchSdAheadSectors into a buffer and the reads that
-// fall inside it are copied from there.
+// sectors, was one card command and one interrupt per read (capture 34 of 2 Dec: 1073 commands in 1.3 s). Once
+// kSwitchSdAheadRun reads in a row have each continued from where the last ended, one command reads
+// kSwitchSdAheadSectors into a buffer and the reads that fall inside it are copied from there.
+//
+// The run is that long because the other half of that traffic is directory records: one sector, then the next four
+// queued together (which the queue merges by itself), then a jump. Filling on the third read made those 536 ms of card
+// time into 850 (the captured requests replayed on 0.58 ms + 10 us per KiB); at eight it is 403 ms, and the FAT walks
+// of captures 3, 4 and 12 go from 902 commands to 96.
 //
 // The buffer is good only while no write to the partition has been queued since its fill was: `writes` is the files
 // window's SwitchSdWriteFence::submitted, which every queued write of that window raises under the queue's lock. The
@@ -16,7 +21,7 @@
 
 constexpr uint32_t kSwitchSdAheadSectors = 256 * 1024 / 512;
 constexpr uint32_t kSwitchSdAheadMaxRead = 32 * 1024 / 512;
-constexpr unsigned kSwitchSdAheadRun = 2;
+constexpr unsigned kSwitchSdAheadRun = 8;
 
 struct SwitchSdReadAhead {
     uint64_t lba = 0;
