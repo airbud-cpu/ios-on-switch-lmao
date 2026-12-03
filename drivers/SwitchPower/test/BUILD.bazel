@@ -16,6 +16,8 @@
 #                                    its state line, and the GPU clock count's thermal sample
 #   switch_thermal_shutdown_test     software shutdown below the hardware trip, its RTC record, the reset cause decoding
 #   switch_monotonic_base_test       SwitchMonotonicBase.h: kern.monotonicclock never reads below the previous boot's
+#   switch_thermal_rung_gate_test    SwitchThermalRungGate.h: the diode's and PLLX's cap trips and the fan to the CPU
+#                                    governor's interaction rung
 #   switch_thermal_dfll_test         SwitchThermalDfll.h against a stand-in SwitchThermal: a DFLL failure fails that
 #                                    raise and the next raise runs the same path; only -ENODEV ends the DFLL mode; no
 #                                    sleep in SwitchThermal.cpp where governor signals or ALERT wait
@@ -231,6 +233,14 @@ host_test(
         'SWITCH_EMC_CPP=\\"$(rootpath //drivers/SwitchPower:SwitchEMC.cpp)\\"',
         'SWITCH_EMC_CLOCK_H=\\"$(rootpath //drivers/SwitchPower:SwitchEMCClock.h)\\"',
         'SWITCH_EMC_FIXED_H=\\"$(rootpath //drivers/SwitchPower:SwitchEMCFixed.h)\\"',
+    ],
+)
+
+host_test(
+    name = "switch_thermal_rung_gate_test",
+    srcs = [
+        "switch_thermal_rung_gate_test.cpp",
+        "//drivers/SwitchPower:SwitchThermalRungGate.h",
     ],
 )
 
