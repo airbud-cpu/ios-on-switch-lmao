@@ -3,7 +3,8 @@
 // opened by metal_prepare): the instructions each call Core Animation makes costs the thread that makes it, the submit
 // worker's per pass and per draw with the model's own work taken off, and the kernel calls of a frame by who made them.
 // Two shapes: a light frame (boot 21's scale animation: 15 passes, 90 draws) and a Control Center shaped one (117
-// passes that change target every pass, each element's intermediates made from a heap and handed back). Each step has a
+// passes that change target every pass, each element's intermediates made from a heap and handed back). The kernel
+// answers compression as the Switch's does, so the targets are compressed memory as the render server's are. Each step has a
 // ceiling a little over what it measures, so it cannot creep, and a target in the owner's terms (frame_budget.h
 // kInstructionsPerUs): the table printed and written to frame_budget.txt is the gap between them.
 #include "frame_budget.h"
@@ -127,6 +128,8 @@ const Opened &opened()
         const std::string pack = harness::writePack(harness::packKey(MTLPixelFormatBGRA8Unorm), {}, {}, true, "", {},
                                                     {sampled, transform, colour});
         const std::string metallib = harness::writeMetallib();
+        // as the Switch's kernel answers: a private texture of a heap is compressed memory from the device's pool
+        kernel_model::model.infoFlags |= TegraGM20BInfoCompression;
         metal_prepare(pack.c_str(), 0);
         id<MTLDevice> device = harness::open(pack);
         if (!device)
@@ -157,7 +160,7 @@ uint32_t levelSide(uint32_t side, int level)
 }
 
 struct Scene {
-    std::vector<id<MTLTexture>> framebuffers, targets;
+    std::vector<id<MTLTexture>> framebuffers, targets, kept;
     std::vector<MTLTextureDescriptor *> levels;
     id<MTLHeap> heap;
     id<MTLBuffer> vertices, indices;
@@ -184,8 +187,10 @@ Scene &scene()
         }
         for (int i = 0; i < 4; i++)
             s.targets.push_back([device newTextureWithDescriptor:descriptor(kWidth, kHeight)]);
-        for (int level = 0; level <= kLevels; level++)
+        for (int level = 0; level <= kLevels; level++) {
             s.levels.push_back(descriptor(levelSide(kWidth, level), levelSide(kHeight, level)));
+            s.kept.push_back([device newTextureWithDescriptor:s.levels.back()]);
+        }
         MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
         hd.size = 64u << 20;
         hd.storageMode = MTLStorageModePrivate;
@@ -274,26 +279,27 @@ void lightFrame(Meter &m, id<MTLCommandBuffer> cb, int passes, int draws, uint32
 
 // Control Center's shape: two passes of the scene, sixteen glass elements of seven passes each (a copy of the scene, a
 // downsample chain, two blurs and the composite back) whose five intermediates come from the heap and go back to it,
-// two more over the scene, then the framebuffer's: 117 passes, 129 draws, 80 heap textures
-void glassFrame(Meter &m, id<MTLCommandBuffer> cb, uint32_t frame)
+// two more over the scene, then the framebuffer's: 117 passes, 129 draws, 80 heap textures. Without `heap` the
+// intermediates are textures kept across frames; `draws`: each element pass's
+void glassFrame(Meter &m, id<MTLCommandBuffer> cb, uint32_t frame, bool heap = true, int draws = 1)
 {
     Scene &s = scene();
     id<MTLTexture> dest = s.targets[0];
     pass(m, cb, dest, true, nil, 4, frame);
     pass(m, cb, dest, false, nil, 4, frame);
     for (int element = 0; element < kElements; element++) {
-        std::vector<id<MTLTexture>> levels(size_t(kLevels) + 1);
-        for (int level = 0; level <= kLevels; level++)
+        std::vector<id<MTLTexture>> levels = s.kept;
+        for (int level = 0; heap && level <= kLevels; level++)
             step(m, HeapTexture, [&] {
                 levels[size_t(level)] = [s.heap newTextureWithDescriptor:s.levels[size_t(level)]];
             });
-        pass(m, cb, levels[0], true, dest, 1, frame);
+        pass(m, cb, levels[0], true, dest, draws, frame);
         for (int level = 1; level < kLevels; level++)
-            pass(m, cb, levels[size_t(level)], true, levels[size_t(level - 1)], 1, frame);
-        pass(m, cb, levels[kLevels], true, levels[kLevels - 1], 1, frame);
-        pass(m, cb, levels[kLevels - 1], true, levels[kLevels], 1, frame);
-        pass(m, cb, dest, false, levels[kLevels - 1], 1, frame);
-        for (int level = 0; level <= kLevels; level++)
+            pass(m, cb, levels[size_t(level)], true, levels[size_t(level - 1)], draws, frame);
+        pass(m, cb, levels[kLevels], true, levels[kLevels - 1], draws, frame);
+        pass(m, cb, levels[kLevels - 1], true, levels[kLevels], draws, frame);
+        pass(m, cb, dest, false, levels[kLevels - 1], draws, frame);
+        for (int level = 0; heap && level <= kLevels; level++)
             step(m, HeapTextureFree, [&] {
                 [levels[size_t(level)] makeAliasable];
                 levels[size_t(level)] = nil;
@@ -305,18 +311,20 @@ void glassFrame(Meter &m, id<MTLCommandBuffer> cb, uint32_t frame)
 }
 
 struct Shape {
-    int passes, draws;  // passes 0: the glass frame
+    int passes, draws;  // passes 0: the glass frame, of `draws` draws an element pass (-1: one)
+    bool heap = true;
 };
 
 // What one frame cost: the recording thread by step, the submit worker's instructions less the model's, and the kernel
 // calls each made by method
 struct Cost {
     Meter meter;
-    uint64_t worker = UINT64_MAX;
+    uint64_t worker = UINT64_MAX, housekeeping = UINT64_MAX;
     uint64_t callsRecording[kMethods] = {}, callsOthers[kMethods] = {};
 };
 
-Cost frame(const Shape &shape, uint32_t number, uint64_t workerTid)
+// `housekeepingTid`: the thread that makes compressed memory and trims what went idle (comp.cpp), 0 before it exists
+Cost frame(const Shape &shape, uint32_t number, uint64_t workerTid, uint64_t housekeepingTid = 0)
 {
     const Opened &o = opened();
     Cost c;
@@ -324,6 +332,7 @@ Cost frame(const Shape &shape, uint32_t number, uint64_t workerTid)
     @autoreleasepool {
         k.reset();
         const uint64_t worker0 = threadInstructions(workerTid);
+        const uint64_t housekeeping0 = housekeepingTid ? threadInstructions(housekeepingTid) : 0;
         id<MTLCommandBuffer> cb = nil;
         step(c.meter, NewCommandBuffer, [&] {
             cb = [o.queue commandBuffer];
@@ -338,7 +347,7 @@ Cost frame(const Shape &shape, uint32_t number, uint64_t workerTid)
         if (shape.passes)
             lightFrame(c.meter, cb, shape.passes, shape.draws, number);
         else
-            glassFrame(c.meter, cb, number);
+            glassFrame(c.meter, cb, number, shape.heap, shape.draws < 0 ? 1 : shape.draws);
         step(c.meter, Commit, [&] {
             [cb commit];
         });
@@ -348,6 +357,8 @@ Cost frame(const Shape &shape, uint32_t number, uint64_t workerTid)
         [cb waitUntilCompleted];
         EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted) << cb.error.description.UTF8String;
         const uint64_t worker1 = threadInstructions(workerTid);
+        if (housekeepingTid)
+            c.housekeeping = threadInstructions(housekeepingTid) - housekeeping0;
         if (worker0 != UINT64_MAX && worker1 != UINT64_MAX)
             c.worker = worker1 - worker0 - std::min(worker1 - worker0, k.modelOthers.load());
         for (size_t i = 0; i < kMethods; i++) {
@@ -362,16 +373,16 @@ constexpr int kWarm = 8, kRounds = 24;
 // The submit worker's ceilings, in instructions: a light frame, and a pass of the glass frame with all it encodes. What
 // a pass and a draw more cost it is printed only: the difference of two frames' counts moves with how much of each
 // the worker encoded before its commit.
-constexpr double kWorkerLightFrame = 660000, kWorkerGlassPass = 18500;
+constexpr double kWorkerLightFrame = 820000, kWorkerGlassPass = 31000;
 
 // The cheapest of the measured rounds, each step and thread on its own: a busy host only ever adds
-Cost fewest(const Shape &shape, uint64_t workerTid)
+Cost fewest(const Shape &shape, uint64_t workerTid, uint64_t housekeepingTid)
 {
     Cost best;
     for (uint64_t &s : best.meter.spent)
         s = UINT64_MAX;
     for (int round = 0; round < kWarm + kRounds; round++) {
-        const Cost c = frame(shape, uint32_t(round), workerTid);
+        const Cost c = frame(shape, uint32_t(round), workerTid, housekeepingTid);
         if (round < kWarm)
             continue;
         for (int s = 0; s < kSteps; s++) {
@@ -379,6 +390,7 @@ Cost fewest(const Shape &shape, uint64_t workerTid)
             best.meter.calls[s] = c.meter.calls[s];
         }
         best.worker = std::min(best.worker, c.worker);
+        best.housekeeping = round == kWarm ? c.housekeeping : std::max(best.housekeeping, c.housekeeping);
         for (size_t i = 0; i < kMethods; i++) {
             best.callsRecording[i] = c.callsRecording[i];
             best.callsOthers[i] = c.callsOthers[i];
@@ -422,9 +434,13 @@ TEST(GM20BFrameBudget, EachStepOfAFrameUnderItsCeiling)
     ASSERT_NE(worker, 0u);
     ASSERT_NE(threadInstructions(worker), UINT64_MAX) << "this host counts no other thread's instructions";
 
-    const Cost light = fewest({15, 90}, worker), morePasses = fewest({30, 90}, worker),
-               moreDraws = fewest({15, 180}, worker);
-    const Cost glass = fewest({0, 0}, worker);
+    (void)frame({0, -1}, 0, worker);
+    const uint64_t housekeeping = threadNamed("com.brunostjohn.switch.gm20b.comp");
+    ASSERT_NE(housekeeping, 0u);
+    const Cost light = fewest({15, 90}, worker, housekeeping), morePasses = fewest({30, 90}, worker, housekeeping),
+               moreDraws = fewest({15, 180}, worker, housekeeping), glass = fewest({0, -1}, worker, housekeeping),
+               keptGlass = fewest({0, -1, false}, worker, housekeeping),
+               emptyGlass = fewest({0, 0}, worker, housekeeping);
     const char *at = getenv("TEST_UNDECLARED_OUTPUTS_DIR");
     std::ofstream report(std::string(at ? at : harness::dir().c_str()) + "/frame_budget.txt");
     char line[512];
@@ -459,6 +475,18 @@ TEST(GM20BFrameBudget, EachStepOfAFrameUnderItsCeiling)
              "recording thread %s; other threads %s\n",
              callList(light.callsRecording).c_str(), callList(light.callsOthers).c_str(),
              callList(glass.callsRecording).c_str(), callList(glass.callsOthers).c_str());
+    put(line);
+    snprintf(line, sizeof line,
+             "frame budget: a glass frame whose intermediates are kept textures: recording thread %.0f us, worker "
+             "%llu instructions (%.0f a pass); one whose element passes draw nothing: recording thread %.0f us, worker "
+             "%llu (%.0f a pass)\n",
+             double(keptGlass.meter.total()) / kInstructionsPerUs, (unsigned long long)keptGlass.worker,
+             double(keptGlass.worker) / 117, double(emptyGlass.meter.total()) / kInstructionsPerUs,
+             (unsigned long long)emptyGlass.worker, double(emptyGlass.worker) / 117);
+    put(line);
+    snprintf(line, sizeof line,
+             "frame budget: the housekeeping thread's most instructions in a frame: light %llu, glass %llu\n",
+             (unsigned long long)light.housekeeping, (unsigned long long)glass.housekeeping);
     put(line);
     // the recording thread only enqueues: a frame makes no kernel call from it, and the worker one promise and two jobs
     EXPECT_EQ(sum(light.callsRecording), 0u);
