@@ -127,6 +127,10 @@ notification it had heard was fresh. When delivery works, sent, heard and vsync 
 fail, the render thread hardly waits, and the callback runs before T. A display that does not publish the key, as a
 J181 does not, reads "not offered": nothing is sent and the callback runs just after T.
 
+A kernel with the swap-stage tracepoints also splits each of the render thread's swap submits: the whole submit, our
+validateSwap, our kick (with the async prepare inside it), the family's share (the rest of the submit) and the Mach
+trap around it, whose remainder is IPC and the user client.
+
 The report's Release-buffer info section reads the archive: the display's first send (debug kernels) and every
 "dropped release buffer info" line the family logged, with the most in one second. A drop every frame means the family
 is logging on the hot path.
