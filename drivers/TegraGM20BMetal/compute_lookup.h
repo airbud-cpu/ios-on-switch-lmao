@@ -42,20 +42,21 @@ inline bool operator<(const BoundSampler &a, const BoundSampler &b)
 }
 
 struct ComputeBindingText {
-    std::string memory, textures, samplers;
+    std::string memory, textures, samplers, imageblock;
 };
 
 struct ComputeSpecialization {
     std::array<uint32_t, 3> threads = {};
     bool regionMode = false;
+    std::array<uint32_t, 2> imageblock = {};  // setImageblockWidth:height:
     std::vector<std::pair<uint32_t, uint32_t>> memory;
     std::vector<BoundTexture> textures;
     std::vector<BoundSampler> samplers;
 
     bool operator<(const ComputeSpecialization &b) const
     {
-        return std::tie(threads, regionMode, memory, textures, samplers) <
-               std::tie(b.threads, b.regionMode, b.memory, b.textures, b.samplers);
+        return std::tie(threads, regionMode, imageblock, memory, textures, samplers) <
+               std::tie(b.threads, b.regionMode, b.imageblock, b.memory, b.textures, b.samplers);
     }
 
     bool operator==(const ComputeSpecialization &b) const
@@ -71,6 +72,15 @@ struct ComputeSpecialization {
     bool bindSampler(uint32_t slot, const BoundSampler *value)
     {
         return bind(samplers, slot, value);
+    }
+
+    bool bindImageblock(uint32_t width, uint32_t height)
+    {
+        const std::array<uint32_t, 2> size = {width, height};
+        if (imageblock == size)
+            return false;
+        imageblock = size;
+        return true;
     }
 
     bool bindMemory(uint32_t slot, uint32_t bytes)
@@ -100,6 +110,7 @@ struct ComputeSpecialization {
             result.memory += (result.memory.empty() ? "" : ",") + std::to_string(slot) + ":" + std::to_string(bytes);
         result.textures = computeTextures(textures.data(), textures.size());
         result.samplers = computeSamplers(samplers.data(), samplers.size());
+        result.imageblock = computeImageblock(imageblock.data());
         return result;
     }
 

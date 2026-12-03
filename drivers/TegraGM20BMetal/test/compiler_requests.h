@@ -101,6 +101,7 @@ public:
                 memory[uint32_t(strtoul(pair.c_str(), nullptr, 10))] =
                     uint32_t(strtoul(pair.c_str() + pair.find(':') + 1, nullptr, 10));
             gm20b::KernelDispatch dispatch(region.threads, memory, region.regionMode);
+            dispatch.imageblock(region.imageblock[0], region.imageblock[1]);
             for (const gm20b::BoundTexture &t : region.textures) {
                 MTLTextureDescriptor *d = [MTLTextureDescriptor new];
                 d.pixelFormat = MTLPixelFormat(t.pixelFormat);
@@ -117,6 +118,7 @@ public:
             q.regionMode = region.regionMode;
             memcpy(q.threads, d.threads, sizeof q.threads);
             memcpy(q.memory, d.memory, sizeof q.memory);
+            memcpy(q.imageblock, d.imageblock, sizeof q.imageblock);
             q.textures.assign(d.textures, d.textures + d.textureCount);
             q.samplers.assign(d.samplers, d.samplers + d.samplerCount);
             k.key = "kernel | " + probe::key(region, air->second);

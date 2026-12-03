@@ -4,7 +4,9 @@ use crate::address_maps;
 use crate::descriptors::{e, raw, sampler_descriptor};
 use crate::direct_compute_abi::{NmbDirectBoundTexture, NmbDirectDispatch};
 use crate::kernel_textures::{TWO_PLANES, kernel_texture};
-use metal2vulkan::bind::{BindState, BoundBuffer, BoundSampler, BoundTexture, StageInRegion, StageTable, TextureFacts};
+use metal2vulkan::bind::{
+    BindState, BoundBuffer, BoundSampler, BoundTexture, ImageblockSize, StageInRegion, StageTable, TextureFacts,
+};
 use metal2vulkan::metal::sampler::AddressModeMap;
 use metal2vulkan::metal::{
     PixelFormat, SamplerAddressMode, TextureSwizzle, TextureSwizzleChannels, TextureType, TextureUsage,
@@ -230,6 +232,7 @@ pub(crate) fn bind_state(run: Run, dispatch: &NmbDirectDispatch, stage_in: bool)
     }
     let mut state = BindState::default();
     state.stages.insert(Stage::Kernel, table);
+    state.imageblock_size = ImageblockSize::new(dispatch.imageblock[0], dispatch.imageblock[1]);
     if stage_in {
         state.stage_in_region = Some(StageInRegion::new([0; 3], [1; 3]));
     }

@@ -247,6 +247,14 @@ static MTLTextureDescriptor *kernelDescriptor(SwitchMetalTexture *t, SwitchMetal
     [_cb record:m];
 }
 
+// The size a kernel's explicit imageblock is compiled for: the translator places it in the threadgroup's shared memory
+// (m2v lower/access/imageblock.rs), so the dispatch's kernel is the one made at this size (compute_key.h)
+- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height
+{
+    if (_specialization.bindImageblock(uint32_t(width), uint32_t(height)))
+        _kernelCurrent = false;
+}
+
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage
 {
     if (resource && ![(id)resource isKindOfClass:[SwitchMetalObject class]])
@@ -345,6 +353,7 @@ static MTLTextureDescriptor *kernelDescriptor(SwitchMetalTexture *t, SwitchMetal
                                                               specialization.memory.end());
                     auto ask = std::make_shared<gm20b::KernelDispatch>(specialization.threads.data(), memory,
                                                                        specialization.regionMode);
+                    ask->imageblock(specialization.imageblock[0], specialization.imageblock[1]);
                     for (uint32_t slot = 0; slot < 31; ++slot)
                         if (_textures[slot])
                             ask->texture(slot, kernelDescriptor(_textures[slot], _state, slot, !_unfetchedSamplers),
@@ -359,7 +368,8 @@ static MTLTextureDescriptor *kernelDescriptor(SwitchMetalTexture *t, SwitchMetal
                         const auto key =
                             gm20b::computeKey(state->_air, state->_constants, state->_maxThreads,
                                               state->_multipleOfWidth, specialization.threads.data(), text.memory,
-                                              text.textures, text.samplers, specialization.regionMode);
+                                              text.textures, text.samplers, specialization.regionMode,
+                                              text.imageblock);
                         run.result.state = gm20b::computeState(*gRM->raw, gm20b::computeKeyHash(key));
                         if (run.result.state) {
                             run.result.retry = false;

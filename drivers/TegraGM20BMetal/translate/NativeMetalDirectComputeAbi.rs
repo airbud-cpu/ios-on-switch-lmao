@@ -30,6 +30,7 @@ pub struct NmbDirectDispatch {
     pub samplers: *const NmbDirectBoundSampler,
     pub sampler_count: u32,
     pub region_mode: u32,
+    pub imageblock: [u32; 2],
 }
 
 #[repr(C)]

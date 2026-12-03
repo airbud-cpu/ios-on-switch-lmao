@@ -227,6 +227,12 @@ void KernelDispatch::sampler(uint32_t slot, MTLSamplerDescriptor *d)
           d.normalizedCoordinates, d.maxAnisotropy, d.compareFunction, d.lodAverage, d.lodMinClamp, d.lodMaxClamp}});
 }
 
+void KernelDispatch::imageblock(uint32_t width, uint32_t height)
+{
+    dispatch_.imageblock[0] = width;
+    dispatch_.imageblock[1] = height;
+}
+
 const NmbDirectDispatch &KernelDispatch::dispatch()
 {
     dispatch_.textures = textures_.data();

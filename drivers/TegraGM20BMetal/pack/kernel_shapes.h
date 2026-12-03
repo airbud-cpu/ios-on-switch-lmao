@@ -29,6 +29,7 @@ struct Shape {
     std::string function, library, constants;
     bool specialized = false;
     std::string threadgroupMemory;  // "<index>:<length>,..." (compute_key.h)
+    uint32_t imageblock[2] = {};    // ib=<width>,<height>: the encoder's imageblock size
     std::vector<gm20b::BoundTexture> textures;
     std::vector<gm20b::BoundSampler> samplers;
     // its state's stage input: the line's " | in ..." segment (NativeMetal StageInText.h), as the runtime keys it; "" for
@@ -197,6 +198,14 @@ inline bool parse(const std::string &line, Shape &s, std::string &why)
     }
     std::string text;
     field(line, "tgmem", s.threadgroupMemory);
+    if (field(line, "ib", text)) {
+        int used = 0;
+        if (sscanf(text.c_str(), "%u,%u%n", &s.imageblock[0], &s.imageblock[1], &used) != 2 ||
+            size_t(used) != text.size() || !s.imageblock[0] || !s.imageblock[1] || s.factsOnly) {
+            why = "an ib= field it cannot read";
+            return false;
+        }
+    }
     if ((field(line, "tex", text) && !parseTextures(text, s.textures, why)) ||
         (field(line, "smp", text) && !parseSamplers(text, s.samplers, why)))
         return false;
@@ -377,7 +386,8 @@ inline std::string key(const Shape &s, const gm20b::AirHash &air)
     return gm20b::computeKey(air, gm20b::constantsText(constantValues(s.constants)) + s.stageIn, s.maxThreads,
                              s.multipleOfWidth, s.threads, s.threadgroupMemory,
                              gm20b::computeTextures(s.textures.data(), s.textures.size()),
-                             gm20b::computeSamplers(s.samplers.data(), s.samplers.size()), s.regionMode);
+                             gm20b::computeSamplers(s.samplers.data(), s.samplers.size()), s.regionMode,
+                             gm20b::computeImageblock(s.imageblock));
 }
 
 }  // namespace probe

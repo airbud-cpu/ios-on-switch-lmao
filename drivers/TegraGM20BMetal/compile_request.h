@@ -92,6 +92,7 @@ struct KernelRequest {
     bool multipleOfWidth = false, regionMode = false;
     uint32_t threads[3] = {};
     uint32_t memory[kRequestBindLimit] = {};
+    uint32_t imageblock[2] = {};
     std::vector<NmbDirectBoundTexture> textures;
     std::vector<NmbDirectBoundSampler> samplers;
     StageInFields stageIn;

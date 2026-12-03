@@ -53,6 +53,38 @@ TEST(GM20BComputeLookup, BindingOrderAndClearedSlotsHaveCanonicalKeys)
     EXPECT_FALSE(a.bindMemory(4, 0));
 }
 
+TEST(GM20BComputeLookup, AnImageblockSizeIsAnotherKernelAndIsNamedOnlyWhereOneIsSet)
+{
+    gm20b::ComputeSpecialization none, sized;
+    EXPECT_EQ(none.text().imageblock, "");
+    EXPECT_FALSE(sized.bindImageblock(0, 0));
+    EXPECT_TRUE(sized.bindImageblock(32, 32));
+    EXPECT_FALSE(sized.bindImageblock(32, 32));
+    EXPECT_FALSE(none == sized);
+    EXPECT_EQ(sized.text().imageblock, " | ib=32,32");
+    EXPECT_TRUE(sized.bindImageblock(16, 32));
+    EXPECT_EQ(sized.text().imageblock, " | ib=16,32");
+    EXPECT_TRUE(sized.bindImageblock(0, 0));
+    EXPECT_EQ(none, sized);
+
+    const gm20b::AirHash air = {};
+    const uint32_t threads[3] = {32, 32, 1}, size[2] = {32, 32}, unset[2] = {};
+    const std::string plain = gm20b::computeKey(air, "", 1024, false, threads, "", "", "", true);
+    EXPECT_EQ(gm20b::computeKey(air, "", 1024, false, threads, "", "", "", true, gm20b::computeImageblock(unset)),
+              plain);
+    const std::string key =
+        gm20b::computeKey(air, "", 1024, false, threads, "", "", "", true, gm20b::computeImageblock(size));
+    EXPECT_NE(key.find(" | smp= | ib=32,32 | region=1"), std::string::npos) << key;
+    uint32_t read[2] = {7, 7};
+    EXPECT_TRUE(gm20b::parseComputeImageblock(key, read));
+    EXPECT_EQ(read[0], 32u);
+    EXPECT_EQ(read[1], 32u);
+    EXPECT_TRUE(gm20b::parseComputeImageblock(plain, read));
+    EXPECT_EQ(read[0] | read[1], 0u);
+    for (const char *bad : {" | ib=", " | ib=32", " | ib=32,", " | ib=0,32", " | ib=32,32x"})
+        EXPECT_FALSE(gm20b::parseComputeImageblock(plain + bad, read)) << bad;
+}
+
 TEST(GM20BComputeLookup, TextPreservesPackAndJournalIdentity)
 {
     gm20b::ComputeSpecialization key;

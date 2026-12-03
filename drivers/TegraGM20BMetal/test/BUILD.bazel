@@ -7168,6 +7168,19 @@ objcxx_units(
         {},
     ),
     (
+        "compiler_ca_compute_test",
+        "medium",
+        [],
+        [],
+        select({
+            # the kernels are QuartzCore 24B119's: 21H461's library has its own
+            "//ipsw:24B119": ["-DSWITCH_CA_COMPUTE_KERNELS=1"],
+            "//conditions:default": ["-DSWITCH_CA_COMPUTE_KERNELS=0"],
+        }),
+        ["testdata/ca_compute_24B119.corpus"],
+        {"SWITCH_CA_COMPUTE": "$(rootpath testdata/ca_compute_24B119.corpus)"},
+    ),
+    (
         "compiler_transient_test",
         "large",
         [],
