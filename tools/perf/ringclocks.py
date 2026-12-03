@@ -17,7 +17,7 @@ HEADER_KEYS = ('cpu_khz', 'gpu_khz', 'emc_khz', 'sfi')
 def _value(clock: int, value: int) -> str:
     if clock == 3:
         return 'on' if value else 'off'
-    return f'{value / 1000:.0f} MHz' if value else '?'
+    return f'{value / 1000:g} MHz' if value else '?'
 
 
 def changes(events: list[ktrace.Event]) -> list[tuple[int, int, int, int]]:
