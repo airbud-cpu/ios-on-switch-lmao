@@ -11,7 +11,8 @@
 // Beside it, com.brunostjohn.switch.debug.ca-compute-on.<process> and ...ca-compute-off.<process> switch Core
 // Animation's compute blur chain with Apple's own option (ca_pass_log.h caComputeBlur), to try it on a screen and
 // measure that screen both ways in one boot: the same redraw follows each switch. The kernel's environment holds the
-// chain off (kern_exec.c): a blur into an extended-range surface has no kernel here and fails its command buffer.
+// chain off (kern_exec.c): no device has seen its kernels store an extended-range surface, and the pack holds no
+// line for one.
 #import "TegraGM20BMetalInternal.h"
 
 #include <atomic>
