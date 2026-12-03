@@ -2419,6 +2419,14 @@ private:
     std::atomic<uint64_t> commitCount_{0};
     uint64_t begun_ = 0;                    // CommandBuffer::serial's source: Device::begin's, on the submit worker
     std::atomic<uint64_t> closedCount_{0};  // command buffers committed or abandoned
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+    // closedCount_ when cb_ was begun, kNotOpen while none is: a release frees a backing once closedCount_ passes the
+    // stamp an open command buffer put on it (comp.h backingIdle), so only that command buffer's own close may move it
+    static constexpr uint64_t kNotOpen = UINT64_MAX;
+    uint64_t closedAtBegin_ = kNotOpen;
+    void rawOpened();
+    void rawClosing();
+#endif
 
     // A pass's backing texture (Device::backing) is its Backing's first member
     static Backing &backingOf(Texture &t)
