@@ -4,7 +4,8 @@ With SupportRelbufInfoCb published, Core Animation's display timer fires 500 us 
 IOMFBDisplay::wait_for_relbuf_info(T) blocks the render thread in a condition wait until T unless the newest
 release-buffer notification's time plus 750 us is past T. Its vsync callback then traces 0x31ca0000 (serial, T,
 interval); relbuf_info_callback traces 0x31ca02b0 (swap ID, time1, time2) on Core Animation's frame-info thread. The
-display traces RELBUF (swap ID, time, IOReturn) for each notification it hands the family's type 7 list.
+display traces RELBUF (swap ID, time, IOReturn) for each notification it hands the family's type 7 list. Without
+the key Core Animation's timer fires at T and it never waits, and the report says the contract is not offered.
 """
 
 from __future__ import annotations
@@ -61,13 +62,19 @@ def lines(ring: ktrace.Ring, thread: dict[int, tuple[int, str, str]], lo: int, h
     if not render and not sent and not heard:
         return []
     vsyncs = blocks(seen, render) if render else []
+    blocked = [b for _, _, b in vsyncs if b]
+    after = f'p50 {_middle([at - t for at, t, _ in vsyncs]):.0f} us after its vsync time'
+    if vsyncs and not sent and not heard and not blocked:
+        return [
+            f'release-buffer info: not offered; Core Animation never waits for it, and its vsync callback runs {after} '
+            f'({len(vsyncs)} frames)'
+        ]
     failed = sum(1 for e in sent if e.args[2])
     out = [
         f'release-buffer info: the display sent {len(sent)} ({failed} failed), Core Animation heard {len(heard)}, '
-        f'over {len(vsyncs)} vsync callbacks'
+        f'over {len(vsyncs)} vsync callbacks, each {after} (negative: before)'
     ]
     if vsyncs:
-        blocked = [b for _, _, b in vsyncs if b]
         out.append(
             f'release-buffer info: the render thread waited for it before {len(blocked)} of {len(vsyncs)} frames, '
             f'p50 {_middle(blocked):.0f} us, p90 {_middle(blocked, 0.9):.0f} us'

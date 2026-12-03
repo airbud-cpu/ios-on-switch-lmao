@@ -115,12 +115,14 @@ memory clocks and whether interactive SFI was on at the window's start, and ever
 kernel writes the timeline's tracepoints and stamps each job's start and end for this; the render thread pays one
 tracepoint per GPU submission and one per swap.
 
-On iOS 27 a dossier also says whether release-buffer notifications reach Core Animation. Its display timer fires
-500 us before its vsync time T, and the render thread then waits until T unless it has heard a notification whose time
-is less than 750 us before T. The dossier counts the notifications the display sent and those the family failed to
-send, the ones Core Animation's callback heard, and its vsync callbacks. It gives how long the render thread waited
-before each frame and whether the newest notification it had heard was fresh. When delivery works, sent, heard and
-vsync callbacks come out about equal, none fail, and the render thread hardly waits.
+On iOS 27 a dossier also says whether release-buffer notifications reach Core Animation, and when its vsync callback
+ran against its vsync time T. A display that publishes `SupportRelbufInfoCb` makes Core Animation's timer fire 500 us
+before T, and the render thread then waits until T unless it has heard a notification whose time is less than 750 us
+before T. The dossier counts the notifications the display sent and those the family failed to send, the ones Core
+Animation's callback heard, and its vsync callbacks. It gives how long the render thread waited before each frame and
+whether the newest notification it had heard was fresh. When delivery works, sent, heard and vsync callbacks come out
+about equal, none fail, the render thread hardly waits, and the callback runs before T. A display that does not publish
+the key, as a J181 does not, reads "not offered": nothing is sent and the callback runs just after T.
 
 ## A session
 
