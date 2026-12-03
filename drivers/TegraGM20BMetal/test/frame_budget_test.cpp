@@ -14,11 +14,16 @@
 
 #include <gtest/gtest.h>
 
+#include "bazel/testing/fresh_process.h"
 #include "bazel/testing/source_text.h"
 
+#include <unistd.h>
+#include <algorithm>
 #include <cstdio>
 #include <fstream>
+#include <iterator>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 @protocol FrameBudgetCoreAnimationSPI
@@ -327,7 +332,8 @@ struct Shape {
 struct Cost {
     Meter meter;
     uint64_t worker = UINT64_MAX, housekeeping = UINT64_MAX;
-    uint64_t callsRecording[kMethods] = {}, callsOthers[kMethods] = {};
+    uint64_t calls[kCallers][kMethods] = {};
+    uint64_t fewestJobs = UINT64_MAX;  // the worker's jobs in the round and process that made fewest
 };
 
 // `housekeepingTid`: the thread that makes compressed memory and trims what went idle (comp.cpp), 0 before it exists
@@ -368,10 +374,10 @@ Cost frame(const Shape &shape, uint32_t number, uint64_t workerTid, uint64_t hou
             c.housekeeping = threadInstructions(housekeepingTid) - housekeeping0;
         if (worker0 != UINT64_MAX && worker1 != UINT64_MAX)
             c.worker = worker1 - worker0 - std::min(worker1 - worker0, k.modelOthers.load());
-        for (size_t i = 0; i < kMethods; i++) {
-            c.callsRecording[i] = k.mine[i];
-            c.callsOthers[i] = k.others[i];
-        }
+        for (int who = 0; who < kCallers; who++)
+            for (size_t i = 0; i < kMethods; i++)
+                c.calls[who][i] = k.calls[size_t(who)][i];
+        c.fewestJobs = c.calls[CallerWorker][TegraGM20BMethodSubmitJob];
     }
     return c;
 }
@@ -383,7 +389,19 @@ constexpr int kWarm = 8, kRounds = 24;
 constexpr double kWorkerLightFrame[kBuilds] = {820000, 720000, 690000},
                  kWorkerGlassPass[kBuilds] = {32500, 28500, 28500};
 
-// The cheapest of the measured rounds, each step and thread on its own: a busy host only ever adds
+// Which kernel calls a frame makes is a count, not a cost: the most of each kind by each caller. How many jobs the
+// worker cuts a frame into is a cost: it splits a committed range at the commit's turn where it had encoded ahead, more
+// the further behind a busy host left it (up to 6 in one glass frame), so the fewest is kept.
+void keepMostCalls(Cost &best, const Cost &c)
+{
+    for (int who = 0; who < kCallers; who++)
+        for (size_t i = 0; i < kMethods; i++)
+            best.calls[who][i] = std::max(best.calls[who][i], c.calls[who][i]);
+    best.fewestJobs = std::min(best.fewestJobs, c.fewestJobs);
+}
+
+// The cheapest of the measured rounds, each step and thread on its own: a busy host only ever adds. Kernel calls are a
+// count, not a cost: the most of each kind any measured round made, so one round's call is never hidden by another's.
 Cost fewest(const Shape &shape, uint64_t workerTid, uint64_t housekeepingTid)
 {
     Cost best;
@@ -399,10 +417,7 @@ Cost fewest(const Shape &shape, uint64_t workerTid, uint64_t housekeepingTid)
         }
         best.worker = std::min(best.worker, c.worker);
         best.housekeeping = round == kWarm ? c.housekeeping : std::max(best.housekeeping, c.housekeeping);
-        for (size_t i = 0; i < kMethods; i++) {
-            best.callsRecording[i] = c.callsRecording[i];
-            best.callsOthers[i] = c.callsOthers[i];
-        }
+        keepMostCalls(best, c);
     }
     return best;
 }
@@ -432,7 +447,87 @@ uint64_t sum(const uint64_t calls[kMethods])
     return n;
 }
 
-TEST(GM20BFrameBudget, EachStepOfAFrameUnderItsCeiling)
+// One process's rounds are one sample of the host, and a busy host has read a step a tenth over in all of them ("end a
+// pass" 4,121 against 3,800): each test is the cheapest of `kProcesses` fresh processes, each of which leaves what it
+// measured in a file named by the test's process, each cost field by field as a busy host only ever adds, and each
+// count the most any process made.
+constexpr int kProcesses = 5;
+
+std::string samplesPath(const char *test, pid_t parent)
+{
+    const char *dir = getenv("TEST_TMPDIR");
+    return std::string(dir ? dir : "/tmp") + "/frame_budget_" + test + "_" + std::to_string(parent);
+}
+
+template <class Sample, class Measure, class KeepCheaper>
+Sample cheapestOfProcesses(const char *test, Measure measure, KeepCheaper keepCheaper)
+{
+    static_assert(std::is_trivially_copyable_v<Sample>, "a sample goes through a file as its bytes");
+    for (int i = 0; i < kProcesses; i++)
+        switch_ios::test::ExpectPassesInFreshProcess([&] {
+            Sample sample{};
+            measure(sample);
+            if (::testing::Test::HasFatalFailure())
+                return;
+            FILE *out = fopen(samplesPath(test, getppid()).c_str(), "ab");
+            ASSERT_TRUE(out != nullptr);
+            fwrite(&sample, sizeof sample, 1, out);
+            fclose(out);
+        });
+    Sample best{};
+    int processes = 0;
+    if (FILE *in = fopen(samplesPath(test, getpid()).c_str(), "rb")) {
+        Sample sample{};
+        while (fread(&sample, sizeof sample, 1, in) == 1) {
+            if (processes++)
+                keepCheaper(best, sample);
+            else
+                best = sample;
+        }
+        fclose(in);
+    }
+    EXPECT_EQ(processes, kProcesses);
+    return best;
+}
+
+void keepCheaper(Cost &best, const Cost &c)
+{
+    for (int s = 0; s < kSteps; s++)
+        best.meter.spent[s] = std::min(best.meter.spent[s], c.meter.spent[s]);
+    best.worker = std::min(best.worker, c.worker);
+    best.housekeeping = std::min(best.housekeeping, c.housekeeping);
+    keepMostCalls(best, c);
+}
+
+// A frame's kernel calls, each accounted by caller and kind, in the process and round that made the most:
+// - none from the recording thread, which only enqueues;
+// - from the submit worker its one writer promise and its jobs, and nothing else; two jobs in the frame that made fewest;
+// - from any other thread at most one chunk made ahead (its allocation, CPU mapping, bind and the resource set made
+//   again): the setBytes pool's grow, one in flight at a time, which a completion that left the pool at one chunk asks
+//   for and which lands in a measured frame about 1 frame in 1,700 on a busy host (and did at 846a18d80 too);
+// - the memory release's queue is not the frame's: the host's memory pressure runs it. Its calls are printed only.
+void expectFrameCalls(const Cost &c, const char *frame)
+{
+    EXPECT_EQ(sum(c.calls[CallerRecorder]), 0u)
+        << frame << ": the recording thread called the kernel: " << callList(c.calls[CallerRecorder]);
+    for (size_t i = 0; i < kMethods; i++) {
+        if (i != TegraGM20BMethodSubmitJob)
+            EXPECT_LE(c.calls[CallerWorker][i], i == TegraGM20BMethodWriterPromise ? 1u : 0u)
+                << frame << ": the worker's method " << i;
+    }
+    EXPECT_LE(c.fewestJobs, 2u) << frame << ": the worker's jobs in its fewest frame";
+    for (size_t i = 0; i < kMethods; i++) {
+        const bool chunk = i == TegraGM20BMethodBoAlloc || i == TegraGM20BMethodMap || i == TegraGM20BMethodVmBind ||
+                           i == TegraGM20BMethodResourceSetCreate;
+        EXPECT_LE(c.calls[CallerOther][i], chunk ? 1u : 0u) << frame << ": another thread's method " << i;
+    }
+}
+
+struct FrameCosts {
+    Cost light, morePasses, moreDraws, glass, keptGlass, emptyGlass, emptyKeptGlass, keptSourceGlass;
+};
+
+void measureFrames(FrameCosts &costs)
 {
     ASSERT_TRUE(countsInstructions()) << "this host counts no instructions: no step can be held to its ceiling";
     const Opened &o = opened();
@@ -447,15 +542,32 @@ TEST(GM20BFrameBudget, EachStepOfAFrameUnderItsCeiling)
     (void)frame({0, -1}, 0, worker);
     const uint64_t housekeeping = threadNamed("com.brunostjohn.switch.gm20b.comp");
     ASSERT_NE(housekeeping, 0u);
-    const Cost light = fewest({15, 90}, worker, housekeeping), morePasses = fewest({30, 90}, worker, housekeeping),
-               moreDraws = fewest({15, 180}, worker, housekeeping), glass = fewest({0, -1}, worker, housekeeping),
-               keptGlass = fewest({0, -1, false}, worker, housekeeping),
-               emptyGlass = fewest({0, 0}, worker, housekeeping),
-               emptyKeptGlass = fewest({0, 0, false}, worker, housekeeping),
-               keptSourceGlass = fewest({0, -1, true, true}, worker, housekeeping);
+    costs = {fewest({15, 90}, worker, housekeeping),       fewest({30, 90}, worker, housekeeping),
+             fewest({15, 180}, worker, housekeeping),      fewest({0, -1}, worker, housekeeping),
+             fewest({0, -1, false}, worker, housekeeping), fewest({0, 0}, worker, housekeeping),
+             fewest({0, 0, false}, worker, housekeeping),  fewest({0, -1, true, true}, worker, housekeeping)};
+    kernel_model::clearHooks();
+}
+
+TEST(GM20BFrameBudget, EachStepOfAFrameUnderItsCeiling)
+{
+    const FrameCosts costs =
+        cheapestOfProcesses<FrameCosts>("frames", measureFrames, [](FrameCosts &best, const FrameCosts &c) {
+            keepCheaper(best.light, c.light);
+            keepCheaper(best.morePasses, c.morePasses);
+            keepCheaper(best.moreDraws, c.moreDraws);
+            keepCheaper(best.glass, c.glass);
+            keepCheaper(best.keptGlass, c.keptGlass);
+            keepCheaper(best.emptyGlass, c.emptyGlass);
+            keepCheaper(best.emptyKeptGlass, c.emptyKeptGlass);
+            keepCheaper(best.keptSourceGlass, c.keptSourceGlass);
+        });
+    const Cost &light = costs.light, &morePasses = costs.morePasses, &moreDraws = costs.moreDraws, &glass = costs.glass,
+               &keptGlass = costs.keptGlass, &emptyGlass = costs.emptyGlass, &emptyKeptGlass = costs.emptyKeptGlass,
+               &keptSourceGlass = costs.keptSourceGlass;
     const char *at = getenv("TEST_UNDECLARED_OUTPUTS_DIR");
     std::ofstream report(std::string(at ? at : harness::dir().c_str()) + "/frame_budget.txt");
-    char line[512];
+    char line[768];
     const auto put = [&](const char *text) {
         report << text;
         fputs(text, stdout);
@@ -487,10 +599,12 @@ TEST(GM20BFrameBudget, EachStepOfAFrameUnderItsCeiling)
              workerPass, workerPass / kInstructionsPerUs, workerDraw, workerDraw / kInstructionsPerUs);
     put(line);
     snprintf(line, sizeof line,
-             "frame budget: kernel calls a light frame: recording thread %s; other threads %s. A glass frame: "
-             "recording thread %s; other threads %s\n",
-             callList(light.callsRecording).c_str(), callList(light.callsOthers).c_str(),
-             callList(glass.callsRecording).c_str(), callList(glass.callsOthers).c_str());
+             "frame budget: kernel calls a light frame: recording thread %s; worker %s; other threads %s; memory "
+             "release %s. A glass frame: recording thread %s; worker %s; other threads %s; memory release %s\n",
+             callList(light.calls[CallerRecorder]).c_str(), callList(light.calls[CallerWorker]).c_str(),
+             callList(light.calls[CallerOther]).c_str(), callList(light.calls[CallerRelease]).c_str(),
+             callList(glass.calls[CallerRecorder]).c_str(), callList(glass.calls[CallerWorker]).c_str(),
+             callList(glass.calls[CallerOther]).c_str(), callList(glass.calls[CallerRelease]).c_str());
     put(line);
     snprintf(line, sizeof line,
              "frame budget: a glass frame whose intermediates are kept textures: recording thread %.0f us, worker "
@@ -512,20 +626,34 @@ TEST(GM20BFrameBudget, EachStepOfAFrameUnderItsCeiling)
              "frame budget: the housekeeping thread's most instructions in a frame: light %llu, glass %llu\n",
              (unsigned long long)light.housekeeping, (unsigned long long)glass.housekeeping);
     put(line);
-    // the recording thread only enqueues: a frame makes no kernel call from it, and the worker one promise and two jobs
-    EXPECT_EQ(sum(light.callsRecording), 0u);
-    EXPECT_EQ(sum(glass.callsRecording), 0u);
-    EXPECT_LE(sum(light.callsOthers), 3u);
-    EXPECT_LE(sum(glass.callsOthers), 3u);
+    expectFrameCalls(light, "a light frame");
+    expectFrameCalls(glass, "a glass frame");
     EXPECT_GT(light.worker, 0u) << "the worker's instructions read as none";
     EXPECT_LE(double(light.worker), kWorkerLightFrame[kBuild]);
     EXPECT_LE(double(glass.worker) / 117, kWorkerGlassPass[kBuild]);
-    kernel_model::clearHooks();
 }
 
 // The objects a frame makes beside its command buffer: a memoryless attachment, a view of a texture under another
 // format, the texture over a surface the device has seen, and a render state the pack holds
-TEST(GM20BFrameBudget, EachObjectAFrameMakesUnderItsCeiling)
+struct ObjectBudget {
+    const char *name;
+    double targetUs;
+    uint64_t ceiling[kBuilds];
+};
+
+constexpr ObjectBudget kObjects[] = {
+    {"new memoryless texture", 2, {5900, 5900, 5900}},
+    {"new texture view", 2, {5900, 5900, 5900}},
+    {"new texture over a known surface", 3, {10500, 10500, 10500}},
+    {"new render state the pack holds", 3, {43500, 21200, 21000}},
+};
+constexpr size_t kObjectCount = sizeof kObjects / sizeof kObjects[0];
+
+struct ObjectCosts {
+    uint64_t makes[kObjectCount], frees[kObjectCount];
+};
+
+void measureObjects(ObjectCosts &costs)
 {
     ASSERT_TRUE(countsInstructions()) << "this host counts no instructions: no object can be held to its ceiling";
     const Opened &o = opened();
@@ -537,48 +665,30 @@ TEST(GM20BFrameBudget, EachObjectAFrameMakesUnderItsCeiling)
     IOSurfaceRef surface = s.framebuffers[0].iosurface;
     MTLTextureDescriptor *over = descriptor(kWidth, kHeight);
     over.storageMode = MTLStorageModeShared;
-
-    struct Object {
-        const char *name;
-        double targetUs;
-        uint64_t ceiling[kBuilds];
-        id (^make)(void);
-    };
-
-    const Object objects[] = {{"new memoryless texture", 2, {5900, 5900, 5900},
-                               ^id{
-                                   return [o.device newTextureWithDescriptor:memoryless];
-}
+    id (^const makers[kObjectCount])(void) = {^id{
+        return [o.device newTextureWithDescriptor:memoryless];
 }
 
-, {"new texture view", 2, {5900, 5900, 5900},
-   ^id{
-       return [s.targets[0] newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
-}
-}
-, {"new texture over a known surface", 3, {10500, 10500, 10500},
-   ^id{
-       return [o.device newTextureWithDescriptor:over iosurface:surface plane:0];
-}
-}
-, {"new render state the pack holds", 3, {43500, 21200, 21000},
-   ^id{
-       return [o.device newRenderPipelineStateWithDescriptor:o.descriptor error:nil];
-}
-}
 ,
-}
-;
-const char *at = getenv("TEST_UNDECLARED_OUTPUTS_DIR");
-std::ofstream report(std::string(at ? at : harness::dir().c_str()) + "/frame_budget_objects.txt");
-for (const Object &object : objects) {
+    ^id {
+        return [s.targets[0] newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
+    },
+    ^id {
+        return [o.device newTextureWithDescriptor:over iosurface:surface plane:0];
+    },
+    ^id {
+        return [o.device newRenderPipelineStateWithDescriptor:o.descriptor error:nil];
+    },
+};
+
+for (size_t k = 0; k < kObjectCount; k++) {
     uint64_t makes = UINT64_MAX, frees = UINT64_MAX;
     for (int round = 0; round < kWarm + kRounds; round++)
         @autoreleasepool {
             const uint64_t a = instructions();
-            id made = object.make();
+            id made = makers[k]();
             const uint64_t b = instructions();
-            ASSERT_NE(made, nil) << object.name;
+            ASSERT_NE(made, nil) << kObjects[k].name;
             const uint64_t c = instructions();
             made = nil;
             const uint64_t d = instructions();
@@ -587,16 +697,34 @@ for (const Object &object : objects) {
                 frees = std::min(frees, d - c - std::min(d - c, readCost()));
             }
         }
-    char line[256];
-    snprintf(line, sizeof line,
-             "frame budget: %-34s | %8llu instructions (%.1f us at 1785 a us), its release %llu (%.1f us) | "
-             "target %.0f us\n",
-             object.name, (unsigned long long)makes, double(makes) / kInstructionsPerUs, (unsigned long long)frees,
-             double(frees) / kInstructionsPerUs, object.targetUs);
-    report << line;
-    fputs(line, stdout);
-    EXPECT_LE(makes, object.ceiling[kBuild]) << object.name;
+    costs.makes[k] = makes;
+    costs.frees[k] = frees;
 }
+}
+
+TEST(GM20BFrameBudget, EachObjectAFrameMakesUnderItsCeiling)
+{
+    const ObjectCosts costs =
+        cheapestOfProcesses<ObjectCosts>("objects", measureObjects, [](ObjectCosts &best, const ObjectCosts &c) {
+            for (size_t k = 0; k < kObjectCount; k++) {
+                best.makes[k] = std::min(best.makes[k], c.makes[k]);
+                best.frees[k] = std::min(best.frees[k], c.frees[k]);
+            }
+        });
+    const char *at = getenv("TEST_UNDECLARED_OUTPUTS_DIR");
+    std::ofstream report(std::string(at ? at : harness::dir().c_str()) + "/frame_budget_objects.txt");
+    for (size_t k = 0; k < kObjectCount; k++) {
+        const ObjectBudget &object = kObjects[k];
+        char line[256];
+        snprintf(line, sizeof line,
+                 "frame budget: %-34s | %8llu instructions (%.1f us at 1785 a us), its release %llu (%.1f us) | "
+                 "target %.0f us\n",
+                 object.name, (unsigned long long)costs.makes[k], double(costs.makes[k]) / kInstructionsPerUs,
+                 (unsigned long long)costs.frees[k], double(costs.frees[k]) / kInstructionsPerUs, object.targetUs);
+        report << line;
+        fputs(line, stdout);
+        EXPECT_LE(costs.makes[k], object.ceiling[kBuild]) << object.name;
+    }
 }
 
 // A debug build's recording thread does what a release one's does: no call of an encoder compiles work for

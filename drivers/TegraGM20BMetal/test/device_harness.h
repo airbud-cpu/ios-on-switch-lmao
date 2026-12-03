@@ -103,6 +103,22 @@ struct DeviceHarness {
         return l.owns_lock();
     }
 
+    // Whether the pool has asked its grower for a chunk ahead it has not finished
+    static bool growAsked(Device &d)
+    {
+        std::lock_guard<gm20b::Mutex> l(d.lock_);
+        return d.growing_ || !d.tiledWanted_.empty();
+    }
+
+    // Whether the pool's grower finished what it was asked for within `bound`
+    template <class Duration> static bool grown(Device &d, Duration bound)
+    {
+        std::unique_lock<gm20b::Mutex> l(d.lock_);
+        return d.grown_.wait_for(l, bound, [&] {
+            return !d.growing_ && d.tiledWanted_.empty();
+        });
+    }
+
     // A lease's hold on an arena (alias.cpp: a CPU access, or a placement made aliasable)
     static void holdArena(Device &d, uint32_t arena, bool hold)
     {

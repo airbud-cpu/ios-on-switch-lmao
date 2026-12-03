@@ -2,7 +2,9 @@
 #include "device_harness.h"
 #include "../grow_ahead.h"
 #include <mach/mach.h>
+#include <pthread.h>
 #include <atomic>
+#include <cstring>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -201,6 +203,114 @@ TEST(ClientChunkMemory, AClientGrowsAheadFromItsSecondStallOnlyBelowEightyPercen
         for (gm20b::Buffer &b : buffers)
             dev.destroyBuffer(b);
     }
+}
+
+namespace {
+
+// The pool's grower, held as it asks the kernel for a chunk until a trim (the release memory pressure and the going-clean
+// warning run) has returned: the order a busy system can give them
+struct GrowerHold {
+    std::mutex lock;
+    std::condition_variable changed;
+    bool trimmed = false;
+    int held = 0;
+};
+
+GrowerHold &growerHold()
+{
+    static GrowerHold *h = new GrowerHold;
+    return *h;
+}
+
+constexpr auto kGrowerBound = std::chrono::seconds(10);
+
+int holdTheGrowerUntilTheTrim(uint32_t method, const void *)
+{
+    char name[64] = "";
+    pthread_getname_np(pthread_self(), name, sizeof name);
+    if (method != TegraGM20BMethodBoAlloc || strcmp(name, "com.brunostjohn.switch.gm20b.pool") != 0)
+        return KERN_SUCCESS;
+    GrowerHold &h = growerHold();
+    std::unique_lock<std::mutex> l(h.lock);
+    h.held++;
+    h.changed.notify_all();
+    h.changed.wait_for(l, kGrowerBound, [&] {
+        return h.trimmed;
+    });
+    return KERN_SUCCESS;
+}
+
+}  // namespace
+
+// A client whose grower runs (from its second stall), its pool's resources made with `makeOne` until the pool asks the
+// grower for a chunk ahead; the grower held as it asks the kernel for it until a trim has returned. The chunk it made
+// then is given back, not left mapped until the next release.
+template <class Make> void trimAsTheGrowerMakes(Make makeOne)
+{
+    kernel_model::model = {};
+    gm20b::Device dev;
+    std::string err;
+    ASSERT_TRUE(dev.open(harness::emptyPack().c_str(), 0, err, gm20b::Device::Role::Client)) << err;
+    dev.footprintProbe = [](uint64_t &footprint, uint64_t &available) {
+        footprint = 10ull << 20;
+        available = 990ull << 20;
+        return true;
+    };
+    std::vector<gm20b::Buffer> buffers;
+    std::vector<gm20b::Texture> textures;
+    gm20b::Device::Held h;
+    do {
+        buffers.emplace_back();
+        ASSERT_TRUE(dev.createBuffer(64 << 10, buffers.back()));
+        ASSERT_TRUE(dev.held(h, true));
+    } while (h.chunkCount < 2 && buffers.size() < 4096);
+    ASSERT_TRUE(dev.growerRunning());
+    ASSERT_TRUE(gm20b::DeviceHarness::grown(dev, kGrowerBound));
+    GrowerHold &hold = growerHold();
+    {
+        std::lock_guard<std::mutex> l(hold.lock);
+        hold.held = 0;
+        hold.trimmed = false;
+    }
+    kernel_model::arriving.store(holdTheGrowerUntilTheTrim, std::memory_order_release);
+    for (int made = 0; made < 4096 && !gm20b::DeviceHarness::growAsked(dev); made++)
+        ASSERT_TRUE(makeOne(dev, buffers, textures));
+    {
+        std::unique_lock<std::mutex> l(hold.lock);
+        ASSERT_TRUE(hold.changed.wait_for(l, kGrowerBound, [&] {
+            return hold.held > 0;
+        })) << "the grower was not asked for a chunk ahead";
+    }
+    for (gm20b::Buffer &b : buffers)
+        dev.destroyBuffer(b);
+    for (gm20b::Texture &t : textures)
+        dev.destroyTexture(t);
+    dev.trim();
+    {
+        std::lock_guard<std::mutex> l(hold.lock);
+        hold.trimmed = true;
+        hold.changed.notify_all();
+    }
+    ASSERT_TRUE(gm20b::DeviceHarness::grown(dev, kGrowerBound)) << "the held grow did not end";
+    kernel_model::arriving.store(nullptr, std::memory_order_release);
+    ASSERT_TRUE(dev.held(h, true));
+    EXPECT_EQ(h.chunks, 0u) << "the chunk the grower finished after the trim stays mapped";
+}
+
+TEST(ClientChunkMemory, AChunkTheGrowerMakesAsATrimRunsIsGivenBack)
+{
+    trimAsTheGrowerMakes([](gm20b::Device &dev, std::vector<gm20b::Buffer> &buffers, std::vector<gm20b::Texture> &) {
+        buffers.emplace_back();
+        return dev.createBuffer(64 << 10, buffers.back());
+    });
+}
+
+TEST(ClientChunkMemory, ATiledChunkTheGrowerMakesAsATrimRunsIsGivenBack)
+{
+    trimAsTheGrowerMakes([](gm20b::Device &dev, std::vector<gm20b::Buffer> &, std::vector<gm20b::Texture> &textures) {
+        textures.emplace_back();
+        return dev.createTexture(256, 256, kBgra8, textures.back(), false, true);
+    });
 }
 
 namespace {
