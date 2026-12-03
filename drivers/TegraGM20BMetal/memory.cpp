@@ -384,7 +384,7 @@ Device::Trimmed Device::trim(bool dropKept)
         retireScrubs(&deferred);
         if (dropKept)
             trimmed = dropKeptImports(deferred);
-        else
+        else if (role_ == Role::Client)
             dropOrphanedKept(deferred, keptImports_.size());
         std::vector<Bo> nativeBos;
         reapNativeSurfaces(nativeBos);
@@ -553,7 +553,8 @@ void Device::release(Import *i, DeferredFrees &deferred, bool dropVolatile)
 {
     if (!i || --i->refs)
         return;
-    if (i->id && i->owner && !dropVolatile && !i->noKeep.load(std::memory_order_relaxed) && heldElsewhere(i))
+    if (i->id && i->owner && !dropVolatile && !i->noKeep.load(std::memory_order_relaxed) &&
+        (role_ != Role::Client || heldElsewhere(i)))
         keepImport(i, deferred);
     else
         dropImport(i, deferred);
@@ -582,7 +583,8 @@ size_t Device::dropOrphanedKept(DeferredFrees &deferred, size_t most)
 
 void Device::keepImport(Import *i, DeferredFrees &deferred)
 {
-    dropOrphanedKept(deferred, kKeptSweep);
+    if (role_ == Role::Client)
+        dropOrphanedKept(deferred, kKeptSweep);
     const size_t maxCount = role_ == Role::RenderServer ? kKeptImports : kClientKeptImports;
     const uint64_t maxBytes = role_ == Role::RenderServer ? kKeptImportBytes : kClientKeptImportBytes;
     keptImports_.push_back(i);
