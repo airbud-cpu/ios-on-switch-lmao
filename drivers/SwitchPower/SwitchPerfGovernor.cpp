@@ -562,7 +562,7 @@ unsigned switchperf::take(char *line, size_t len)
         __atomic_store_n(&gWaitApplied, wait, __ATOMIC_RELEASE);
         switch_sfi_set_windows(wait);
 #if SWITCH_RECORDER
-        switch_recorder_clock(SWITCH_RECORDER_CLOCK_SFI, wait);
+        switch_recorder_clock(SWITCH_RECORDER_CLOCK_SFI, wait ? wait | SWITCH_WAIT_RECORDED : 0);
 #endif
     }
 #if SWITCH_STATS_POWER

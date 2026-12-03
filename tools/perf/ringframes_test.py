@@ -75,7 +75,7 @@ class RingClocksTest(unittest.TestCase):
             0,
             [
                 ev(10, ktrace.CLOCK, (0, 1020000, 1785000)),
-                ev(12, ktrace.CLOCK, (3, 6, 0)),
+                ev(12, ktrace.CLOCK, (3, 14, 0)),
             ],
         )
         text = '\n'.join(ringclocks.lines(ring, self.HEAD, tick(0), tick(20)))
@@ -132,6 +132,22 @@ class RingClocksTest(unittest.TestCase):
                 ),
             ],
         )
+
+    def test_parks_of_threads_the_stackshot_does_not_name_leave_the_shells_count_unknown(self):
+        ring = ktrace.Ring(0, [ev(1, ktrace.SFI_DEFER, (7, 0x06), tid=7), ev(2, ktrace.SFI_DEFER, (8, 0x09), tid=8)])
+        self.assertEqual(
+            ringclocks.held_lines(ring, {}, {}, tick(0), tick(20))[2],
+            'SFI parks of SpringBoard and backboardd: unknown: the stackshot names no process for 2 of the 2 parks',
+        )
+        self.assertEqual(
+            ringclocks.held_lines(ring, {7: (40, 'cloudd', '')}, {}, tick(0), tick(20))[2],
+            'SFI parks of SpringBoard and backboardd: unknown: the stackshot names no process for 1 of the 2 parks',
+        )
+
+    def test_an_older_kernels_on_is_not_read_as_the_boot_window(self):
+        ring = ktrace.Ring(0, [ev(12, ktrace.CLOCK, (3, 1, 0)), ev(14, ktrace.CLOCK, (3, 9, 0))])
+        text = '\n'.join(ringclocks.lines(ring, {}, tick(0), tick(20)))
+        self.assertIn('SFI on (old format: a kernel from before the wait windows) -8.0, SFI boot -6.0', text)
 
     def test_a_hold_with_no_park_recorded_is_said(self):
         ring = ktrace.Ring(0, [ev(5, ktrace.CLOCK, (3, 1, 0)), ev(15, ktrace.CLOCK, (3, 0, 1))])

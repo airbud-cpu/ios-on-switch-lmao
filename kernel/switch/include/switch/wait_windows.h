@@ -13,4 +13,8 @@
 #define SWITCH_WAIT_TOUCH  (1u << 2) /* a touch and the motion after it, or Game Mode */
 #define SWITCH_WAIT_ALL    (SWITCH_WAIT_BOOT | SWITCH_WAIT_LAUNCH | SWITCH_WAIT_TOUCH)
 
+/* Set beside the windows in the flight recorder's SFI clock, which was 1 for "on" before it was this mask: a reader
+ * tells the two by it. */
+#define SWITCH_WAIT_RECORDED (1u << 3)
+
 #endif /* SWITCH_WAIT_WINDOWS_H */

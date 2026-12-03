@@ -14,12 +14,15 @@ from tools.perf.source import TICK_HZ
 HEADER_KEYS = ('cpu_khz', 'gpu_khz', 'emc_khz', 'sfi')
 # kernel/switch/include/switch/wait_windows.h: the SFI clock's value is the mask of windows it holds for
 WAIT_WINDOWS = ('boot', 'launch', 'touch')
+WAIT_RECORDED = 8  # SWITCH_WAIT_RECORDED: set with any window; without it a value is an older kernel's 1 for "on"
 # The shell and the render server: waited on in every window
 WAITED = ('SpringBoard', 'backboardd')
 
 
 def _value(clock: int, value: int) -> str:
     if clock == 3:
+        if value and not value & WAIT_RECORDED:
+            return 'on (old format: a kernel from before the wait windows)'
         return '+'.join(name for bit, name in enumerate(WAIT_WINDOWS) if value >> bit & 1) or 'off'
     return f'{value / 1000:.0f} MHz' if value else '?'
 
@@ -91,8 +94,10 @@ def held_lines(
     A park lasts to the class's on-timer (kernel/switch/include/switch/sfi_overlay.h): 10 ms for the default classes,
     13 for utility, 16 for background. A stall of one of those lengths in something the user waits on is a parked
     thread on its path, and the thread list names the candidates. The shell and the render server are never to be
-    parked, so their count is always given. A window SFI held for with no park in it is said so: a recorder whose
-    filter lacks SFI's subclass looks the same as a hold that parked nobody.
+    parked, so their count is always given, and it is `unknown` when the stackshot names none of the parked threads
+    or not all of them: a thread that exited before the stackshot, or a capture with no stackshot, has no process.
+    A window SFI held for with no park in it is said so: a recorder whose filter lacks SFI's subclass looks the same
+    as a hold that parked nobody.
     """
     by_class, by_proc, by_thread = _parks(ring, threads, lo, hi)
     if not by_class:
@@ -108,6 +113,13 @@ def held_lines(
 
     procs, parked = _ranked(by_proc), _ranked(by_thread)
     waited = [row for row in parked if threads.get(row[0][0], (0, '', ''))[1] in WAITED]
+    unnamed = sum(n for (tid, _), n in parked if tid not in threads)
+    if waited:
+        theirs = named(waited) + ': the wait windows must never park these'
+    elif unnamed:
+        theirs = f'unknown: the stackshot names no process for {unnamed} of the {sum(by_class.values())} parks'
+    else:
+        theirs = 'none'
     return [
         'SFI parks in the window (a park lasts 10 ms for default, 13 for utility, 16 for background): '
         + ', '.join(f'{name} {n}' for name, n in _ranked(by_class))
@@ -115,8 +127,7 @@ def held_lines(
         + ', '.join(f'{proc} {n}' for proc, n in procs[:8])
         + of(procs, ' processes'),
         'SFI parked threads: ' + named(parked) + of(parked),
-        'SFI parks of SpringBoard and backboardd: '
-        + (named(waited) + ': the wait windows must never park these' if waited else 'none'),
+        'SFI parks of SpringBoard and backboardd: ' + theirs,
     ]
 
 

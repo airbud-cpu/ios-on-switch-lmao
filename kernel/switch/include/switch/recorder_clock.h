@@ -15,7 +15,7 @@ enum switch_recorder_clock {
     SWITCH_RECORDER_CLOCK_CPU, /* kHz */
     SWITCH_RECORDER_CLOCK_GPU, /* kHz, the GPC clock */
     SWITCH_RECORDER_CLOCK_EMC, /* kHz */
-    SWITCH_RECORDER_CLOCK_SFI, /* <switch/wait_windows.h>: the windows SFI holds for, 0 while it holds nothing */
+    SWITCH_RECORDER_CLOCK_SFI, /* <switch/wait_windows.h>: the windows SFI holds for and SWITCH_WAIT_RECORDED, or 0 */
     SWITCH_RECORDER_CLOCKS
 };
 
