@@ -247,6 +247,37 @@ bool gm20bHasFreshPending()
     return gFresh.any();
 }
 
+bool gm20bCommandBufferNamesFresh(SwitchMetalCommandBuffer *cb)
+{
+    if (!gFresh.any())
+        return false;
+    bool named = false;
+    const SwitchMetalCommandPlan &plan = cb->_plan;
+    const size_t total = plan.size();
+    for (size_t at = 0; at < total && !named; ++at) {
+        plan.forEachOwnOpUse(at, [&](const gm20b::ResourceUse &use) {
+            if (named || !use.object)
+                return;
+            const SwitchMetalResourceFacts *facts = plan.factsOf(use.object, use.slot);
+            if (!facts) {
+                named = true;
+                return;
+            }
+            if (facts->kind == SwitchMetalResourceKind::Texture) {
+                __unsafe_unretained SwitchMetalTexture *t = (__bridge SwitchMetalTexture *)use.object;
+                t = t->_levelsOwner ?: t;
+                if (t->_freshWaits.raised() || (t->_buffer && t->_buffer->_freshWaits.raised()))
+                    named = true;
+            } else if (facts->kind == SwitchMetalResourceKind::Buffer) {
+                __unsafe_unretained SwitchMetalBuffer *b = (__bridge SwitchMetalBuffer *)use.object;
+                if (b->_freshWaits.raised())
+                    named = true;
+            }
+        });
+    }
+    return named;
+}
+
 size_t gm20bFreshWaiting()
 {
     return gFresh.size();

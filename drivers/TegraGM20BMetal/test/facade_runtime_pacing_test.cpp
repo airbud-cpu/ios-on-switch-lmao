@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "facade_compute.h"
 #include "facade_drawn.h"
+#include "../TegraGM20BMetalFresh.h"
 #include "../completion_source.h"
 #include "bazel/testing/fresh_process.h"
 
@@ -242,6 +243,78 @@ void directCommitFusesConsecutiveLoadPassesAndStopsOnTargetSample()
         EXPECT_EQ(counterValue(device, @"fused_passes") - fusedBefore, 0)
             << "direct fusion must stop when the following pass samples the render target";
 #endif
+    }
+}
+
+void clientCommitsDirectlyWhileAnUnrelatedTextureWaits()
+{
+    const std::string metallib = writeMetallib();
+    const std::string pack = writePack(packKey(kPacked), {}, {}, true, "", {}, fragmentTexEntry());
+    NSString *why = nil;
+    id<MTLDevice> device = open(pack, &why);
+    ASSERT_NE(device, nil) << (why.UTF8String ?: "?");
+    metal_complete_states(dir().c_str());
+    NSError *error = nil;
+    id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@(metallib.c_str())] error:&error];
+    ASSERT_NE(library, nil) << text(error);
+    id<MTLRenderPipelineState> state =
+        [device newRenderPipelineStateWithDescriptor:descriptor(library, kPacked) error:&error];
+    ASSERT_NE(state, nil) << text(error);
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLTexture> target = makeTexture(device, 64, 64, false, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    id<MTLTexture> source = makeTexture(device, 64, 64, false, MTLTextureUsageShaderRead);
+    id<MTLSamplerState> sampler = [device newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]];
+    ASSERT_TRUE(target != nil && source != nil && sampler != nil);
+
+    {
+        id<MTLCommandBuffer> warm = [queue commandBuffer];
+        drawPass(warm, target, state, MTLLoadActionClear, 0, 0, source, sampler);
+        [warm commit];
+        [warm waitUntilCompleted];
+        ASSERT_EQ(warm.status, MTLCommandBufferStatusCompleted) << text(warm.error);
+        SwitchMetalQueue *rawQueue = (SwitchMetalQueue *)queue;
+        for (int i = 0; i < 200 && rawQueue->_queuedOnSubmit.load(std::memory_order_acquire) != 0; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        ASSERT_EQ(rawQueue->_queuedOnSubmit.load(std::memory_order_acquire), 0u);
+    }
+    ASSERT_FALSE(gm20bHasFreshPending());
+
+    id<MTLTexture> waiting = makeTexture(device, 64, 64, false, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    ASSERT_NE(waiting, nil);
+    ASSERT_TRUE(gm20bHasFreshPending());
+
+    {
+#if SWITCH_METAL_DIAGNOSTICS
+        const uint64_t deferredBefore = gRM->stats.deferred.load(std::memory_order_relaxed);
+#endif
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        drawPass(cb, target, state, MTLLoadActionClear, 0, 0, source, sampler);
+        [cb commit];
+        [cb waitUntilCompleted];
+        ASSERT_EQ(cb.status, MTLCommandBufferStatusCompleted) << text(cb.error);
+        EXPECT_EQ(pathOf(cb), "gm20b");
+#if SWITCH_METAL_DIAGNOSTICS
+        EXPECT_EQ(gRM->stats.deferred.load(std::memory_order_relaxed), deferredBefore)
+            << "an unrelated waiting texture must not force a client frame off direct commit";
+#endif
+        EXPECT_TRUE(gm20bHasFreshPending()) << "the unrelated texture must stay queued until named";
+    }
+
+    {
+#if SWITCH_METAL_DIAGNOSTICS
+        const uint64_t deferredBefore = gRM->stats.deferred.load(std::memory_order_relaxed);
+#endif
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        drawPass(cb, target, state, MTLLoadActionClear, 0, 0, waiting, sampler);
+        [cb commit];
+        [cb waitUntilCompleted];
+        ASSERT_EQ(cb.status, MTLCommandBufferStatusCompleted) << text(cb.error);
+        EXPECT_EQ(pathOf(cb), "gm20b");
+#if SWITCH_METAL_DIAGNOSTICS
+        EXPECT_EQ(gRM->stats.deferred.load(std::memory_order_relaxed), deferredBefore + 1)
+            << "a client frame naming the waiting texture must fall back to fill it first";
+#endif
+        EXPECT_FALSE(gm20bHasFreshPending());
     }
 }
 
@@ -654,6 +727,11 @@ TEST(GM20BFacadeRuntimePacing, PassReadFastHitsMipLevelAndRotatedTargets)
 TEST(GM20BFacadeRuntimePacing, DirectCommitFusesConsecutiveLoadPassesAndStopsOnTargetSample)
 {
     switch_ios::test::ExpectPassesInFreshProcess(directCommitFusesConsecutiveLoadPassesAndStopsOnTargetSample);
+}
+
+TEST(GM20BFacadeRuntimePacing, ClientCommitsDirectlyWhileAnUnrelatedTextureWaits)
+{
+    switch_ios::test::ExpectPassesInFreshProcess(clientCommitsDirectlyWhileAnUnrelatedTextureWaits);
 }
 
 TEST(GM20BFacadeRuntimePacing, EncodeAheadFusesClosedPasses)

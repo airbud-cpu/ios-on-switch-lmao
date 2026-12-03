@@ -16,6 +16,8 @@ void establishFreshBuffer(SwitchMetalBuffer *b);
 // ahead of its first use
 bool freshFills(SwitchMetalTexture *t, MTLTextureDescriptor *d);
 bool gm20bHasFreshPending();
+// Whether `cb`'s recorded operations name any texture or buffer currently waiting for its first contents
+bool gm20bCommandBufferNamesFresh(SwitchMetalCommandBuffer *cb);
 // How many textures and buffers wait for their first use: for a diagnostic, as it takes the queue's lock
 size_t gm20bFreshWaiting();
 
