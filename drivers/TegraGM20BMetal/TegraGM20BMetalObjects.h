@@ -666,9 +666,10 @@ struct SwitchMetalRenderSlots {
     std::vector<uint32_t> _promises;
     std::atomic<bool> _promised;
     bool _promisesTaken;
-    bool
-        _sampledShadows;  // it binds a texture sampled through a pool image (gm20b::Texture::sampled): encodeRaw refreshes them
-    bool _standIns;  // it binds an extended-range texture (gm20b::Texture::standIn): encodeRaw draws its stand-in
+    // it binds a texture sampled through a pool image (gm20b::Texture::sampled), which encodeRaw refreshes, or an
+    // extended-range one (gm20b::Texture::standIn), whose stand-in it draws. The recording thread sets them at the bind;
+    // the submit worker reads them as it encodes ahead, where only the encoders published since count
+    std::atomic<bool> _sampledShadows, _standIns;
     // the two-plane RGB10A8_2P_XR10 textures a draw samples through the stand-in, its state having no ready " | xrs="
     // variant for them (xr_pass.h): only these of that format get their stand-in drawn
     std::set<SwitchMetalTexture *> _xrStandIns;
