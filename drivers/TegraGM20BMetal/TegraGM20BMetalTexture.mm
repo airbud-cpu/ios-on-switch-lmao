@@ -71,6 +71,13 @@ void traceSurfaceImage(SwitchMetalTexture *t, const char *what, uint32_t seed)
     if (_gm20bOk && _surface && (_raw.converted() || _raw.standIn || _raw.sampled || gm20b::xrPlanesPooled(_raw)))
         surfaceConverted(_surfaceWrites, false);
     gm20bHeapForgetTexture(self);
+    // A client's import decides at its last release whether anyone but it still holds the surface (Device::release), so
+    // this texture's hold goes first; the import's own hold keeps the surface's pages through destroyTexture
+    if (_surface && _gm20bOk && _raw.import && gRM && gRM->raw->role() == gm20b::Device::Role::Client) {
+        releaseSurfaceWrites(_surface, _surfaceWrites);
+        CFRelease(_surface);
+        _surface = nullptr;
+    }
     if (_gm20bOk)
         if (gRM)
             gRM->raw->destroyTexture(_raw);
