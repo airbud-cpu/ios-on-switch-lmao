@@ -172,6 +172,7 @@
 #include "SwitchSocTherm.h"
 #include "SwitchThermalCurve.h"
 #include "SwitchThermalLimits.h"
+#include "SwitchThermalRungGate.h"
 #include <os/log.h>
 #include "../../kits/SwitchCAR/SwitchCAR.h"
 #include "../../kits/SwitchCAR/SwitchPMC.h"
@@ -352,7 +353,9 @@ constexpr uint8_t kPeakCurrentMask = 0x70, kPeakCurrent7200mA = 7u << 4, kVersio
 
 // DFLL mode: the 1785 MHz CVB row (an exact multiple of the DFLL's 25.5 MHz step) and L4T's
 // T210B01 thermal boundaries for the DFLL's floor and cap indices (dt-bindings/thermal/tegra210b01-trips.h
-// TEGRA210B01_DFLL_THERMAL_FLOOR_0 / _CAP_0 / _CAP_1; 1 C hysteresis as the DT trips).
+// TEGRA210B01_DFLL_THERMAL_FLOOR_0 / _CAP_0 / _CAP_1; 1 C hysteresis as the DT trips), read here on the TMP451's remote
+// diode. NVIDIA's DT reads its cap trips on PLLX instead (63 C and 83 C on the card's DTB); the interaction rung also
+// closes on PLLX's (SwitchThermalRungGate.h).
 constexpr unsigned long kDfllRateHz = 1785000000UL;
 static_assert(kDfllRateHz <= TEGRA_DFLL_CPU_MAX_HZ, "a DFLL rate");
 // 0: no interaction rung, the governor tops out at kDfllRateHz as under sustained load.
@@ -360,8 +363,8 @@ constexpr unsigned long kInteractionRateHz = 1963500000UL;
 static_assert(kInteractionRateHz == 0 ||
                   (kInteractionRateHz > kDfllRateHz && kInteractionRateHz <= TEGRA_DFLL_CPU_MAX_HZ),
               "a DFLL rate above the sustained top");
-constexpr int kDfllFloorWarmMilliC = 20000, kDfllCap1MilliC = 64000, kDfllCap2MilliC = 84000;
-constexpr int kDfllBoundaries[] = {kDfllFloorWarmMilliC, kDfllCap1MilliC, kDfllCap2MilliC};
+constexpr int kDiodeFloorWarmMilliC = 20000, kDiodeCap1MilliC = 64000, kDiodeCap2MilliC = 84000;
+constexpr int kDiodeBoundaries[] = {kDiodeFloorWarmMilliC, kDiodeCap1MilliC, kDiodeCap2MilliC};
 
 volatile uint8_t *mapThermalMmio(volatile uint8_t **cache, uint64_t pa, size_t size)
 {
@@ -488,6 +491,9 @@ class SwitchThermal : public IOService {
     int dfllRefusedErr = 0;
     // switchperf's signal: software interrupts of this work loop, one per CPU (switchperf::Signal).
     IOInterruptEventSource *governor[switchperf::kSignalCpus] = {};
+    IOTimerEventSource *rungEnd = nullptr;       // govLoop: the interaction rung's end (switchperf::rungEnds)
+    bool pllxRungHot = true;                     // PLLX at its rung trip, with hysteresis (SwitchThermalRungGate.h)
+    bool rungGateSent = false;                   // the rung gate last handed to switchperf::limits
     IOTimerEventSource *alertRelease = nullptr;  // ALERT unmasked once a conversion against the new window has run
     unsigned dfllFloor = TEGRA_DFLL_FLOOR_COLD, dfllCap = TEGRA_DFLL_CAP_1010MV;  // the driver's boot defaults
     unsigned perfRaises = 0, perfSteps = ~0u;
@@ -546,9 +552,12 @@ class SwitchThermal : public IOService {
     void governorLimits();
     static void governorSignal(void *ctx, unsigned cpu);
     static void governorFired(OSObject *owner, IOInterruptEventSource *sender, int count);
+    static void rungEndFired(OSObject *owner, IOTimerEventSource *sender);
     static void governorRestoreFired(OSObject *owner, IOInterruptEventSource *sender, int count);
     void syncGovLoop() const;
     void applyGovernor();
+    bool rungThermalOpen();
+    void noteRungGate();
     static void alertReleased(OSObject *owner, IOTimerEventSource *sender);
     void trace(const char *format, ...) const __printflike(2, 3);
     void updateDfllThermal(int soc);
@@ -834,7 +843,7 @@ bool SwitchThermal::armAlert(int soc, int pcb)
     int socDown = level ? sensorFor(profile->soc, down) : -1000;
     if (raised && dfllMode) {
         // The next DFLL floor/cap boundary either way, so each index change comes by interrupt.
-        for (const int boundary : kDfllBoundaries) {
+        for (const int boundary : kDiodeBoundaries) {
             if (boundary > soc && socUp > boundary)
                 socUp = boundary;
             if (boundary <= soc && socDown < boundary - kPerfHysteresisMilliC)
@@ -936,6 +945,7 @@ bool SwitchThermal::evaluate()
     lastSkinMc = estimate;
 #endif
     applyBudget(soc, pcb, estimate);
+    noteRungGate();
     switch_emc_thermal_update(soc);
     const bool raised = __atomic_load_n(&perfRaised, __ATOMIC_ACQUIRE);
     if (raised && dfllMode)
@@ -1254,20 +1264,20 @@ bool SwitchThermal::raiseCpu(int soc)
 // change. Work loop only.
 void SwitchThermal::updateDfllThermal(int soc)
 {
-    unsigned floorIndex = soc >= kDfllFloorWarmMilliC ? TEGRA_DFLL_FLOOR_WARM : TEGRA_DFLL_FLOOR_COLD;
-    if (dfllFloor == TEGRA_DFLL_FLOOR_WARM && soc >= kDfllFloorWarmMilliC - kPerfHysteresisMilliC) {
+    unsigned floorIndex = soc >= kDiodeFloorWarmMilliC ? TEGRA_DFLL_FLOOR_WARM : TEGRA_DFLL_FLOOR_COLD;
+    if (dfllFloor == TEGRA_DFLL_FLOOR_WARM && soc >= kDiodeFloorWarmMilliC - kPerfHysteresisMilliC) {
         floorIndex = TEGRA_DFLL_FLOOR_WARM;
     }
     unsigned capIndex = TEGRA_DFLL_CAP_NONE;
-    if (soc >= kDfllCap2MilliC) {
+    if (soc >= kDiodeCap2MilliC) {
         capIndex = TEGRA_DFLL_CAP_1010MV;
-    } else if (soc >= kDfllCap1MilliC) {
+    } else if (soc >= kDiodeCap1MilliC) {
         capIndex = TEGRA_DFLL_CAP_1060MV;
     }
-    if (dfllCap == TEGRA_DFLL_CAP_1010MV && soc >= kDfllCap2MilliC - kPerfHysteresisMilliC)
+    if (dfllCap == TEGRA_DFLL_CAP_1010MV && soc >= kDiodeCap2MilliC - kPerfHysteresisMilliC)
         capIndex = TEGRA_DFLL_CAP_1010MV;
     if (dfllCap == TEGRA_DFLL_CAP_1060MV && capIndex == TEGRA_DFLL_CAP_NONE &&
-        soc >= kDfllCap1MilliC - kPerfHysteresisMilliC) {
+        soc >= kDiodeCap1MilliC - kPerfHysteresisMilliC) {
         capIndex = TEGRA_DFLL_CAP_1060MV;
     }
     if (floorIndex == dfllFloor && capIndex == dfllCap)
@@ -1287,13 +1297,39 @@ void SwitchThermal::updateDfllThermal(int soc)
     governorLimits();
 }
 
-// The DFLL's floor and cap now in force, as the governor's lowest and highest points. Work loop only.
+// The DFLL's floor and cap now in force, as the governor's lowest and highest points, and the rung gate. Work loop only.
 void SwitchThermal::governorLimits()
 {
     unsigned floorMv = 0;
     unsigned capMv = 0;
+    rungGateSent = rungThermalOpen();
     if (switchperf::running() && !tegra_dfll_cpu_thermal_mv(&floorMv, &capMv))
-        switchperf::limits(floorMv, capMv, dfllCap != TEGRA_DFLL_CAP_NONE);
+        switchperf::limits(floorMv, capMv, rungGateSent);
+}
+
+// Work loop only: updates PLLX's trip state.
+bool SwitchThermal::rungThermalOpen()
+{
+    int pllx = 0;
+    const bool read = !switch_soctherm_read(SWITCH_SOCTHERM_PLLX, &pllx);
+    pllxRungHot = switch_rung_pllx_hot(pllxRungHot, read, pllx);
+    const switch_rung_thermal in = {
+        .diode_capped = dfllCap != TEGRA_DFLL_CAP_NONE,
+        .pllx_read = read,
+        .pllx_millic = pllx,
+        .drive = drive,
+        .tach_min = kTachMinDrive,
+        .fan_proven = tachLastOkNs != 0 && !fanStalled,
+        .fan_stalled = fanStalled,
+    };
+    return switch_rung_thermal_open(&in, pllxRungHot);
+}
+
+// Work loop: after a reading, a PLLX degree, a fan drive or a tachometer change.
+void SwitchThermal::noteRungGate()
+{
+    if (rungThermalOpen() != rungGateSent)
+        governorLimits();
 }
 
 #include "SwitchThermalDfll.h"
@@ -1325,14 +1361,9 @@ bool SwitchThermal::startGovernor(char *why, size_t len)
         return false;
     }
     const unsigned top = count - 1;
-    const unsigned rung = switch_gov_cpu_rung(rowKhz, rowMv, static_cast<unsigned>(rows),
-                                              static_cast<uint32_t>(kInteractionRateHz / 1000), kPerfMilliVolts);
-    const bool interaction = rung < static_cast<unsigned>(rows) && count < SWITCH_GOV_MAX_OPPS;
-    if (interaction) {
-        khz[count] = rowKhz[rung];
-        mv[count] = rowMv[rung];
-        ++count;
-    }
+    count = switch_gov_append_rung(khz, mv, count, SWITCH_GOV_MAX_OPPS, rowKhz, rowMv, static_cast<unsigned>(rows),
+                                   static_cast<uint32_t>(kInteractionRateHz / 1000), kPerfMilliVolts);
+    const bool interaction = count > top + 1;
     if (!govLoop) {
         snprintf(why, len, "no governor work loop");
         return false;
@@ -1440,21 +1471,34 @@ void SwitchThermal::applyGovernor()
     if (!onDfll)
         return;
     const unsigned long hz = static_cast<unsigned long>(switchperf::khzAt(index)) * 1000;
-    if (switch_perf_cpu_khz() * 1000UL == hz)
-        return;
-    const int err = hz ? tegra_dfll_cpu_set_rate(hz) : -EINVAL;
-    if (!err) {
-        dfllRefusedHz = 0;
-        switchperf::applied(index);
-        return;
+    if (switch_perf_cpu_khz() * 1000UL != hz) {
+        const int err = hz ? tegra_dfll_cpu_set_rate(hz) : -EINVAL;
+        if (err == -EPERM) {
+            IOLog("SwitchPerf: the DFLL is not enabled under the governor (set_rate %d); the CPU goes back on PLLX\n",
+                  err);
+            if (govRestore)
+                govRestore->interruptOccurred(nullptr, nullptr, 0);
+            return;
+        }
+        if (err) {
+            dfllRefused(hz, err);
+        } else {
+            dfllRefusedHz = 0;
+            switchperf::applied(index);
+        }
     }
-    if (err != -EPERM) {
-        dfllRefused(hz, err);
-        return;
+    if (rungEnd) {
+        if (const uint64_t end = switchperf::rungEnds()) {
+            rungEnd->wakeAtTime(end);
+        } else {
+            rungEnd->cancelTimeout();
+        }
     }
-    IOLog("SwitchPerf: the DFLL is not enabled under the governor (set_rate %d); the CPU goes back on PLLX\n", err);
-    if (govRestore)
-        govRestore->interruptOccurred(nullptr, nullptr, 0);
+}
+
+void SwitchThermal::rungEndFired(OSObject *owner, IOTimerEventSource *)
+{
+    governorFired(owner, nullptr, 0);
 }
 
 void SwitchThermal::selectProfile()
@@ -1510,6 +1554,7 @@ void SwitchThermal::tachFired(OSObject *owner, IOInterruptEventSource *sender, i
     self->tachArmed = false;
     if (self->tachTimer)
         self->tachTimer->cancelTimeout();
+    self->noteRungGate();
     if (self->fanStalled) {
         self->fanStalled = false;
         IOLog("SwitchThermal: fan tachometer (PS7) recovered\n");
@@ -2396,6 +2441,13 @@ bool SwitchThermal::start(IOService *provider)
         }
         source->enable();
     }
+    rungEnd = IOTimerEventSource::timerEventSource(this, &SwitchThermal::rungEndFired);
+    if (!rungEnd || govLoop->addEventSource(rungEnd) != kIOReturnSuccess) {
+        OSSafeReleaseNULL(rungEnd);
+        IOLog("SwitchThermal: governor work loop setup failed, fan left at %u/256\n", drive);
+        IOService::stop(provider);
+        return false;
+    }
     govRestore->enable();
     evalSignal->enable();
     i2cDone->enable();
@@ -2549,6 +2601,12 @@ void SwitchThermal::free()
         source->release();
     }
     timer = alertRelease = tachTimer = nullptr;
+    if (rungEnd) {
+        rungEnd->cancelTimeout();
+        if (govLoop)
+            govLoop->removeEventSource(rungEnd);
+        OSSafeReleaseNULL(rungEnd);
+    }
     OSSafeReleaseNULL(govLoop);
     OSSafeReleaseNULL(loop);
     if (i2cDrainLock) {

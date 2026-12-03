@@ -257,8 +257,9 @@ class SwitchTouch;
 
 namespace {
 SwitchTouch *gTouch;
-// The last touch interrupt with the display on: the display's missed-frame rule reads it (switch_touch_last_interrupt).
-volatile uint64_t gLastInterrupt;
+// The interrupt time of the last report in which a contact went down, moved or lifted, on a lit screen (0 after sleep):
+// a finger is doing something (switch_touch_last_contact_change). Written by the work loop alone.
+volatile uint64_t gLastContactChange;
 }  // namespace
 
 // NOLINTNEXTLINE(misc-use-internal-linkage): OSDefineMetaClassAndStructors needs the class's external linkage
@@ -380,9 +381,10 @@ class SwitchTouch : public IOService {
     bool sourcesRemoved = false;
     bool stopped = false;
     bool sawReady = false;
-    bool timed = false;         // reports carry the interrupt's time (switch_hid_supports_timestamps)
-    bool pathsChecked = false;  // I2C3's chained and DMA paths checked (once a boot, checkPaths)
-    bool singleRead = false;    // CmdReadAllEvents zero-pads past FIFO end (proven once at bring-up)
+    bool contactChanged = false;  // this interrupt's events put a contact down, moved one or lifted one
+    bool timed = false;           // reports carry the interrupt's time (switch_hid_supports_timestamps)
+    bool pathsChecked = false;    // I2C3's chained and DMA paths checked (once a boot, checkPaths)
+    bool singleRead = false;      // CmdReadAllEvents zero-pads past FIFO end (proven once at bring-up)
     bool singleReadChecked = false;
     uint8_t burstTail = 0;
     BringUpState bringUpState = BringUpState::Idle;
@@ -1404,16 +1406,14 @@ bool SwitchTouch::filterInterrupt(OSObject *owner, IOFilterInterruptEventSource 
     auto *self = static_cast<SwitchTouch *>(owner);
     const uint64_t now = mach_absolute_time();
     __atomic_store_n(&self->irqStamp, now, __ATOMIC_RELEASE);
-    if (switch_display_is_on()) {
-        __atomic_store_n(&gLastInterrupt, now, __ATOMIC_RELEASE);
+    if (switch_display_is_on())
         switch_perf_hint(SWITCH_PERF_HINT_TOUCH);
-    }
     return true;
 }
 
-extern "C" uint64_t switch_touch_last_interrupt(void)
+extern "C" uint64_t switch_touch_last_contact_change(void)
 {
-    return __atomic_load_n(&gLastInterrupt, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&gLastContactChange, __ATOMIC_ACQUIRE);
 }
 
 // Work loop: masks PX1 while the asynchronous I2C3 FIFO read is in flight; kickOccurred() finishes processing and
@@ -1483,6 +1483,11 @@ void SwitchTouch::finishIrqRead()
     } else {
         releaseAll();
     }
+    if (shown && contactChanged) {
+        __atomic_store_n(&gLastContactChange, reportStamp, __ATOMIC_RELEASE);
+        switch_perf_contact();
+    }
+    contactChanged = false;
     reportStamp = 0;  // reports outside an interrupt (power-down's lift) are stamped when posted
 #if SWITCH_TOUCH_STATS
     const uint64_t done = mach_absolute_time();
@@ -1776,6 +1781,7 @@ void SwitchTouch::handle(const uint8_t *event)
         contact.down = false;
         --downCount;
         changed |= bit;
+        contactChanged = true;
 #if SWITCH_TOUCH_STATS
         ended(contact, now);
 #endif
@@ -1796,6 +1802,7 @@ void SwitchTouch::handle(const uint8_t *event)
         contact.down = false;
         --downCount;
         changed |= bit;
+        contactChanged = true;
 #if SWITCH_TOUCH_STATS
         ended(contact, now);
 #endif
@@ -1819,6 +1826,7 @@ void SwitchTouch::handle(const uint8_t *event)
         contact.down = true;
         ++downCount;
         changed |= bit;
+        contactChanged = true;
         const bool atEdge = contact.x < kEdgeBand || contact.x >= kSwitchTouchReportWidth - kEdgeBand ||
                             contact.y < kEdgeBand || contact.y >= kSwitchTouchReportHeight - kEdgeBand;
         edge = atEdge ? edge | bit : edge & ~bit;
@@ -1842,6 +1850,7 @@ void SwitchTouch::handle(const uint8_t *event)
     if (track(contact, x, y, z, now)) {
         moved = true;
         pendingMoveStamp = now;
+        contactChanged = true;
     }
     dirty = true;
 }
@@ -2000,6 +2009,7 @@ void SwitchTouch::suspend()
         [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
             auto *self = static_cast<SwitchTouch *>(owner);
             self->suspendRequested = true;
+            __atomic_store_n(&gLastContactChange, 0, __ATOMIC_RELEASE);
             self->timer->cancelTimeout();
             IOLockLock(self->stateLock);
             const bool busy = self->i2cInFlight || self->busInitBusy || self->checkPathsBusy;

@@ -39,7 +39,7 @@ std::atomic<unsigned> gGpuHint;     // the last hint the GPU's idle clock took
 std::atomic<bool> gInteractiveSfi{false};
 std::atomic<unsigned> gInteractiveSfiCalls{0};
 unsigned gTouchSent;
-std::atomic<uint64_t> gTouchStamp{0};  // SwitchTouch's last interrupt, as switch_touch_last_interrupt returns it
+std::atomic<uint64_t> gTouchStamp{0};  // SwitchTouch's last contact change (switch_touch_last_contact_change)
 
 constexpr uint64_t kMs = 1'000'000;  // the stand-in timebase counts nanoseconds
 constexpr uint32_t kKhz[] = {918000, 1020000, 1122000, 1224000, 1326000, 1428000, 1581000, 1683000, 1785000};
@@ -128,7 +128,7 @@ protected:
         switch_perf_thermal_budget_khz(0);
         switch_perf_set_low_power_mode(false);
         switch_perf_set_low_latency_audio(false);
-        switchperf::limits(0, 0, false);
+        switchperf::limits(0, 0, true);
         own();
     }
 
@@ -302,7 +302,7 @@ int switch_battery_avg_ma(bool *)
     return INT32_MIN;
 }
 
-uint64_t switch_touch_last_interrupt(void)
+uint64_t switch_touch_last_contact_change(void)
 {
     return gTouchStamp.load(std::memory_order_relaxed);
 }
@@ -422,7 +422,7 @@ TEST_F(SwitchPerfCallouts, ThermalLimitsApplyAtOnce)
     ASSERT_EQ(own(), kTop);
     switchperf::limits(0, kMv[4], true);
     EXPECT_EQ(own(), 4u);
-    switchperf::limits(0, 0, false);
+    switchperf::limits(0, 0, true);
     switch_perf_cltm_ceiling(0x8000);  // half the top clock: 892 MHz, under the lowest point
     EXPECT_EQ(own(), 0u);
     switch_perf_cltm_ceiling(0x10000);
@@ -575,7 +575,7 @@ TEST(SwitchPerfBootWindow, TheFallbackWakesTheOwnerWhenTheClockStays)
         char why[256] = "";
         REQUIRE(switchperf::start(kKhz, kMv, kCount, false, kTop, &signalOwner, nullptr, why, sizeof(why)));
         switch_perf_cltm_ceiling(0x10000);
-        switchperf::limits(0, 0, false);
+        switchperf::limits(0, 0, true);
         for (uint32_t cpu = 0; cpu < 4; ++cpu)
             contextSwitch(cpu, false, gNow);
         gNow += 8 * kMs;
@@ -768,17 +768,22 @@ class SwitchPerfRung : public SwitchPerfCallouts {
 protected:
     void SetUp() override
     {
-        gNow += 4000 * kMs;  // room for touch stamps seconds in the past
         startWith(kRungKhz, kRungMv, kRungCount, true, kSustained);
         switch_perf_thermal_budget_khz(kRungKhz[kSustained]);
-        load(5, 40);
+        load(5, 400);  // idle, and room after start() for touch stamps seconds in the past
     }
 
-    // SwitchTouch's filter: the interrupt's stamp, then the hint.
+    // SwitchTouch: the filter's hint, then the work loop's parsed report moved a contact.
     static void touch()
     {
-        gTouchStamp = gNow.load();
         switch_perf_hint(SWITCH_PERF_HINT_TOUCH);
+        contact();
+    }
+
+    static void contact()
+    {
+        gTouchStamp = gNow.load();
+        switch_perf_contact();
     }
 
     static unsigned decided()
@@ -806,6 +811,8 @@ TEST_F(SwitchPerfRung, ATouchRunsTheRungUntilItsBoostEnds)
 
 TEST_F(SwitchPerfRung, AMovingFingerHoldsTheRungWithOneWake)
 {
+    touch();
+    ASSERT_EQ(own(), kRung);
     const unsigned signals = gSignals.load();
     for (unsigned i = 0; i < 60; ++i) {
         gNow += 8 * kMs;
@@ -813,7 +820,7 @@ TEST_F(SwitchPerfRung, AMovingFingerHoldsTheRungWithOneWake)
         EXPECT_EQ(own(), kRung) << i;
         tick(gNow);
     }
-    EXPECT_EQ(gSignals.load() - signals, 1u);
+    EXPECT_EQ(gSignals.load() - signals, 0u) << "the filter's hint and the contact wake the owner only to enter";
 }
 
 // A frame miss is interaction only while a finger moves the content or its fling coasts.
@@ -883,11 +890,11 @@ TEST_F(SwitchPerfRung, ThermalLimitsKeepTheRungClosed)
 {
     touch();
     ASSERT_EQ(own(), kRung);
-    switchperf::limits(0, kRungMv[kRung], true);
+    switchperf::limits(0, kRungMv[kRung], false);
     EXPECT_EQ(own(), kSustained) << "the cap trip during the rung";
     touch();
     EXPECT_EQ(own(), kSustained);
-    switchperf::limits(0, kRungMv[kRung], false);
+    switchperf::limits(0, kRungMv[kRung], true);
     touch();
     EXPECT_EQ(own(), kRung);
 
@@ -960,9 +967,13 @@ TEST_F(SwitchPerfRung, TheTenSecondLineCountsTheRungsWindows)
     EXPECT_LE(rung, windows);
 }
 
-TEST_F(SwitchPerfRung, EveryContextAtOnceStaysInTheTable)
+// Every context at once while a gate closes for good mid-run: after the closing call has returned, no decision the owner
+// takes is the rung, and it has left the rung by its next one. Before it the rung did run.
+TEST_F(SwitchPerfRung, NoDecisionAfterAGateClosesIsTheRung)
 {
     std::atomic<bool> stop{false};
+    std::atomic<bool> close{false};
+    std::atomic<bool> closed{false};
     std::vector<std::thread> threads;
     threads.emplace_back([&stop] {
         tCpu = 1;
@@ -978,24 +989,98 @@ TEST_F(SwitchPerfRung, EveryContextAtOnceStaysInTheTable)
             std::this_thread::yield();
         }
     });
-    threads.emplace_back([&stop] {
+    threads.emplace_back([&close, &closed] {
         tCpu = 2;
-        for (unsigned i = 0; !stop.load(std::memory_order_relaxed); ++i)
-            switch_perf_thermal_budget_khz(i & 1 ? kRungKhz[kSustained] : 1428000u);
+        while (!close.load(std::memory_order_acquire))
+            std::this_thread::yield();
+        switch_perf_thermal_budget_khz(1581000u);
+        closed.store(true, std::memory_order_release);
     });
+    unsigned rungBefore = 0;
+    unsigned rungAfter = 0;
     unsigned outOfRange = 0;
-    for (unsigned i = 0; i < 20000; ++i) {
-        if (own() >= kRungCount)
+    for (unsigned i = 0; i < 40000; ++i) {
+        if (i == 20000)
+            close.store(true, std::memory_order_release);
+        const bool wasClosed = closed.load(std::memory_order_acquire);
+        const unsigned index = own();
+        if (index >= kRungCount)
             ++outOfRange;
+        if (index == kRung)
+            ++(wasClosed ? rungAfter : rungBefore);
     }
     stop.store(true);
     for (std::thread &thread : threads)
         thread.join();
     EXPECT_EQ(outOfRange, 0u);
+    EXPECT_GT(rungBefore, 0u);
+    EXPECT_EQ(rungAfter, 0u);
+    EXPECT_NE(switch_perf_cpu_khz(), kRungKhz[kRung]);
 }
 
-// Until SwitchThermal reports the DFLL's thermal state the rung is closed, as if a cap trip were in force.
-TEST(SwitchPerfBootWindow, TheRungStaysClosedUntilTheCapIsKnown)
+// A gate that closes between the owner's take() and its applied(): limits() compares with the index applied before,
+// which is already its new answer, and wakes no one. applied() looks again and the owner leaves the rung, with no tick.
+TEST_F(SwitchPerfRung, AGateClosingWhileTheOwnerAppliesTheRungIsLeftAtOnce)
+{
+    switch_perf_hint(SWITCH_PERF_HINT_FRAME_MISS);
+    ASSERT_EQ(own(), kSustained) << "a frame miss with no finger";
+    contact();
+    const unsigned taken = switchperf::take(nullptr, 0);
+    ASSERT_EQ(taken, kRung);
+    const unsigned before = gSignals.load();
+    switchperf::limits(0, 0, false);
+    EXPECT_EQ(gSignals.load(), before) << "the gate's own wake saw nothing move";
+    switchperf::applied(taken);
+    EXPECT_GT(gSignals.load(), before) << "applied() saw the gate closed";
+    EXPECT_EQ(own(), kSustained);
+}
+
+// The rung's end is a time the owner arms one wake for; at it the owner leaves the rung though no tick ran.
+TEST_F(SwitchPerfRung, TheRungEndsOnTimeWithNoTick)
+{
+    EXPECT_EQ(switchperf::rungEnds(), 0u) << "not at the rung";
+    touch();
+    ASSERT_EQ(own(), kRung);
+    const uint64_t touchedAt = gNow.load();
+    EXPECT_EQ(switchperf::rungEnds(), touchedAt + 600 * kMs) << "the touch's hold ends first";
+    gNow += 300 * kMs;
+    touch();
+    EXPECT_EQ(own(), kRung);
+    EXPECT_EQ(switchperf::rungEnds(), touchedAt + 900 * kMs) << "a later touch moves the end";
+    gNow = touchedAt + 900 * kMs - 1;
+    EXPECT_EQ(own(), kRung);
+    gNow = touchedAt + 900 * kMs;
+    EXPECT_LT(own(), kRung) << "what the last tick decided: no tick folded these boosts in";
+    EXPECT_EQ(switchperf::rungEnds(), 0u);
+
+    gTouchStamp = gNow - 2500 * kMs;
+    switch_perf_hint(SWITCH_PERF_HINT_FRAME_MISS);
+    ASSERT_EQ(own(), kRung);
+    EXPECT_EQ(switchperf::rungEnds(), gNow + 500 * kMs) << "the touch window ends before the frame's 1 s hold";
+    gNow += 500 * kMs;
+    EXPECT_EQ(own(), kSustained) << "the frame's boost still holds the sustained top";
+}
+
+// Sleep stops the governor and mach_absolute_time with it: a touch just before sleep is not recent after the wake.
+TEST_F(SwitchPerfRung, ATouchBeforeSleepDoesNotOpenTheRungAfterIt)
+{
+    touch();
+    ASSERT_EQ(own(), kRung);
+    switchperf::stop();
+    char why[256] = "";
+    ASSERT_TRUE(
+        switchperf::start(kRungKhz, kRungMv, kRungCount, true, kSustained, &signalOwner, nullptr, why, sizeof(why)))
+        << why;
+    switchperf::limits(0, 0, true);
+    switch_perf_hint(SWITCH_PERF_HINT_FRAME_MISS);
+    EXPECT_EQ(own(), kSustained) << "the touch 0 ms of awake time before sleep";
+    gNow += kMs;
+    touch();
+    EXPECT_EQ(own(), kRung);
+}
+
+// Until SwitchThermal reports its rung gate the rung is closed.
+TEST(SwitchPerfBootWindow, TheRungStaysClosedUntilSwitchThermalReports)
 {
     switch_ios::test::ExpectPassesInFreshProcess([] {
         char why[256] = "";
@@ -1005,10 +1090,11 @@ TEST(SwitchPerfBootWindow, TheRungStaysClosedUntilTheCapIsKnown)
         switch_perf_cltm_ceiling(0x10000);
         switch_perf_thermal_budget_khz(kRungKhz[kSustained]);
         switch_perf_hint(SWITCH_PERF_HINT_BOOT_DONE);
+        gNow += kMs;
         gTouchStamp = gNow.load();
         switch_perf_hint(SWITCH_PERF_HINT_TOUCH);
-        EXPECT_EQ(own(), kSustained) << "no cap trip reported yet";
-        switchperf::limits(0, 0, false);
+        EXPECT_EQ(own(), kSustained) << "no rung gate from SwitchThermal yet";
+        switchperf::limits(0, 0, true);
         EXPECT_EQ(own(), kRung);
         switchperf::stop();
     });
@@ -1024,7 +1110,8 @@ TEST(SwitchPerfBootWindow, TheRungStaysClosedUntilBootDone)
                                   sizeof(why)));
         switch_perf_cltm_ceiling(0x10000);
         switch_perf_thermal_budget_khz(kRungKhz[kSustained]);
-        switchperf::limits(0, 0, false);
+        switchperf::limits(0, 0, true);
+        gNow += kMs;
         gTouchStamp = gNow.load();
         switch_perf_hint(SWITCH_PERF_HINT_TOUCH);
         switch_perf_hint(SWITCH_PERF_HINT_LAUNCH);
