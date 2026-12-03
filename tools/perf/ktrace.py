@@ -66,6 +66,8 @@ PERF_CS_KDATA, PERF_CS_UDATA = code(37, 2, 3), code(37, 2, 4)
 PERF_CS_KHDR, PERF_CS_UHDR = code(37, 2, 5), code(37, 2, 6)
 TRIGGER, DUMP, GPU_JOB, GPU_WAIT = code(6, 18, 0x3E0), code(6, 18, 0x3E1), code(6, 18, 0x3E8), code(6, 18, 0x3E9)
 SD_PICK = code(6, 18, 0x3D8)  # NativeSwitchBlock's queue picks
+SD_SERVED = code(6, 18, 0x3D9)  # a chain's command ended: LBA, sectors, write and what its pick owes, card time (us)
+SD_FLUSH = code(6, 18, 0x3DA)  # START / END around a cache flush; END: pending after CMD49's busy, reads meanwhile
 GPU_ROOM, GPU_ROOM_DONE = code(6, 18, 0x3EA), code(6, 18, 0x3EB)  # a submission waiting for room in its channel
 SD_CLASSES = ('high', 'default', 'low', 'background')
 ENGINES = {1: 'GM20B', 2: 'copy engine', 3: 'VIC', 4: 'NVDEC', 5: 'display', 6: 'NVENC', 7: 'promise', 8: 'NVJPG'}
@@ -383,6 +385,47 @@ class SdPick:
     write: bool
     queued: int
     head_waited_us: int
+    in_flush: bool = False  # picked while a cache flush was pending
+
+
+@dataclass(frozen=True)
+class SdServed:
+    ts: int
+    lba: int
+    sectors: int
+    write: bool
+    owes: int  # the pick went ahead of a better read, which is owed card time (SwitchSdPick.h kSwitchSdOwe*)
+    wire_us: int
+
+
+@dataclass(frozen=True)
+class SdFlush:
+    start: int
+    end: int
+    pending: bool  # the card reported the flush unfinished after CMD49's busy
+    reads: int  # reads picked while it was pending
+
+
+def sd_served(events: list[Event]) -> list[SdServed]:
+    return [
+        SdServed(e.ts, e.args[0], e.args[1], bool(e.args[2] & 0x200), (e.args[2] >> 16) & 0xFF, e.args[3])
+        for e in events
+        if e.id == SD_SERVED
+    ]
+
+
+def sd_flushes(events: list[Event]) -> list[SdFlush]:
+    out = []
+    began = None
+    for e in events:
+        if e.id != SD_FLUSH:
+            continue
+        if e.func == FUNC_START:
+            began = e.ts
+        elif e.func == FUNC_END and began is not None:
+            out.append(SdFlush(began, e.ts, bool(e.args[0]), e.args[1]))
+            began = None
+    return out
 
 
 def sd_picks(events: list[Event]) -> list[SdPick]:
@@ -401,6 +444,7 @@ def sd_picks(events: list[Event]) -> list[SdPick]:
                     bool(a3 & 0x200),
                     a3 >> 16,
                     e.args[3],
+                    bool(a3 & 0x400),
                 )
             )
     return out
