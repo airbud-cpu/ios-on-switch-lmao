@@ -24,6 +24,7 @@ py_library(
         "ringclocks.py",
         "ringframes.py",
         "session.py",
+        "shutdown.py",
         "signposts.py",
         "source.py",
         "symbols.py",
