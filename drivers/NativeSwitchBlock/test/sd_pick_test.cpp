@@ -553,25 +553,29 @@ TEST(SdPick, AStarvedBacklogDrainsUnderATierZeroFlood)
 
 namespace {
 
-// Tier-0 16 KiB reads asking for `tier0` percent of the card and a tier-2 stream of the same reads asking for `tier2`,
-// both for 2 s, with 10 UI faults from 1 s.
-Result runStreams(unsigned tier0, unsigned tier2)
+// Tier-0 16 KiB reads asking for `tier0` percent of the card and a tier-2 stream asking for `tier2`, both for 2 s,
+// with 10 UI faults from 1 s. The stream's reads are 16 KiB at places of their own, or `tier2Sectors` each and one
+// after the other on the card, which the queue merges.
+Result runStreams(unsigned tier0, unsigned tier2, uint32_t tier2Sectors = 32)
 {
     const uint64_t readNs = serviceNs(32, false);
     std::vector<Arrival> load;
     std::mt19937_64 random(11);
     for (uint64_t at = 0; at < 2000 * kMs; at += readNs * 100 / tier0)
         load.push_back({at, 30000000 + random() % 20000000, 32, 0, false});
-    for (uint64_t at = 500 * kUs; at < 2000 * kMs; at += readNs * 100 / tier2)
-        load.push_back({at, 90000000 + random() % 20000000, 32, 2, false});
+    uint64_t next = 90000000;
+    for (uint64_t at = 500 * kUs; at < 2000 * kMs; at += serviceNs(tier2Sectors, false) * 100 / tier2) {
+        load.push_back({at, tier2Sectors == 32 ? 90000000 + random() % 20000000 : next, tier2Sectors, 2, false});
+        next += tier2Sectors;
+    }
     Card card(Rule::kNew, load, 10, 1000 * kMs);
     const Result result = card.run();
     EXPECT_TRUE(result.ordered);
     EXPECT_TRUE(result.intact);
-    std::printf("tier 0 at %u%% over a tier-2 stream at %u%%: worst tier-0 read %.1f ms, worst UI request %.1f ms, "
-                "UI 10 faults %.1f ms, worst tier-2 read %.1f ms\n",
-                tier0, tier2, result.worstReadByClass[0] / 1e6, result.uiWorstNs / 1e6, result.uiTotalNs / 1e6,
-                result.worstReadByClass[2] / 1e6);
+    std::printf("tier 0 at %u%% over a tier-2 stream of %u KiB reads at %u%%: worst tier-0 read %.1f ms, worst UI "
+                "request %.1f ms, UI 10 faults %.1f ms, worst tier-2 read %.1f ms\n",
+                tier0, tier2Sectors / 2, tier2, result.worstReadByClass[0] / 1e6, result.uiWorstNs / 1e6,
+                result.uiTotalNs / 1e6, result.worstReadByClass[2] / 1e6);
     return result;
 }
 
@@ -589,22 +593,34 @@ TEST(SdPick, ALowerTierStreamCostsTierZeroNoMoreThanBefore)
     EXPECT_LT(under.worstReadByClass[2], 50 * kMs);
 
     struct {
-        unsigned tier0;
+        unsigned tier0, tier2;
         uint64_t baseTier0Us, baseUiUs;
-    } const loads[] = {{57, 2600, 2700}, {65, 3400, 3400},   {75, 5100, 4900},
-                       {80, 7500, 7100}, {85, 11400, 10800}, {90, 41400, 33700}};
+    } const loads[] = {{57, 49, 2600, 2700}, {65, 49, 3400, 3400},   {75, 49, 5100, 4900},
+                       {80, 49, 7500, 7100}, {85, 49, 11400, 10800}, {90, 49, 41400, 33700},
+                       {80, 25, 7100, 7100}, {85, 25, 11400, 10800}, {90, 25, 40800, 33000}};
 
     constexpr uint64_t kSlackUs = 100;  // the base figures were read to a tenth of a millisecond
     for (const auto &load : loads) {
-        const Result over = runStreams(load.tier0, 49);
-        EXPECT_LE(over.worstReadByClass[0], (load.baseTier0Us + kSlackUs) * kUs) << "tier 0 at " << load.tier0 << "%";
-        EXPECT_LE(over.uiWorstNs, (load.baseUiUs + kSlackUs) * kUs) << "tier 0 at " << load.tier0 << "%";
+        const Result over = runStreams(load.tier0, load.tier2);
+        EXPECT_LE(over.worstReadByClass[0], (load.baseTier0Us + kSlackUs) * kUs)
+            << "tier 0 at " << load.tier0 << "% over " << load.tier2 << "%";
+        EXPECT_LE(over.uiWorstNs, (load.baseUiUs + kSlackUs) * kUs)
+            << "tier 0 at " << load.tier0 << "% over " << load.tier2 << "%";
         if (load.tier0 <= 75) {
             EXPECT_LT(over.worstReadByClass[0], 10 * kMs);
             EXPECT_LT(over.uiWorstNs, 10 * kMs);
             EXPECT_LT(over.uiTotalNs, 150 * kMs);
         }
     }
+}
+
+// The same with a stream whose reads merge to 1 MiB, 10.8 ms on the card. One such chain in nine is two thirds of the
+// card; what its turn owes holds it to the ninth a short chain gets, and tier 0 at 85% of the card keeps up.
+TEST(SdPick, ALowerTierStreamOfLongChainsTakesNoMoreOfTheCardThanOneOfShort)
+{
+    const Result over = runStreams(85, 49, 1024);
+    EXPECT_LT(over.worstReadByClass[0], 35 * kMs);
+    EXPECT_LT(over.uiWorstNs, 35 * kMs);
 }
 
 // A starved backlog whose reads merge: 40 tier-2 reads of 512 KiB in a row make 1 MiB chains of 10.8 ms. A turn in
