@@ -1105,8 +1105,8 @@ IOReturn NativeSwitchBlockDevice::doAsyncReadWrite(IOMemoryDescriptor *buffer, U
     const bool replay = direction == kIODirectionIn && &switch_vm_prefetch_is_replay_thread &&
                         switch_vm_prefetch_is_replay_thread(current_thread());
     const bool demote = !replay && &switch_sfi_should_demote_io && switch_sfi_should_demote_io(current_thread());
-    const uint8_t klass =
-        switchSdInteractiveDemote(switchSdClassOf(static_cast<uint8_t>(priority >> 6), replay), demote);
+    const uint8_t klass = switchSdFilesClass(
+        switchSdInteractiveDemote(switchSdClassOf(static_cast<uint8_t>(priority >> 6), replay), demote), shared);
 #if SWITCH_STATS_IO
     switchSdAdd(&gIo.asked[priority >> 6], 1);
     if (replay)

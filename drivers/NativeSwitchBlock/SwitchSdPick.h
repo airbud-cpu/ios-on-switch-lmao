@@ -439,6 +439,16 @@ inline uint8_t switchSdInteractiveDemote(uint8_t klass, bool demote)
     return demote && klass < kSwitchSdInteractiveDemoteClass ? kSwitchSdInteractiveDemoteClass : klass;
 }
 
+// The FAT partition is read through UVFSService for whichever process asked, at that daemon's tier: a crawl of it
+// (capture 34: 76% of the picks, 8 KiB and single-sector reads at tier 0 during a Settings scroll) queued with the UI's
+// page-ins from the system volumes. Its requests rank below tier 0 whoever asked.
+constexpr uint8_t kSwitchSdFilesClass = 1;
+
+inline uint8_t switchSdFilesClass(uint8_t klass, bool files)
+{
+    return files && klass < kSwitchSdFilesClass ? kSwitchSdFilesClass : klass;
+}
+
 // A queued request the ager may move: a replay read in the replay class. A replay read asked at a lower priority keeps
 // it. Their count (queuedReplay) gates the ager's walk, so tier-1 and cryptex reads in class 1 cost a pick nothing.
 template <typename Request> inline bool switchSdAgeable(const Request *r)

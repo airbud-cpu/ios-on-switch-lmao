@@ -1131,6 +1131,14 @@ TEST(SdPick, AnEmptyExtentRaisesNothing)
     EXPECT_EQ(q[0].klass, 3);
 }
 
+TEST(SdPick, TheFilesPartitionNeverQueuesAtTierZero)
+{
+    EXPECT_EQ(switchSdFilesClass(0, true), kSwitchSdFilesClass);
+    EXPECT_EQ(switchSdFilesClass(0, false), 0u);
+    EXPECT_EQ(switchSdFilesClass(2, true), 2u);
+    EXPECT_EQ(switchSdFilesClass(3, true), 3u);
+}
+
 TEST(SdPick, InteractiveDemoteCapsNonFocalClassesAtTierTwo)
 {
     EXPECT_EQ(switchSdInteractiveDemote(0, false), 0u);

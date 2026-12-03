@@ -231,3 +231,10 @@ TEST(SdQueueSource, EveryChainReportsItsCardTimeToThePick)
     EXPECT_THAT(prep, HasSubstr("slot.issuedAt = 0;"));
     EXPECT_THAT(body("Request *NativeSwitchBlock::pickLocked("), HasSubstr("*owes = picked.owes;"));
 }
+
+TEST(SdQueueSource, TheFilesPartitionQueuesBelowTierZero)
+{
+    const std::string io = body("IOReturn NativeSwitchBlockDevice::doAsyncReadWrite(");
+    EXPECT_THAT(io, HasSubstr("switchSdFilesClass("));
+    EXPECT_LT(Index(io, "switchSdFilesClass("), Index(io, "owner->submit(spec)"));
+}
