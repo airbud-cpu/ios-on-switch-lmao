@@ -7049,6 +7049,8 @@ facade_test(
 facade_test(
     name = "facade_imageblock_test",
     srcs = [
+        "model_gpu.h",
+        "predication_model.h",
         "facade_compute.h",
         "facade_imageblock_test.cpp",
     ],

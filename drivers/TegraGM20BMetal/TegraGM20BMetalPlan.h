@@ -77,6 +77,7 @@ struct SwitchMetalPlanDispatch {
     void *arguments = nullptr, *stageInBuffer = nullptr;
     uint64_t argumentsOffset = 0, stageInOffset = 0;
     bool perThread = false;
+    bool maskEdge = false;
     gm20b::ComputeDispatch regions;
 };
 

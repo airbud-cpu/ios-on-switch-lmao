@@ -560,3 +560,26 @@ rust_test(
     data = ["//third_party/m2v:translation_test_inputs"],
     deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
 )
+
+rust_test(
+    name = "mask_grid_test",
+    args = [
+        "pipeline::compile::partition::tests::",
+        "bind::dispatch::tests::mask_grid_",
+        "tests::engine_dispatch::mask_grid_",
+    ],
+    compile_data = glob(["tests/**"]),
+    crate = ":metal2vulkan",
+    data = [
+        "//third_party/m2v:translation_test_inputs",
+        "@gpu_llvm_as//:bin/llvm-as",
+        "@spirv_tools//:spirv-dis",
+        "@spirv_tools//:spirv-val",
+    ],
+    env = {
+        "METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)",
+        "METAL2VULKAN_SPIRV_DIS": "$(rootpath @spirv_tools//:spirv-dis)",
+        "METAL2VULKAN_SPIRV_VAL": "$(rootpath @spirv_tools//:spirv-val)",
+    },
+    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
+)

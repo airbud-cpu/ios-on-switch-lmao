@@ -175,12 +175,14 @@ constexpr uint64_t kPackHeldKernels = 0;
 // A compute state's answers to Metal's per-state queries as m2v's front end gave them when the pack was made (its
 // ComputePipelineMetalInfo, which no kernel's compile changes), so a state of the pack is made without m2v. The
 // PackComputeStates section, ascending by keyHash: Pack::fnv of its computeStateKey.
+constexpr uint32_t kComputeFactsMaskGrid = 1u << 0;
+
 struct PackComputeFacts {
     uint64_t keyHash;
     uint32_t maxThreads;      // maxTotalThreadsPerThreadgroup
     uint32_t executionWidth;  // threadExecutionWidth
     uint32_t staticMemory;    // staticThreadgroupMemoryLength
-    uint32_t reserved;
+    uint32_t flags;           // kComputeFacts*
 };
 
 // A state's reflection (reflection_blob.h) as the translator made it when the pack was made, so a state of the pack

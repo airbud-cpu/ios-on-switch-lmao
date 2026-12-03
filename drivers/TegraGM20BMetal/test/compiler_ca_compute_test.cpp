@@ -10,6 +10,7 @@
 #include "TegraGM20BCompilerABI.h"
 #include "compiler_requests.h"
 #include "../compiler/compiler_engine.h"
+#include "../compute_facts_entry.h"
 #include "../compute_key.h"
 #include "../compute_record.h"
 #include "../gm20b_cache.h"
@@ -438,6 +439,84 @@ TEST_F(CACompute, TheCapturesKernelIsMadeOverEverySurfaceFormat)
         }
     }
     EXPECT_EQ(states, 3u);
+}
+
+TEST_F(CACompute, MaskedEdgeDispatchCompilesBlurAndBackdropCaptureKernelsOnce)
+{
+    auto verifyLine = [&](const std::string &line, const std::string &tag, bool expectMaskable) {
+        const std::vector<gm20b::CompileRequest> asked = made.of({line});
+        ASSERT_EQ(asked.size(), 1u) << tag;
+
+        gm20b::CompileRequest factsReq = asked[0];
+        factsReq.kind = gm20b::RequestKind::Facts;
+        factsReq.kernel.textures.clear();
+        factsReq.kernel.samplers.clear();
+        const size_t prefix = strlen("kernel | ");
+        const size_t tg = factsReq.key.find(" | tg=");
+        ASSERT_NE(tg, std::string::npos) << tag;
+        factsReq.key = gm20b::factsCacheKey(0, factsReq.key.substr(prefix, tg - prefix)).key;
+
+        switch_compiler::Prepared preparedFacts;
+        std::string why, entry;
+        ASSERT_TRUE(switch_compiler::prepare(gm20b::encodeRequest(factsReq), 0, system, preparedFacts, why))
+            << tag << ": " << why;
+        ASSERT_EQ(engine.compile(preparedFacts, entry, why), TegraGM20BCompileMade) << tag << ": " << why;
+        gm20b::PackComputeFacts facts = {};
+        ASSERT_EQ(gm20b::decodeFactsEntry(entry, preparedFacts.content, facts, why),
+                  gm20b::RecordCache::Found::Record)
+            << tag << ": " << why;
+        EXPECT_EQ((facts.flags & gm20b::kComputeFactsMaskGrid) != 0u, expectMaskable) << tag;
+
+        gm20b::CompileRequest maskedReq = asked[0];
+        maskedReq.kernel.regionMode = gm20b::kComputeRegionMasked;
+        const std::string split = " | region=1";
+        if (maskedReq.key.size() > split.size() &&
+            !maskedReq.key.compare(maskedReq.key.size() - split.size(), split.size(), split))
+            maskedReq.key.erase(maskedReq.key.size() - split.size());
+        maskedReq.key += " | region=2";
+
+        switch_compiler::Prepared preparedKernel;
+        entry.clear();
+        ASSERT_TRUE(switch_compiler::prepare(gm20b::encodeRequest(maskedReq), 0, system, preparedKernel, why))
+            << tag << ": " << why;
+        const int32_t outcome = engine.compile(preparedKernel, entry, why);
+        if (!expectMaskable) {
+            EXPECT_EQ(outcome, TegraGM20BCompileRefused) << tag << ": " << why;
+            return;
+        }
+        ASSERT_EQ(outcome, TegraGM20BCompileMade) << tag << ": " << why;
+        gm20b::ComputeRecord record;
+        ASSERT_EQ(gm20b::decodeKernelEntry(entry, preparedKernel.content, record, why),
+                  gm20b::RecordCache::Found::Record)
+            << tag << ": " << why;
+        EXPECT_GE(record.kernel.regionWord, 0) << tag;
+    };
+
+    size_t blurChecked = 0, unmaskableChecked = 0;
+    for (const std::string &line : compiler_test::corpusLines(getenv("SWITCH_CA_COMPUTE"))) {
+        const std::string fn = functionOf(line);
+        if (fn == "blur_copy_compute" || fn == "narrow_blur_11_compute") {
+            verifyLine(line, fn, true);
+            ++blurChecked;
+        } else if (fn == "variable_blur_copy_base_mip_compute") {
+            verifyLine(line, fn, false);
+            ++unmaskableChecked;
+        }
+    }
+    EXPECT_EQ(blurChecked, 2u);
+    EXPECT_EQ(unmaskableChecked, 1u);
+
+    size_t captureChecked = 0;
+    for (const char *state : {"Kbd_TimgA2Xh_Isrc", "Kbdd_Tm1aA2Xh_Icir_Icir"}) {
+        const std::string label = std::string("label=com.apple.coreanimation.") + state + " ";
+        for (const std::string &line : compiler_test::corpusLines(getenv("SWITCH_CA_CAPTURE"))) {
+            if (line.find(label) == std::string::npos)
+                continue;
+            verifyLine(line, state, true);
+            ++captureChecked;
+        }
+    }
+    EXPECT_EQ(captureChecked, 2u);
 }
 
 #endif

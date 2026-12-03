@@ -47,7 +47,7 @@ struct ComputeBindingText {
 
 struct ComputeSpecialization {
     std::array<uint32_t, 3> threads = {};
-    bool regionMode = false;
+    uint8_t regionMode = kComputeRegionNone;
     std::array<uint32_t, 2> imageblock = {};  // setImageblockWidth:height:
     std::vector<std::pair<uint32_t, uint32_t>> memory;
     std::vector<BoundTexture> textures;

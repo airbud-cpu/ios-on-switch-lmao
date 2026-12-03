@@ -185,8 +185,15 @@ def state_facts(records: list[dict]) -> list[dict]:
         if rec['outcome'] or 'facts' not in rec:
             continue
         state = packfile.fnv(rec['key'].split(' | tg=', 1)[0].encode())
-        max_threads, width, static = rec['facts']
-        made = {'hash': state, 'max_threads': max_threads, 'execution_width': width, 'static_memory': static}
+        max_threads, width, static, *rest = rec['facts']
+        flags = rest[0] if rest else 0
+        made = {
+            'hash': state,
+            'max_threads': max_threads,
+            'execution_width': width,
+            'static_memory': static,
+            'flags': flags,
+        }
         if facts.setdefault(state, made) != made:
             raise ValueError(f'compute state {state:x} answers otherwise at another shape: {rec["key"]}')
     return list(facts.values())
