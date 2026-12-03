@@ -931,4 +931,18 @@ TEST_F(DevicePrivateCompServer, ACriticalReleaseGivesBackCompressedMemoryMadeAhe
     EXPECT_EQ(gm20b::DeviceHarness::compPoolChunks(dev), 0u) << "compressed memory made ahead outlives the release";
 }
 
+// What its critical release leaves: a target placed in a compressed chunk keeps the chunk and its compression
+TEST_F(DevicePrivateCompServer, ACriticalReleaseKeepsALiveTargetsCompressedMemory)
+{
+    settle();
+    gm20b::Texture live;
+    ASSERT_TRUE(dev.createMipTexture(128, 128, kBGRA8, 3, live, nullptr, gm20b::kCompKindC32));
+    ASSERT_TRUE(dev.privateCompressed(live)) << "the target took none of the compressed memory made ahead";
+    settle();
+    dev.trim(true);
+    EXPECT_TRUE(dev.privateCompressed(live)) << "the release took a live target's compressed memory";
+    EXPECT_GT(gm20b::DeviceHarness::compPoolChunks(dev), 0u) << "the chunk a live target is placed in went back";
+    dev.destroyTexture(live);
+}
+
 }  // namespace
