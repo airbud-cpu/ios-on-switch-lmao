@@ -16,6 +16,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <fstream>
+#include <memory>
 #include <mutex>
 
 namespace {
@@ -200,8 +201,65 @@ void drawIntoSurfaces(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLRen
     CFRelease(next);
 }
 
+// The setBytes pool's grows begun and ended (gm20bBytesGrowProbe), to sample a release's result once every grow begun
+// before it has ended: one stamped before the release gives back what it made after it, as the kernel would see it
+struct Grows {
+    std::mutex lock;
+    std::condition_variable changed;
+    int begun = 0, ended = 0;
+};
+
+Grows &grows()
+{
+    static Grows *g = new Grows;
+    return *g;
+}
+
+void countGrows(SwitchMetalGrowStage stage)
+{
+    Grows &g = grows();
+    std::lock_guard<std::mutex> l(g.lock);
+    g.begun += stage == SwitchMetalGrowStage::Begins;
+    g.ended += stage == SwitchMetalGrowStage::Ends;
+    g.changed.notify_all();
+}
+
+void growsEnded()
+{
+    Grows &g = grows();
+    std::unique_lock<std::mutex> l(g.lock);
+    EXPECT_TRUE(g.changed.wait_for(l, std::chrono::seconds(10), [&] {
+        return g.ended == g.begun;
+    })) << "a setBytes grow did not end";
+}
+
+// Every command buffer of `queue` committed so far has finished its completion, its setBytes chunks back in the pool
+// included: a queue's completions run in order, so an empty command buffer's completed handler runs after them
+void completionsDone(id<MTLCommandQueue> queue)
+{
+    struct Done {
+        std::mutex lock;
+        std::condition_variable changed;
+        bool ran = false;
+    };
+
+    auto done = std::make_shared<Done>();
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+        std::lock_guard<std::mutex> l(done->lock);
+        done->ran = true;
+        done->changed.notify_all();
+    }];
+    [cb commit];
+    std::unique_lock<std::mutex> l(done->lock);
+    EXPECT_TRUE(done->changed.wait_for(l, std::chrono::seconds(10), [&] {
+        return done->ran;
+    })) << "the queue's completions did not finish";
+}
+
 Stages measure()
 {
+    gm20bBytesGrowProbe.store(countGrows, std::memory_order_release);
     kernel_model::arriving.store(
         +[](uint32_t method, const void *) -> int {
             if (method < calls().size())
@@ -233,13 +291,17 @@ Stages measure()
             EXPECT_EQ(drawIcon(device, queue, state, readback).status, MTLCommandBufferStatusCompleted);
         st.drawn = sample("six icons");
     }
+    completionsDone(queue);
     gRawRelease.release(GpuMemoryRelease::Pressure::Critical);
+    growsEnded();
     st.released = sample("given back");
     @autoreleasepool {
         id<MTLBuffer> readback = [device newBufferWithLength:kIcon * kIcon * 4 options:MTLResourceStorageModeShared];
         drawIntoSurfaces(device, queue, state, readback);
     }
+    completionsDone(queue);
     gRawRelease.release(GpuMemoryRelease::Pressure::Critical);
+    growsEnded();
     st.surfaces = sample("surface icons");
     for (const Stage *s : {&st.opened, &st.stated, &st.drawn, &st.released, &st.surfaces})
         note(line(st.base, *s));
@@ -258,6 +320,7 @@ Stages measure()
     EXPECT_EQ(st.surfaces.compressed, 0u) << "compressed memory outlives the release";
     EXPECT_LE(int64_t(st.released.mallocBytes) - int64_t(st.base.mallocBytes), int64_t(768) << 10);
     kernel_model::arriving.store(nullptr, std::memory_order_release);
+    gm20bBytesGrowProbe.store(nullptr, std::memory_order_release);
     return st;
 }
 
