@@ -459,7 +459,8 @@ class SwitchThermal : public IOService {
     bool asleep = false;  // from suspend to resume: SOC_THERM's events start no evaluation
     bool reportedCritical = false;
     bool evalPending = false, i2cInFlight = false;
-    bool perfRaiseQueued = false, perfRestoreQueued = false, perfDfllThermalQueued = false;
+    bool perfRaiseQueued = false, perfRestoreQueued = false, perfDfllThermalQueued = false, perfRungQueued = false;
+    switch_rung_inputs rungIn = {};  // the work loop's, under evalLock (publishRungInputs); the perf thread reads it
     int i2cStatus = 0, perfRaiseSoc = 0, perfThermalSoc = 0;
     char restoreWhy[64] = "";
     CpuDown restoreDown = CpuDown::Again;
@@ -491,9 +492,9 @@ class SwitchThermal : public IOService {
     int dfllRefusedErr = 0;
     // switchperf's signal: software interrupts of this work loop, one per CPU (switchperf::Signal).
     IOInterruptEventSource *governor[switchperf::kSignalCpus] = {};
-    IOTimerEventSource *rungEnd = nullptr;       // govLoop: the interaction rung's end (switchperf::rungEnds)
-    bool pllxRungHot = true;                     // PLLX at its rung trip, with hysteresis (SwitchThermalRungGate.h)
-    bool rungGateSent = false;                   // the rung gate last handed to switchperf::limits
+    IOTimerEventSource *rungEnd = nullptr;  // govLoop: the interaction rung's end (switchperf::rungEnds)
+    bool pllxRungHot = true;    // perf thread: PLLX at its rung trip, with hysteresis (SwitchThermalRungGate.h)
+    bool rungGateSent = false;  // perf thread: the rung gate last handed to switchperf::limits
     IOTimerEventSource *alertRelease = nullptr;  // ALERT unmasked once a conversion against the new window has run
     unsigned dfllFloor = TEGRA_DFLL_FLOOR_COLD, dfllCap = TEGRA_DFLL_CAP_1010MV;  // the driver's boot defaults
     unsigned perfRaises = 0, perfSteps = ~0u;
@@ -558,6 +559,7 @@ class SwitchThermal : public IOService {
     void applyGovernor();
     bool rungThermalOpen();
     void noteRungGate();
+    void publishRungInputs();
     static void alertReleased(OSObject *owner, IOTimerEventSource *sender);
     void trace(const char *format, ...) const __printflike(2, 3);
     void updateDfllThermal(int soc);
@@ -945,7 +947,7 @@ bool SwitchThermal::evaluate()
     lastSkinMc = estimate;
 #endif
     applyBudget(soc, pcb, estimate);
-    noteRungGate();
+    publishRungInputs();
     switch_emc_thermal_update(soc);
     const bool raised = __atomic_load_n(&perfRaised, __ATOMIC_ACQUIRE);
     if (raised && dfllMode)
@@ -1297,7 +1299,8 @@ void SwitchThermal::updateDfllThermal(int soc)
     governorLimits();
 }
 
-// The DFLL's floor and cap now in force, as the governor's lowest and highest points, and the rung gate. Work loop only.
+// The DFLL's floor and cap now in force, as the governor's lowest and highest points, and the rung gate. The perf
+// thread only (perfWorker and what it calls), which owns dfllCap and the gate's state.
 void SwitchThermal::governorLimits()
 {
     unsigned floorMv = 0;
@@ -1307,29 +1310,49 @@ void SwitchThermal::governorLimits()
         switchperf::limits(floorMv, capMv, rungGateSent);
 }
 
-// Work loop only: updates PLLX's trip state.
+// The perf thread: the gate from the work loop's last inputs and the diode's cap index; updates PLLX's trip state.
 bool SwitchThermal::rungThermalOpen()
 {
-    int pllx = 0;
-    const bool read = !switch_soctherm_read(SWITCH_SOCTHERM_PLLX, &pllx);
-    pllxRungHot = switch_rung_pllx_hot(pllxRungHot, read, pllx);
-    const switch_rung_thermal in = {
-        .diode_capped = dfllCap != TEGRA_DFLL_CAP_NONE,
-        .pllx_read = read,
-        .pllx_millic = pllx,
-        .drive = drive,
-        .tach_min = kTachMinDrive,
-        .fan_proven = tachLastOkNs != 0 && !fanStalled,
-        .fan_stalled = fanStalled,
-    };
-    return switch_rung_thermal_open(&in, pllxRungHot);
+    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(evalLock);
+    const switch_rung_inputs inputs = rungIn;
+    IOSimpleLockUnlockEnableInterrupt(evalLock, s);
+    const switch_rung_thermal view = switch_rung_view(&inputs, dfllCap != TEGRA_DFLL_CAP_NONE, kTachMinDrive);
+    pllxRungHot = switch_rung_pllx_hot(pllxRungHot, view.pllx_read, view.pllx_millic);
+    return switch_rung_thermal_open(&view, pllxRungHot);
 }
 
-// Work loop: after a reading, a PLLX degree, a fan drive or a tachometer change.
+// The perf thread, after the work loop handed over new inputs.
 void SwitchThermal::noteRungGate()
 {
     if (rungThermalOpen() != rungGateSent)
         governorLimits();
+}
+
+// Work loop: its part of the rung gate (PLLX as read after its degree callback, the fan's drive and proof) handed to
+// the perf thread through evalLock, as perfThermalSoc is; the perf thread alone evaluates and publishes the gate.
+void SwitchThermal::publishRungInputs()
+{
+    if (!evalLock || !perfCall || __atomic_load_n(&asleep, __ATOMIC_ACQUIRE))
+        return;
+    int pllx = 0;
+    const int err = switch_soctherm_read(SWITCH_SOCTHERM_PLLX, &pllx);
+    const switch_rung_inputs in = {
+        .valid = true,
+        .pllx_read = switch_rung_pllx_known(__atomic_load_n(&socThermListening, __ATOMIC_ACQUIRE), err),
+        .pllx_millic = pllx,
+        .drive = drive,
+        .fan_proven = tachLastOkNs != 0 && !fanStalled,
+        .fan_stalled = fanStalled,
+    };
+    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(evalLock);
+    const bool moved = !rungIn.valid || rungIn.pllx_read != in.pllx_read || rungIn.pllx_millic != in.pllx_millic ||
+                       rungIn.drive != in.drive || rungIn.fan_proven != in.fan_proven ||
+                       rungIn.fan_stalled != in.fan_stalled;
+    rungIn = in;
+    perfRungQueued = perfRungQueued || moved;
+    IOSimpleLockUnlockEnableInterrupt(evalLock, s);
+    if (moved)
+        thread_call_enter(perfCall);
 }
 
 #include "SwitchThermalDfll.h"
@@ -1554,7 +1577,7 @@ void SwitchThermal::tachFired(OSObject *owner, IOInterruptEventSource *sender, i
     self->tachArmed = false;
     if (self->tachTimer)
         self->tachTimer->cancelTimeout();
-    self->noteRungGate();
+    self->publishRungInputs();
     if (self->fanStalled) {
         self->fanStalled = false;
         IOLog("SwitchThermal: fan tachometer (PS7) recovered\n");
@@ -1693,6 +1716,10 @@ void SwitchThermal::suspend()
             self->timer->cancelTimeout();
             self->alertRelease->cancelTimeout();
             self->disarmTach();
+            // The fan's proof and PLLX do not survive SC7: unknown until the first evaluation after the wake.
+            const IOInterruptState s = IOSimpleLockLockDisableInterrupt(self->evalLock);
+            self->rungIn.valid = false;
+            IOSimpleLockUnlockEnableInterrupt(self->evalLock, s);
             if (self->alertArmed) {
                 self->alert->disable();
                 self->alertArmed = false;
@@ -2228,7 +2255,8 @@ void SwitchThermal::perfWorker(thread_call_param_t owner, thread_call_param_t)
         const bool wantRestore = self->perfRestoreQueued;
         const bool wantRaise = self->perfRaiseQueued;
         const bool wantThermal = self->perfDfllThermalQueued;
-        if (!wantRestore && !wantRaise && !wantThermal) {
+        const bool wantRung = self->perfRungQueued;
+        if (!wantRestore && !wantRaise && !wantThermal && !wantRung) {
             IOSimpleLockUnlockEnableInterrupt(self->evalLock, s);
             break;
         }
@@ -2245,9 +2273,11 @@ void SwitchThermal::perfWorker(thread_call_param_t owner, thread_call_param_t)
         } else if (wantRaise) {
             raiseSoc = self->perfRaiseSoc;
             self->perfRaiseQueued = false;
-        } else {
+        } else if (wantThermal) {
             thermalSoc = self->perfThermalSoc;
             self->perfDfllThermalQueued = false;
+        } else {
+            self->perfRungQueued = false;
         }
         IOSimpleLockUnlockEnableInterrupt(self->evalLock, s);
 
@@ -2260,11 +2290,13 @@ void SwitchThermal::perfWorker(thread_call_param_t owner, thread_call_param_t)
                 if (self->raiseCpu(raiseSoc) || __atomic_load_n(&self->perfSettled, __ATOMIC_ACQUIRE) != wasSettled)
                     needReeval = true;
             }
-        } else {
+        } else if (wantThermal) {
             if (!__atomic_load_n(&self->asleep, __ATOMIC_ACQUIRE) &&
                 __atomic_load_n(&self->perfRaised, __ATOMIC_ACQUIRE) && self->dfllMode) {
                 self->updateDfllThermal(thermalSoc);
             }
+        } else if (!__atomic_load_n(&self->asleep, __ATOMIC_ACQUIRE)) {
+            self->noteRungGate();
         }
     }
     IOLockUnlock(self->perfLock);
@@ -2481,9 +2513,10 @@ bool SwitchThermal::start(IOService *provider)
     registerService();
     timer->setTimeoutMS(1);
     if (switch_soctherm_listen(&SwitchThermal::socThermMoved, this)) {
-        IOLog("SwitchThermal: no SOC_THERM events; the fan curve follows the TMP451 ALERT alone\n");
+        IOLog("SwitchThermal: no SOC_THERM events; the fan curve follows the TMP451 ALERT alone and the CPU's "
+              "interaction rung stays closed (PLLX unwatched)\n");
     } else {
-        socThermListening = true;
+        __atomic_store_n(&socThermListening, true, __ATOMIC_RELEASE);
     }
     return true;
 }

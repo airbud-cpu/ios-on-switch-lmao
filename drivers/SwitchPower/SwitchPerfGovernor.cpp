@@ -665,14 +665,13 @@ extern "C" void switch_perf_contact(void)
 {
     if (!switchperf::running())
         return;
-    const boolean_t enabled = ml_set_interrupts_enabled(FALSE);
     const switchperf::Config &in = switchperf::config();
-    const uint64_t now = mach_absolute_time();
-    const bool opens =
-        switchperf::running() && in.rung != in.top &&
-        __atomic_load_n(&switchperf::gApplied, __ATOMIC_RELAXED) != in.rung &&
-        switchperf::rungNow(in, __atomic_load_n(&switchperf::gLimits, __ATOMIC_RELAXED), switchperf::boostUntil(), now);
-    if (opens) {
+    const uint32_t limits = __atomic_load_n(&switchperf::gLimits, __ATOMIC_RELAXED);
+    if (in.rung == in.top || !switchperf::limitsRungOpen(limits) ||
+        __atomic_load_n(&switchperf::gApplied, __ATOMIC_RELAXED) == in.rung)
+        return;
+    const boolean_t enabled = ml_set_interrupts_enabled(FALSE);
+    if (switchperf::running() && switchperf::rungNow(in, limits, switchperf::boostUntil(), mach_absolute_time())) {
         if (switchperf::Signal fn = __atomic_load_n(&switchperf::gSignal, __ATOMIC_ACQUIRE))
             fn(__atomic_load_n(&switchperf::gCtx, __ATOMIC_ACQUIRE), static_cast<unsigned>(cpu_number()));
     }

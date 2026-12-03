@@ -42,4 +42,37 @@ static inline bool switch_rung_thermal_open(const struct switch_rung_thermal *in
     return !in->diode_capped && !pllx_hot && !in->fan_stalled && fan_ok;
 }
 
+// What SwitchThermal's work loop owns and hands to the perf thread, which alone evaluates and publishes the gate.
+struct switch_rung_inputs {
+    bool valid;  // the work loop has handed them over since start
+    bool pllx_read;
+    int pllx_millic;
+    unsigned drive;
+    bool fan_proven;
+    bool fan_stalled;
+};
+
+// PLLX counts as read only while SOC_THERM calls back on each degree (its listener registered) and the read answered:
+// with no callbacks nothing re-reads it as the die heats.
+static inline bool switch_rung_pllx_known(bool listening, int read_err)
+{
+    return listening && !read_err;
+}
+
+// The perf thread's view: the work loop's inputs and its own diode cap index. Inputs not handed over yet are unknown,
+// so closed.
+static inline struct switch_rung_thermal switch_rung_view(const struct switch_rung_inputs *in, bool diode_capped,
+                                                          unsigned tach_min)
+{
+    struct switch_rung_thermal view;
+    view.diode_capped = diode_capped;
+    view.pllx_read = in->valid && in->pllx_read;
+    view.pllx_millic = in->pllx_millic;
+    view.drive = in->valid ? in->drive : tach_min;
+    view.tach_min = tach_min;
+    view.fan_proven = in->valid && in->fan_proven;
+    view.fan_stalled = in->fan_stalled;
+    return view;
+}
+
 #endif

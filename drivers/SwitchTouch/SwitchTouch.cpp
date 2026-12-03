@@ -269,8 +269,9 @@ class SwitchTouch : public IOService {
 
         struct Contact {
         bool down;
-        uint16_t x, y;  // as reported
-        bool palm;      // rejected until it leaves
+        uint16_t x, y;            // as reported
+        uint16_t stampX, stampY;  // reported where it last stamped gLastContactChange
+        bool palm;                // rejected until it leaves
         switch_touch_filter::Contact filter;
 #if SWITCH_TOUCH_STATS
         int16_t startX, startY;  // raw first point
@@ -481,6 +482,7 @@ class SwitchTouch : public IOService {
     static void position(const uint8_t *event, int &x, int &y);
     void begin(Contact &contact, int x, int y, unsigned z, uint64_t now);
     bool track(Contact &contact, int x, int y, unsigned z, uint64_t now);
+    void noteMove(Contact &contact);
 #if SWITCH_TOUCH_STATS
     void noteDrift(Contact &contact);
     void ended(Contact &contact, uint64_t now);
@@ -1751,6 +1753,20 @@ void SwitchTouch::ended(Contact &contact, uint64_t now)
 }
 #endif
 
+// A reported move is a contact change once the point is the filter's still radius (0.8 mm, what holds a landing still)
+// from where it last stamped, after a landing and after a drag alike: a resting finger's jitter, and the drag centre
+// catching up with it after a drag, are no change.
+void SwitchTouch::noteMove(Contact &contact)
+{
+    const int32_t dx = (contact.x - contact.stampX) * switch_touch_filter::kQ;
+    const int32_t dy = (contact.y - contact.stampY) * switch_touch_filter::kQ;
+    if (dx * dx + dy * dy < switch_touch_filter::kStillRadius * switch_touch_filter::kStillRadius)
+        return;
+    contact.stampX = contact.x;
+    contact.stampY = contact.y;
+    contactChanged = true;
+}
+
 // One FIFO event. A contact that goes down and up within one batch gets each transition in its own report.
 void SwitchTouch::handle(const uint8_t *event)
 {
@@ -1827,6 +1843,8 @@ void SwitchTouch::handle(const uint8_t *event)
         ++downCount;
         changed |= bit;
         contactChanged = true;
+        contact.stampX = contact.x;
+        contact.stampY = contact.y;
         const bool atEdge = contact.x < kEdgeBand || contact.x >= kSwitchTouchReportWidth - kEdgeBand ||
                             contact.y < kEdgeBand || contact.y >= kSwitchTouchReportHeight - kEdgeBand;
         edge = atEdge ? edge | bit : edge & ~bit;
@@ -1850,7 +1868,7 @@ void SwitchTouch::handle(const uint8_t *event)
     if (track(contact, x, y, z, now)) {
         moved = true;
         pendingMoveStamp = now;
-        contactChanged = true;
+        noteMove(contact);
     }
     dirty = true;
 }
