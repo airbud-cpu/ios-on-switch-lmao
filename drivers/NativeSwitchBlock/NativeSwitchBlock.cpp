@@ -710,6 +710,7 @@ class NativeSwitchBlock : public IOService {
         uint32_t sectors;
         uint8_t klass;
     };
+
     AheadJob aheadJob = {};
 
     bool gapsOn = false;
@@ -2702,7 +2703,8 @@ void NativeSwitchBlock::completeSlot(PipeSlot &slot, int step)
 {
     Batch &b = slot.batch;
     IOReturn result = kIOReturnSuccess;
-    if (b.direct && slot.issuedAt) {
+    const bool timed = b.direct && slot.issuedAt;
+    if (timed) {
         // The interrupt's stamp when the command ended cleanly there; a command the worker had to finish (DAT0 still
         // busy, an error) ends now.
         const uint64_t ended = slot.irqAt > slot.issuedAt && !slot.irqDone ? slot.irqAt : switch_now_ns();
@@ -2756,8 +2758,17 @@ void NativeSwitchBlock::completeSlot(PipeSlot &slot, int step)
         stats.descriptors += slot.table.count;
 #endif
     } else {
+        // A bounced chain holds the card for its copies as well as its commands, and owes for all of it: with ADMA2
+        // off every chain comes this way, and a share or a turn that owed nothing would have no bound. A chain that
+        // bounces after its ADMA2 command failed has reported what it owes once already.
+        const uint64_t began = switch_now_ns();
         if (!bounceChain(b.first, b.sectors))
             result = kIOReturnIOError;
+        const uint64_t heldNs = switch_now_ns() - began;
+        switchSdNoteServed(&pickState, b.write, timed ? uint8_t{0} : b.owes, heldNs);
+#if SWITCH_RECORDER || SWITCH_STATS_IO
+        KDBG(kSdServedKdbg, slot.lba, slot.sectors, (b.write ? 0x200u : 0u) | uint64_t(b.owes) << 16, heldNs / 1000);
+#endif
 #if SWITCH_SD_STATS
         stats.bounced[b.why] += b.count;
 #endif
