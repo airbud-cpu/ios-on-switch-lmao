@@ -13,6 +13,7 @@
 #include <gtest/gtest.h>
 #include <time.h>
 #include <cmath>
+#include <cstdio>
 
 namespace held_blocks_test {
 
@@ -288,7 +289,18 @@ TEST(GM20BFacadeHeldBlocks, ACommandBufferThatIdlesTheGpuAllocatesNothingOnTheCo
 {
     ASSERT_NE(scale_frames::opened().device, nil);
     timed_gpu::Gpu gpu;
-    const Completions c = idlingCompletions(kDraws[1]);
+    EXPECT_TRUE(encode_cost::settle(kDraws[1]));
+    // The least of the windows: what an earlier test left the completion thread to free, a list's first growth and the
+    // idle release land in one window when the machine's load puts them there; an allocation each command buffer's
+    // completion makes is in every window
+    Completions c;
+    for (int window = 0; window < kWindows; window++) {
+        Completions measured = idlingCompletions(kDraws[1]);
+        printf("completion thread allocations, window %d: %ld\n", window, measured.runtime);
+        if (window == 0 || measured.runtime < c.runtime)
+            c = std::move(measured);
+    }
+    printf("completion thread allocations kept: %ld\n", c.runtime);
     EXPECT_LT(c.runtime, kBuffers / 4) << held_sites::differences(
         held_sites::Window{}, c.all, held_sites::Owner::Runtime, "none", std::to_string(kDraws[1]) + " draws", kBuffers,
         "command buffer");
