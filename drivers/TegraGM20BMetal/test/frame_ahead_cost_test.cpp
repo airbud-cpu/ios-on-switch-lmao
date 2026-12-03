@@ -488,4 +488,72 @@ TEST(GM20BFrameAheadCost, AHeapsTextureDoesNotWait)
     });
 }
 
+// When encode-ahead opened a prefix and fell >11 encoders behind before commit, the remainder stays one committed job
+// (prefix + 1 = 2 jobs) instead of being sliced by splitCommittedRange into up to 6 jobs.
+TEST(GM20BFrameAheadCost, NoCommittedCutAfterAnAheadPrefix)
+{
+    switch_ios::test::ExpectPassesInFreshProcess([] {
+        const Opened &o = opened();
+        ASSERT_TRUE(o.device != nil && o.state != nil);
+        Scene &s = scene();
+        kernel_model::arriving.store(workerArrived, std::memory_order_release);
+        kernel_model::returning.store(workerReturned, std::memory_order_release);
+        (void)frame({"", Intermediates::Kept, true, 0}, 0, 0);
+        const uint64_t jobs0 = gWorkerJobs.load(std::memory_order_relaxed);
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [o.queue commandBuffer];
+            [cb enqueue];
+            pass(cb, s.dest, true, nil, 4, 1);
+            pass(cb, s.dest, false, nil, 4, 1);
+            for (int element = 0; element < 3; element++) {
+                pass(cb, s.kept[0], true, s.dest, 1, 1);
+                for (int level = 1; level < kLevels; level++)
+                    pass(cb, s.kept[size_t(level)], true, s.kept[size_t(level - 1)], 1, 1);
+                pass(cb, s.kept[kLevels], true, s.kept[kLevels - 1], 1, 1);
+                pass(cb, s.kept[kLevels - 1], true, s.kept[kLevels], 1, 1);
+                pass(cb, s.dest, false, s.kept[kLevels - 1], 1, 1);
+            }
+            settleAhead(cb);
+            {
+                MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
+                d.colorAttachments[0].texture = s.kept[0];
+                d.colorAttachments[0].loadAction = MTLLoadActionClear;
+                d.colorAttachments[0].storeAction = MTLStoreActionStore;
+                id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:d];
+                gm20bPipelineStop((SwitchMetalCommandBuffer *)cb, VetoShadows);
+                [e setRenderPipelineState:o.state];
+                [e setVertexBuffer:s.vertices offset:0 atIndex:0];
+                [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                              indexCount:6
+                               indexType:MTLIndexTypeUInt16
+                             indexBuffer:s.indices
+                       indexBufferOffset:0];
+                [e endEncoding];
+            }
+            for (int level = 1; level < kLevels; level++)
+                pass(cb, s.kept[size_t(level)], true, s.kept[size_t(level - 1)], 1, 1);
+            pass(cb, s.kept[kLevels], true, s.kept[kLevels - 1], 1, 1);
+            pass(cb, s.kept[kLevels - 1], true, s.kept[kLevels], 1, 1);
+            pass(cb, s.dest, false, s.kept[kLevels - 1], 1, 1);
+            for (int element = 4; element < kElements; element++) {
+                pass(cb, s.kept[0], true, s.dest, 1, 1);
+                for (int level = 1; level < kLevels; level++)
+                    pass(cb, s.kept[size_t(level)], true, s.kept[size_t(level - 1)], 1, 1);
+                pass(cb, s.kept[kLevels], true, s.kept[kLevels - 1], 1, 1);
+                pass(cb, s.kept[kLevels - 1], true, s.kept[kLevels], 1, 1);
+                pass(cb, s.dest, false, s.kept[kLevels - 1], 1, 1);
+            }
+            pass(cb, s.dest, false, nil, 4, 1);
+            pass(cb, s.dest, false, nil, 4, 1);
+            pass(cb, s.framebuffers[0], true, s.dest, 1, 1);
+            [cb commit];
+            [cb waitUntilCompleted];
+            ASSERT_EQ(cb.status, MTLCommandBufferStatusCompleted) << cb.error.description.UTF8String;
+        }
+        const uint64_t jobs = gWorkerJobs.load(std::memory_order_relaxed) - jobs0;
+        EXPECT_EQ(jobs, 2u) << "committed remainder after ahead prefix was cut into extra jobs";
+        kernel_model::clearHooks();
+    });
+}
+
 }  // namespace

@@ -527,6 +527,8 @@ struct SwitchMetalSegment {
     // The range before it laid predicated loops: it waits for the ranges before it to retire, and where one of their
     // loops would have run past its copies what follows that loop is laid down first (loop_ranges.h continuation)
     bool held = false;
+    // The remainder inserted after an ahead prefix: kept as one committed range rather than sliced into extra jobs.
+    bool afterAhead = false;
 };
 
 // A counter sample a pass descriptor's attachment asks for (TegraGM20BMetalCounterEncode.mm): at the tape position of its encoder's
