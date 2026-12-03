@@ -2029,6 +2029,13 @@ host_test(
     ],
 )
 
+# Every wait with no owner the kernel can see in the plugin, listed with its reason (frame_waits_source_test.cpp)
+host_test(
+    name = "frame_waits_source_test",
+    srcs = ["frame_waits_source_test.cpp"],
+    data = ["//drivers/TegraGM20BMetal:plugin_sources"],
+)
+
 host_test(
     name = "cbuf_test",
     srcs = [
