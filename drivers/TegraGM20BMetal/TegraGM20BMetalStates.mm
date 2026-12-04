@@ -212,8 +212,7 @@ SwitchMetalPipeline *gm20bPipelineShell(SwitchMetalDevice *device, MTLRenderPipe
     gm20b::CacheKey own;
     bool lookedUp = p->_packable;
     if (p->_packable) {
-        p->_caTransform =
-            vf->_framework == "QuartzCore" && [vf.name hasPrefix:@"fixed_vert_"] && [vf.name hasSuffix:@"_spc"];
+        p->_caTransform = vf->_framework == "QuartzCore" && gm20b::isCaTransformVertex(libraryName(vf));
         if (p->_caTransform)
             gGm20bAnyCaTransform.store(true, std::memory_order_relaxed);
     } else if (p->_completable && gm20b::renderCacheKey(d, gm20bStateKey(p), true, 0, own, gm20bFunctionSource)) {

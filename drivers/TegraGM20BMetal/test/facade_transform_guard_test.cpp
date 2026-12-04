@@ -60,7 +60,7 @@ std::string writeTransformPack(std::vector<uint8_t> &bytes, bool marked)
 
 // The render server's states placed ahead by the linker's mark, then the state made of QuartzCore's function named as
 // Core Animation's fixed transform: it draws with the transform whatever the mark said
-void makeTransformState(bool marked)
+void makeTransformState(bool marked, NSString *specializedName = nil)
 {
     std::vector<uint8_t> bytes = pack_fixture::readFileBytes(pack_fixture::kPath);
     ASSERT_FALSE(bytes.empty());
@@ -82,7 +82,15 @@ void makeTransformState(bool marked)
     const std::atomic<bool> running{false};
     ASSERT_GT(gRM->raw->placeServerStates(running), 0u);
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-    d.vertexFunction = [library newFunctionWithName:@(kTransformVertex)];
+    if (specializedName) {
+        MTLFunctionDescriptor *fd = [MTLFunctionDescriptor functionDescriptor];
+        fd.name = @(kTransformVertex);
+        fd.specializedName = specializedName;
+        d.vertexFunction = [library newFunctionWithDescriptor:fd error:&error];
+        ASSERT_TRUE(d.vertexFunction != nil) << (error ? error.localizedDescription.UTF8String : "");
+    } else {
+        d.vertexFunction = [library newFunctionWithName:@(kTransformVertex)];
+    }
     d.fragmentFunction = [library newFunctionWithName:@"f"];
     d.colorAttachments[0].pixelFormat = pack_fixture::kPlainFormat;
     ASSERT_TRUE(d.vertexFunction != nil && d.fragmentFunction != nil);
@@ -113,6 +121,13 @@ TEST(GM20BFacadeTransformGuard, ARecordPlacedByAMarkItsFunctionsDenyIsPlacedAgai
 {
     switch_ios::test::ExpectPassesInFreshProcess([] {
         makeTransformState(false);
+    });
+}
+
+TEST(GM20BFacadeTransformGuard, ASpecializedVertexNameReadsItsLibraryFunctionsTransform)
+{
+    switch_ios::test::ExpectPassesInFreshProcess([] {
+        makeTransformState(true, @"com.apple.coreanimation.specialized_vertex");
     });
 }
 

@@ -35,8 +35,7 @@ inline uint32_t linkerMarks(const std::string &key)
                 return 0;
     }
     const std::string vertex = state.substr(nameAt, state.find(' ', nameAt) - nameAt);
-    const bool transform =
-        vertex.rfind("fixed_vert_", 0) == 0 && vertex.size() >= 4 && vertex.compare(vertex.size() - 4, 4, "_spc") == 0;
+    const bool transform = gm20b::isCaTransformVertex(vertex);
     return gm20b::PipelineQuartzCore | (transform ? gm20b::PipelineCaTransform : 0);
 }
 
