@@ -406,6 +406,11 @@ enum PackPipelineFlags : uint32_t {
     PipelineCaTransform = 1024
 };
 
+inline bool isCaTransformVertex(const std::string &name)
+{
+    return name.rfind("fixed_vert_", 0) == 0 && name.size() >= 4 && name.compare(name.size() - 4, 4, "_spc") == 0;
+}
+
 // Where a key's variant name starts (" | cubic ...", then " | tests=<n>", then " | xrs=<slots>", then
 // " | wtex=<slot>:<format>,...": the runtime's names, TegraGM20BMetalCubic.mm), its size where it names none
 inline size_t variantNameAt(const std::string &key)
