@@ -5407,11 +5407,14 @@ public:
     void notifyRelbufInfo(uint32_t swap, uint64_t shownAt)
     {
         const uint64_t released = switch_relbuf_info::releasedAt(shownAt, presentationLeadTicks());
-        const uint64_t calledAt = SWITCH_FRAME_TIMELINE ? mach_absolute_time() : 0;
+#if SWITCH_FRAME_TIMELINE
+        const uint64_t calledAt = mach_absolute_time();
+#endif
         const IOReturn sent = native_legacy_relbuf_notify(this, swap, released, released);
-        if (SWITCH_FRAME_TIMELINE)
-            KDBG(SWITCH_KDBG_CODE(SWITCH_KDBG_RELBUF), swap, released, static_cast<uint32_t>(sent),
-                 mach_absolute_time() - calledAt);
+#if SWITCH_FRAME_TIMELINE
+        KDBG(SWITCH_KDBG_CODE(SWITCH_KDBG_RELBUF), swap, released, static_cast<uint32_t>(sent),
+             mach_absolute_time() - calledAt);
+#endif
         if (SWITCH_DISPLAY_PROBES && !relbufSent) {
             relbufSent = true;
             IOLog("SwitchDisplay: first release-buffer info, swap %u, through the family's type 7 list: %#x\n", swap,
