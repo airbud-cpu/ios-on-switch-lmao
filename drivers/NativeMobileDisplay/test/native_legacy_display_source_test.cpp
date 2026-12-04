@@ -77,12 +77,16 @@ TEST(DirectScanoutSource, RetireAtTheLatchInQueueOrder)
     EXPECT_TRUE(code().has("retireThrough(entrySeq[replaced], stamp)"));
 }
 
-// Every present of a swap reaches its frame-info clients (the swap's entry first, at the latch's stamp), in both
-// retire modes: frameShown comes before retireThrough's latchRetire check.
+// Every present of a swap reaches its frame-info clients in both retire modes, with tickets recorded before retireSwap
+// drops them and frame_info queued after retireSwap sends relbuf info.
 TEST(DirectScanoutSource, FrameInfoAtEveryPresent)
 {
-    EXPECT_TRUE(method("void retireThrough(uint64_t seq, uint64_t shownAt)")
-                    .before("frameShown(seq, shownAt);", "if (!latchRetire || !seq)"));
+    const CodeText retire = method("void retireThrough(uint64_t seq, uint64_t shownAt)");
+    EXPECT_TRUE(
+        retire.before("recordFrameShown(ready[i].sequence, ready[i].shownAt);", "retireSwap(head, true, retireAt)"));
+    EXPECT_TRUE(retire.before("recordFrameShown(seq, shownAt);", "retireSwap(head, true, retireAt)"));
+    EXPECT_TRUE(retire.before("retireSwap(head, true, retireAt)", "frameShown(ready[i].sequence, ready[i].shownAt);"));
+    EXPECT_TRUE(retire.before("retireSwap(head, true, retireAt)", "frameShown(seq, shownAt);"));
     EXPECT_TRUE(method("void noteTaken(").has("noteFrameInfoTaken(request)"));
     EXPECT_TRUE(method("void frameShown(").has("native_legacy_frame_info_notify(this, &frame)"));
     EXPECT_TRUE(

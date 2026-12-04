@@ -70,26 +70,37 @@ void retireThrough(uint64_t seq, uint64_t shownAt)
         count = scanoutRetirement.takeAll(oldestPendingFrame(), ready);
         if (!count)
             return;
-        for (unsigned i = 0; i + 1 < count; ++i)
-            frameShown(ready[i].sequence, ready[i].shownAt);
         seq = ready[count - 1].sequence;
         shownAt = ready[count - 1].shownAt;
     }
-    frameShown(seq, shownAt);
-    if (!latchRetire || !seq)
-        return;
+    if (latchRetire) {
+        for (unsigned i = 0; i < count; ++i)
+            recordFrameShown(ready[i].sequence, ready[i].shownAt);
+    } else {
+        recordFrameShown(seq, shownAt);
+    }
     bool retired = false;
-    unsigned ri = 0;
-    for (const OriginalLegacySwapRequest *head = pendingSwapRequest(); head; head = pendingSwapRequest()) {
-        const uint64_t at = seqOf(head);
-        if (!at || at > seq || (gpuScanout && head == gpuRequest))
-            break;
-        while (ri + 1 < count && ready[ri].sequence < at)
-            ++ri;
-        const uint64_t retireAt = ri < count ? ready[ri].shownAt : shownAt;
-        if (!retireSwap(head, true, retireAt))
-            break;
-        retired = true;
+    if (latchRetire && seq) {
+        unsigned ri = 0;
+        for (const OriginalLegacySwapRequest *head = pendingSwapRequest(); head; head = pendingSwapRequest()) {
+            const uint64_t at = seqOf(head);
+            if (!at || at > seq || (gpuScanout && head == gpuRequest))
+                break;
+            while (ri + 1 < count && ready[ri].sequence < at)
+                ++ri;
+            const uint64_t retireAt = ri < count ? ready[ri].shownAt : shownAt;
+            if (!retireSwap(head, true, retireAt))
+                break;
+            retired = true;
+        }
+    }
+    // Queue frame-info notifications after retireSwap sends relbuf info: Core Animation drains both on one thread and
+    // sleeps inside frame_info until Presentation_time, which otherwise holds relbuf past wait_for_relbuf_info.
+    if (latchRetire) {
+        for (unsigned i = 0; i < count; ++i)
+            frameShown(ready[i].sequence, ready[i].shownAt);
+    } else {
+        frameShown(seq, shownAt);
     }
     if (retired)
         kickSwapQueue();
