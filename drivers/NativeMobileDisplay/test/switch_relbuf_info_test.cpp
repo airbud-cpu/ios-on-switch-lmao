@@ -78,9 +78,9 @@ TEST(SwitchRelbufInfoSource, TheFamilyOwnsTypeSevenAndEachLatchFeedsItsSender)
 {
     const std::string display = SourceText("../NativeLegacyDisplay.cpp");
     const CodeText code(display);
-    for (const char *intercept : {"registerNotificationPort", "kRegisterPort64Slot", "kRegisterPort32Slot",
-                                  "kClientCloseSlot", "isNotificationCall", "sendAsyncResult64WithOptions",
-                                  "relbufClients", "hookPrimaryClient"})
+    for (const char *intercept :
+         {"registerNotificationPort", "kRegisterPort64Slot", "kRegisterPort32Slot", "kClientCloseSlot",
+          "isNotificationCall", "sendAsyncResult64WithOptions", "relbufClients", "hookPrimaryClient"})
         EXPECT_FALSE(code.has(intercept)) << intercept;
     EXPECT_TRUE(code.has("setProperty(\"SupportRelbufInfoCb\", 1ULL, 32);"));
 
@@ -103,6 +103,8 @@ TEST(SwitchRelbufInfoSource, TheFamilyOwnsTypeSevenAndEachLatchFeedsItsSender)
     const CodeText retireThrough =
         Block(SourceText("../SwitchRetireDisplay.h"), "void retireThrough(uint64_t seq, uint64_t shownAt)");
     EXPECT_TRUE(retireThrough.has("retireSwap(head, true, retireAt)"));
+    EXPECT_TRUE(
+        retireThrough.before("retireSwap(head, true, retireAt)", "frameShown(ready[i].sequence, ready[i].shownAt);"));
     const CodeText retireLatched = Block(SourceText("../SwitchCompletionFlipDisplay.h"),
                                          "void retireLatchedThrough(uint64_t seq, uint64_t shownAt = 0)");
     EXPECT_TRUE(retireLatched.has("retireSwap(head, true, shownAt)"));

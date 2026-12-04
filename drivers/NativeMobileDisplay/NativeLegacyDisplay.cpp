@@ -5425,22 +5425,33 @@ public:
     }
 #endif
 
-    // Under the gate (the family's frameInfo_notify takes it again, recursively): each frame-info client's entry for the swap
-    // taken as seq, on screen from shownAt (mach_absolute_time).
-    void frameShown(uint64_t seq, uint64_t shownAt)
+    uint64_t presentedContinuous(uint64_t shownAt) const
     {
         const uint64_t presentedAt = shownAt + presentationLeadTicks();
-        const uint64_t nowAbsolute = mach_absolute_time();
-        const uint64_t nowContinuous = mach_continuous_time();
-        const uint64_t continuous = switch_frame_info::continuousTime(presentedAt, nowAbsolute, nowContinuous);
+        return switch_frame_info::continuousTime(presentedAt, mach_absolute_time(), mach_continuous_time());
+    }
+
+    void recordFrameShown(uint64_t seq, uint64_t shownAt)
+    {
 #if SWITCH_FRAME_TIMELINE
+        const uint64_t continuous = presentedContinuous(shownAt);
         bool first = false;
         const auto ticket = frameInfo->tickets.shown(seq, continuous, vsyncInterval / 2, &first);
         if (first) {
             KDBG(SWITCH_KDBG_CODE(SWITCH_KDBG_FRAME_TICKET), ticket.id, ticket.swapId, ticket.take, ticket.gpu);
             frameInfo->tickets.lagged(ticket.requested, continuous, vsyncInterval);
         }
+#else
+        (void)seq;
+        (void)shownAt;
 #endif
+    }
+
+    // Under the gate (the family's frameInfo_notify takes it again, recursively): each frame-info client's entry for the swap
+    // taken as seq, on screen from shownAt (mach_absolute_time).
+    void frameShown(uint64_t seq, uint64_t shownAt)
+    {
+        const uint64_t continuous = presentedContinuous(shownAt);
         switch_frame_info::Frame frame;
         if (frameInfo->pending.shown(seq, continuous, frame, vsyncInterval / 2) && frameInfo->clients.any())
             native_legacy_frame_info_notify(this, &frame);
