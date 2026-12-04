@@ -45,7 +45,10 @@ struct VariableBlurRoutesTest: HWTest {
 
     static let side = 256
     static let bands = 8
-    static let tolerance = 2
+    // QuartzCore's render downsample samples at bilinear offsets ±1.96/±3.92 while its compute
+    // kernels sample box centers ±2.0/±4.0 and step by integer 2 on odd mip sizes, yielding up to
+    // 4 codes of intrinsic difference on 8-pixel stripes.
+    static let tolerance = 5
     static let option = "CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR"
 
     func run(_ context: TestContext) async throws -> Outcome {
@@ -84,15 +87,33 @@ struct VariableBlurRoutesTest: HWTest {
             worst[band] = max(worst[band], codes)
         }
         let flat = draws.map { draw in draw.elementsEqual(draw.indices.map { draw[$0 % 4] }) }
+        let interiorInset = 32
+        let interiorRange = draws.map { draw -> Int in
+            var lo: Float = .greatestFiniteMagnitude
+            var hi: Float = -.greatestFiniteMagnitude
+            for y in interiorInset ..< (Self.side - interiorInset) {
+                for x in interiorInset ..< (Self.side - interiorInset) {
+                    let base = (y * Self.side + x) * 4
+                    for c in 0 ..< 3 {
+                        lo = min(lo, draw[base + c])
+                        hi = max(hi, draw[base + c])
+                    }
+                }
+            }
+            return Int(((hi - lo) * 255).rounded())
+        }
+        let interiorFlat = interiorRange.contains { $0 == 0 }
         metrics.set("differing", differing)
         metrics.set("max_diff", worst.max() ?? 0)
         metrics.set("band_diff", worst.map(String.init).joined(separator: ","))
         metrics.set("flat", flat.contains(true))
+        metrics.set("interior_flat", interiorFlat)
+        metrics.set("interior_range", interiorRange.map(String.init).joined(separator: ","))
         let counted = GM20BFacade.counters(of: gpu.device)
         metrics.merge(PathTally.counterMetrics(before: before, after: counted))
         var checks: [(String, Bool)] = [
             ("the compute draw launched its kernels", launched[1] > launched[0]),
-            ("each draw holds the blurred picture", !flat.contains(true)),
+            ("each draw holds the blurred picture", !flat.contains(true) && !interiorFlat),
             ("the two routes draw the same within \(Self.tolerance) codes", (worst.max() ?? 0) <= Self.tolerance),
         ]
         checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
