@@ -115,7 +115,7 @@ inline NSArray<NSMutableDictionary *> *computeRows(const std::string &line, uint
         auto row = computeRow(line, stack, direct, cache, output, &region);
         row[@"region"] = @(mask);
         row[@"local"] = @[ @(region.threads[0]), @(region.threads[1]), @(region.threads[2]) ];
-        row[@"regionMode"] = @(region.regionMode);
+        row[@"regionMode"] = region.regionMode != gm20b::kComputeRegionNone ? @YES : @NO;
         [rows addObject:row];
     });
     return rows;
