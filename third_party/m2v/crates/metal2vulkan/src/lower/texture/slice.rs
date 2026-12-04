@@ -62,6 +62,14 @@ use super::{
     TexelClass, TexelConv, TexelForm, TextureStrategy,
 };
 
+/// Workgroup-cooperative execution parameters for a slice lifted out of a single-thread guard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CoopSlice {
+    pub barrier_before: bool,
+    pub barrier_after: bool,
+    pub barrier_texture: bool,
+}
+
 /// A slice write of the kernel's imageblock to a texture slot or heap element.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Slice {
@@ -101,13 +109,22 @@ pub struct Slice {
     /// The slot's variant binds a texture of this extended-range format: each texel is stored as
     /// a write stores it, its raw code (`super::Write::extended`).
     pub extended: Option<crate::metal::format::ExtendedRange>,
+    /// Set by `slice_coop::plan_cooperative` when the enclosing single-thread guard is lifted so
+    /// all workgroup threads stride across the block's cells together.
+    pub cooperative: Option<CoopSlice>,
 }
 
 impl Slice {
     pub(super) fn words(&self) -> u32 {
         self.leaf.cost()
             + if self.contained { 64 } else { 0 }
-            + if self.guard { 48 } else { 0 }
+            + if self.guard { 64 } else { 0 }
+            + match self.cooperative {
+                Some(c) => {
+                    32 + 12 * u32::from(c.barrier_before) + 12 * u32::from(c.barrier_after)
+                }
+                None => 0,
+            }
             + super::emit::class_write_words(self.class)
             + self.heap_half.map_or(0, |c| {
                 super::HEAP_CLASS_WORDS + super::emit::class_write_words(c) + 32
@@ -369,5 +386,6 @@ pub(super) fn select(
         half_nans,
         heap_bits,
         extended,
+        cooperative: None,
     })))
 }

@@ -37,6 +37,7 @@ fn plan(form: LocalSizeForm, multi_region: bool) -> DispatchPlan {
         mask_grid: false,
         mask_early_return: false,
         masked_guards: BTreeSet::new(),
+        cooperative_slice: false,
     }
 }
 

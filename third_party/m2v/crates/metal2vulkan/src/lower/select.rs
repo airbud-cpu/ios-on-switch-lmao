@@ -1687,6 +1687,13 @@ fn finish(
         },
         ..base_req
     };
+    texture::slice_coop::plan_cooperative(
+        &mut cx,
+        &mut sel.strategy,
+        &mut sel.cross,
+        uniformity.as_ref(),
+        m,
+    )?;
     let dispatch = match stage {
         Stage::Kernel | Stage::Object | Stage::Mesh => {
             Some(dispatch::plan_kernel(&mut cx, tier, uniformity.as_ref(), m)?)

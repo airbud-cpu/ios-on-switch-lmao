@@ -407,6 +407,9 @@ pub struct DispatchPlan {
     /// side effects and all global/constant memory loads that are not workgroup-uniform in a
     /// workgroup-uniform block.
     pub masked_guards: BTreeSet<InstId>,
+    /// The kernel has at least one lifted cooperative imageblock slice and needs linear lane
+    /// index `lin` and workgroup size declared.
+    pub cooperative_slice: bool,
 }
 
 /// The words a flat grid adds: its thread's index, position, and early return, derived once for the
@@ -476,6 +479,25 @@ fn tile_sized(cx: &SelectCx<'_>) -> bool {
 /// or, in a tile function whose threadgroup is the tile, one that answers the threadgroup's size.
 fn reads_region(b: KernelBuiltin, tile_sized: bool) -> bool {
     b.reads_grid() || (tile_sized && b.follows_tile())
+}
+
+/// Whether the kernel body contains any barrier or compute derivative, which prevents `mask_grid`
+/// from returning out-of-grid invocations early before entering the body.
+pub(crate) fn has_barrier_or_deriv(cx: &SelectCx<'_>) -> bool {
+    cx.families.barrier.compute_derivatives
+        || cx.body.insts.values().any(|inst| {
+            matches!(
+                &inst.kind,
+                InstKind::Call(c)
+                    if matches!(
+                        c.callee,
+                        Callee::Air {
+                            op: AirIntrinsic::Sync(Sync::Barrier { .. }),
+                            ..
+                        }
+                    )
+            )
+        })
 }
 
 /// Plan the kernel's dispatch under subgroup tier `tier`: the local-size form (flattened in the
@@ -570,21 +592,7 @@ pub fn plan_kernel(
     if mask_grid {
         cx.facts.insert(RuntimeFact::MaskGrid);
     }
-    let has_barrier_or_deriv = cx.families.barrier.compute_derivatives
-        || cx.body.insts.values().any(|inst| {
-            matches!(
-                &inst.kind,
-                InstKind::Call(c)
-                    if matches!(
-                        c.callee,
-                        Callee::Air {
-                            op: AirIntrinsic::Sync(Sync::Barrier { .. }),
-                            ..
-                        }
-                    )
-            )
-        });
-    let mask_early_return = mask_grid && !has_barrier_or_deriv;
+    let mask_early_return = mask_grid && !has_barrier_or_deriv(cx);
     let masked_guards = if mask_grid && !mask_early_return {
         collect_masked_guards(cx, uniformity, m)?
     } else {
@@ -604,6 +612,7 @@ pub fn plan_kernel(
         mask_grid,
         mask_early_return,
         masked_guards,
+        cooperative_slice: !cx.families.texture.lifted_slices.is_empty(),
     })
 }
 
@@ -685,6 +694,11 @@ fn collect_masked_guards(
         .expect("uniformity computed above");
     let mut guards = BTreeSet::new();
     for (b, _) in cx.body.blocks.iter() {
+        // Lifted slice arms run cooperatively across every thread in the workgroup on behalf of
+        // thread (0, 0, 0), which is always in-grid for every dispatched workgroup.
+        if cx.families.texture.lifted_slice_arms.contains(&b) {
+            continue;
+        }
         let block_uniform = u.is_uniform(b);
         for (id, inst) in cx.body.block_insts(b) {
             if is_masked_side_effect(cx, inst) || is_masked_load(cx, inst, block_uniform, u) {
@@ -831,6 +845,27 @@ pub fn in_grid(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<SVa
     fb.load(p, MemAccess::default())
 }
 
+/// The linear invocation index (`0..N-1`) and total workgroup thread count `N` for cooperative
+/// workgroup loops (lifted imageblock slices).
+pub fn workgroup_lane_and_size(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+) -> BResult<(SValue, SValue)> {
+    let decl: &crate::lower::emit::Declared = cx.decl;
+    let Some(decl) = decl.families.dispatch.kernel.as_ref() else {
+        return Err(cx.fail("workgroup_lane_and_size outside a kernel"));
+    };
+    let lane = decl.lin(fb)?;
+    let size = match decl.flat_size {
+        Some(sn) => fb.module().const_value(sn)?,
+        None => {
+            let s3 = decl.size3(fb)?;
+            KernelDecl::volume(fb, s3)?
+        }
+    };
+    Ok((lane, size))
+}
+
 /// The kernel's thread position in the grid (a `uvec3`), derived in the open block: what a
 /// `[[stage_in]]` attribute stepping by thread position reads, which [`plan_kernel`] declares the
 /// builtins of.
@@ -902,6 +937,8 @@ pub struct KernelDecl {
     uvec3: TypeId,
     /// `sx, sy, sz`.
     size: [ConstId; 3],
+    /// `sn = sx·sy·sz` under [`LocalSizeForm::Flat`].
+    flat_size: Option<ConstId>,
     /// `MultiRegion`, when the kernel reads a grid builtin.
     multi_region: Option<ConstId>,
     local_id: Option<GlobalId>,
@@ -995,15 +1032,16 @@ impl Needs {
         // dispatch's size, whatever builtins it reads.
         let folded = dp.folded_groups;
         // A tile function derives its position from `lin` in every tier.
-        let lin = [
-            K::ThreadIndexInThreadgroup,
-            K::ThreadIndexInSimdgroup,
-            K::SimdgroupIndexInThreadgroup,
-            K::ThreadIndexInQuadgroup,
-            K::QuadgroupIndexInThreadgroup,
-        ]
-        .into_iter()
-        .any(has)
+        let lin = dp.cooperative_slice
+            || [
+                K::ThreadIndexInThreadgroup,
+                K::ThreadIndexInSimdgroup,
+                K::SimdgroupIndexInThreadgroup,
+                K::ThreadIndexInQuadgroup,
+                K::QuadgroupIndexInThreadgroup,
+            ]
+            .into_iter()
+            .any(has)
             || (local_pos && (dp.local_size == LocalSizeForm::Flat || dp.tile));
         Needs {
             lin,
@@ -1071,9 +1109,10 @@ impl KernelDecl {
         ]
         .map(|(k, d)| mb.spec(k, u32_, ConstBits(u64::from(d))));
         let size = [sx?, sy?, sz?];
-        match dp.local_size {
+        let flat_size = match dp.local_size {
             LocalSizeForm::Spec => {
                 mb.workgroup_size(size[0], size[1], size[2])?;
+                None
             }
             LocalSizeForm::Flat => {
                 let n = u64::from(dx) * u64::from(dy) * u64::from(dz);
@@ -1083,8 +1122,9 @@ impl KernelDecl {
                     bits: ConstBits(1),
                 })?;
                 mb.workgroup_size(sn, one, one)?;
+                Some(sn)
             }
-        }
+        };
         let multi_region = if dp.multi_region {
             let b = mb.ty(Type::Bool)?;
             Some(mb.spec(
@@ -1142,6 +1182,7 @@ impl KernelDecl {
             folded_groups: dp.folded_groups,
             uvec3,
             size,
+            flat_size,
             multi_region,
             local_id: var(
                 needs.local_pos && !flat && !dp.tile,

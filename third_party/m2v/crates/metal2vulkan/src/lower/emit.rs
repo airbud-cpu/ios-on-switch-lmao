@@ -576,6 +576,13 @@ fn block_values(
             families.reads_indexed(&index, body, id, inst, |r| import(b.raw(), r));
         }
     }
+    for (b_hdr, lift) in &families.texture.lifted_slices {
+        if let Some((u_vid, _)) = lift.uniform_cond {
+            if let Some(v) = values.value(u_vid) {
+                import(b_hdr.raw(), v);
+            }
+        }
+    }
     // The sets that built the lists are gone; their peak is charged with the emitter.
     let scratch = tree_bytes(crossing_count, std::mem::size_of::<ValueId>())
         + tree_bytes(homed, std::mem::size_of::<(ValueId, u32)>())
