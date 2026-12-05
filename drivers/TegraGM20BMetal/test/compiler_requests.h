@@ -108,7 +108,12 @@ public:
                 d.textureType = MTLTextureType(t.textureType);
                 d.mipmapLevelCount = t.levels;
                 d.arrayLength = t.arrayLength;
-                d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+                d.swizzle =
+                    MTLTextureSwizzleChannelsMake(MTLTextureSwizzle(t.swizzle[0]), MTLTextureSwizzle(t.swizzle[1]),
+                                                  MTLTextureSwizzle(t.swizzle[2]), MTLTextureSwizzle(t.swizzle[3]));
+                const bool swizzled = t.swizzle[0] != MTLTextureSwizzleRed || t.swizzle[1] != MTLTextureSwizzleGreen ||
+                                      t.swizzle[2] != MTLTextureSwizzleBlue || t.swizzle[3] != MTLTextureSwizzleAlpha;
+                d.usage = MTLTextureUsageShaderRead | (swizzled ? 0 : MTLTextureUsageShaderWrite);
                 dispatch.texture(t.slot, d, t.planes);
             }
             for (const gm20b::BoundSampler &b : region.samplers)

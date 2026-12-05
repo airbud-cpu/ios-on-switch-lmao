@@ -7577,10 +7577,12 @@ genrule(
             "testdata/ca_compute_24B119.corpus",
             ":ca_capture_kernels",
             ":hwtest_metallib",
+            "//drivers/TegraGM20BMetal:precompile/archives/24B119.tsv",
             "//drivers/TegraGM20BMetal:precompile/corpus.log",
             "//gpu/seed:pack",
         ],
         {
+            "SWITCH_ARCHIVES": "$(rootpath //drivers/TegraGM20BMetal:precompile/archives/24B119.tsv)",
             "SWITCH_CA_CAPTURE": "$(rootpath :ca_capture_kernels)",
             "SWITCH_CA_COMPUTE": "$(rootpath testdata/ca_compute_24B119.corpus)",
             "SWITCH_HWTEST": "$(rootpath :hwtest_metallib)",

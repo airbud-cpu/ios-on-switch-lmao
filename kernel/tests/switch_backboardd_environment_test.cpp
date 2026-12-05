@@ -50,12 +50,10 @@ TEST(BackboarddEnvironment, Ios27DisablesGenericShadersWithAndWithoutDetached)
 {
     detach_ready = false;
     EXPECT_EQ(envFor(xnu27::native_switch_exec_environment, "/usr/libexec/backboardd"),
-              (std::vector<std::string>{"CA_DISABLE_DETACHED=1", "CA_DISABLE_GENERIC_SHADERS=1",
-                                        "CA_DISABLE_COMPUTE_BLUR=1", "CA_DISABLE_BACKDROP_COMPUTE=1"}));
+              (std::vector<std::string>{"CA_DISABLE_DETACHED=1", "CA_DISABLE_GENERIC_SHADERS=1"}));
     detach_ready = true;
     EXPECT_EQ(envFor(xnu27::native_switch_exec_environment, "/usr/libexec/backboardd"),
-              (std::vector<std::string>{"CA_DISABLE_GENERIC_SHADERS=1", "CA_DISABLE_COMPUTE_BLUR=1",
-                                        "CA_DISABLE_BACKDROP_COMPUTE=1"}));
+              (std::vector<std::string>{"CA_DISABLE_GENERIC_SHADERS=1"}));
 }
 
 TEST(BackboarddEnvironment, Ios17DisablesGenericShadersWithAndWithoutDetached)
@@ -78,12 +76,9 @@ TEST(BackboarddEnvironment, EveryOtherProcessDisablesGenericShaders)
         std::vector<std::string> ca;
     };
 
-    // 24B119's Core Animation is held off its compute paths that do not run here yet, in every process that renders:
-    // not the variable blur's mips (CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR), which it builds by compute
     const Kind kinds[] = {
         {xnu17::native_switch_exec_environment, {"CA_DISABLE_GENERIC_SHADERS=1"}},
-        {xnu27::native_switch_exec_environment,
-         {"CA_DISABLE_GENERIC_SHADERS=1", "CA_DISABLE_COMPUTE_BLUR=1", "CA_DISABLE_BACKDROP_COMPUTE=1"}},
+        {xnu27::native_switch_exec_environment, {"CA_DISABLE_GENERIC_SHADERS=1"}},
     };
     for (const Kind &kind : kinds) {
         std::vector<std::string> bluetoothd = {"BT_HCI_TRANSPORT=H4BC:POSIX:com.apple.uart.bluetooth,3000000"};

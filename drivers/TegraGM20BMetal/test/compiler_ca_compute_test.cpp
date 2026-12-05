@@ -66,6 +66,29 @@ struct CACompute : testing::Test {
         ASSERT_TRUE(engine.open(0, {compiler_test::emptyPack(getenv("TEST_TMPDIR")), root, {}}, why)) << why;
     }
 
+    int32_t queryFacts(const gm20b::CompileRequest &base, gm20b::PackComputeFacts &facts, std::string &why)
+    {
+        gm20b::CompileRequest factsReq = base;
+        factsReq.kind = gm20b::RequestKind::Facts;
+        factsReq.kernel.textures.clear();
+        factsReq.kernel.samplers.clear();
+        const size_t prefix = strlen("kernel | ");
+        const size_t tg = factsReq.key.find(" | tg=");
+        if (factsReq.key.rfind("kernel | ", 0) != 0 || tg == std::string::npos)
+            return why = "unexpected kernel key: " + factsReq.key, TegraGM20BCompileFailed;
+        factsReq.key = gm20b::factsCacheKey(0, factsReq.key.substr(prefix, tg - prefix)).key;
+
+        switch_compiler::Prepared preparedFacts;
+        if (!switch_compiler::prepare(gm20b::encodeRequest(factsReq), 0, system, preparedFacts, why))
+            return TegraGM20BCompileFailed;
+        std::string entry;
+        const int32_t result = engine.compile(preparedFacts, entry, why);
+        if (result == TegraGM20BCompileMade &&
+            gm20b::decodeFactsEntry(entry, preparedFacts.content, facts, why) != gm20b::RecordCache::Found::Record)
+            return TegraGM20BCompileFailed;
+        return result;
+    }
+
     // `levels`: the level count of each texture slot the line binds, where it is not the line's own (the runtime asks
     // with the bound texture's); `usage`: every texture's MTLTextureUsage, where it is not the pack's stand-in's
     // (kernel_shapes.h textures: read and written by shaders)
@@ -74,9 +97,20 @@ struct CACompute : testing::Test {
                     uint64_t usage = 0)
     {
         const std::vector<gm20b::CompileRequest> asked = made.of({line});
-        if (asked.size() != 1)
-            return why = "the line makes " + std::to_string(asked.size()) + " requests", TegraGM20BCompileFailed;
+        if (asked.empty())
+            return why = "the line makes 0 requests", TegraGM20BCompileFailed;
         gm20b::CompileRequest r = asked[0];
+        if (asked.size() > 1) {
+            gm20b::PackComputeFacts facts = {};
+            if (r.kernel.regionMode != gm20b::kComputeRegionSplit ||
+                queryFacts(r, facts, why) != TegraGM20BCompileMade || (facts.flags & gm20b::kComputeFactsMaskGrid) == 0)
+                return why = "the line makes " + std::to_string(asked.size()) + " requests", TegraGM20BCompileFailed;
+            r.kernel.regionMode = gm20b::kComputeRegionMasked;
+            const std::string split = " | region=1";
+            if (r.key.size() > split.size() && !r.key.compare(r.key.size() - split.size(), split.size(), split))
+                r.key.erase(r.key.size() - split.size());
+            r.key += " | region=2";
+        }
         for (NmbDirectBoundTexture &t : r.kernel.textures) {
             if (usage)
                 t.usage = usage;
@@ -108,15 +142,17 @@ struct CACompute : testing::Test {
     }
 
     // `line` with its two textures of formats `source` and `destination`
-    static std::string over(std::string line, unsigned source, unsigned destination)
+    static std::string over(std::string line, unsigned source, unsigned destination, bool sourceTwoPlanes = false,
+                            bool destinationTwoPlanes = false)
     {
         const std::string was = "tex=0:115:2:1:1:02030405,1:115:2:1:1:02030405";
         const size_t at = line.find(was);
         if (at == std::string::npos)
             return {};
         return line.replace(at, was.size(),
-                            "tex=0:" + std::to_string(source) + ":2:1:1:02030405,1:" + std::to_string(destination) +
-                                ":2:1:1:02030405");
+                            "tex=0:" + std::to_string(source) + ":2:1:1:02030405" + (sourceTwoPlanes ? ":xr2p" : "") +
+                                ",1:" + std::to_string(destination) + ":2:1:1:02030405" +
+                                (destinationTwoPlanes ? ":xr2p" : ""));
     }
 };
 
@@ -133,7 +169,8 @@ TEST_F(CACompute, TheProbeOfALevelsOwnViewIsMadeOverEachChainItStores)
             SCOPED_TRACE("format " + std::to_string(format) + ", usage " + std::to_string(usage));
             const std::string line = "D ok=1 tg=8,8,1 edge=0,0,0 threads=0 tex=0:" + std::to_string(format) +
                                      ":2:" + std::to_string(kLevels) +
-                                     ":1:02030405 os=21H461,24B119 | form=f opt=0 | k store_level lib=" + kHWTest + "  | ";
+                                     ":1:02030405 os=21H461,24B119 | form=f opt=0 | k store_level lib=" + kHWTest +
+                                     "  | ";
             std::string why;
             gm20b::ComputeRecord record;
             ASSERT_EQ(compile(line, why, nullptr, {}, &record, usage), TegraGM20BCompileMade) << why;
@@ -318,20 +355,51 @@ TEST_F(CACompute, TheBaseCopyIsMadeFromEverySurfaceFormatIntoEveryPyramidFormat)
 // raw code, as a write stores it (m2v lower/texture/slice.rs), and reading one is made as before.
 TEST_F(CACompute, ABlurKernelsWriteIntoAnExtendedRangeTextureIsMade)
 {
+    bool checkedBlur = false, checkedClear = false;
     for (const std::string &line : compiler_test::corpusLines(getenv("SWITCH_CA_COMPUTE"))) {
-        if (functionOf(line) != "narrow_blur_11_compute")
-            continue;
-        for (unsigned destination : {550u, 551u, 552u, 553u, 554u, 555u}) {
-            std::string why;
-            EXPECT_EQ(compile(over(line, 115, destination), why), TegraGM20BCompileMade) << destination << ": " << why;
+        const std::string fn = functionOf(line);
+        if (fn == "narrow_blur_11_compute") {
+            for (unsigned destination : {550u, 551u, 552u, 553u, 554u, 555u}) {
+                std::string why;
+                EXPECT_EQ(compile(over(line, 115, destination), why), TegraGM20BCompileMade)
+                    << destination << ": " << why;
+            }
+            for (unsigned source : {550u, 554u}) {
+                std::string why;
+                EXPECT_EQ(compile(over(line, source, 115), why), TegraGM20BCompileMade) << source << ": " << why;
+            }
+            for (const auto &[srcPlanes, dstPlanes] :
+                 std::array<std::pair<bool, bool>, 3>{{{false, true}, {true, false}, {true, true}}}) {
+                const unsigned src = srcPlanes ? 550u : 115u;
+                const unsigned dst = dstPlanes ? 550u : 115u;
+                std::string why;
+                EXPECT_EQ(compile(over(line, src, dst, srcPlanes, dstPlanes), why), TegraGM20BCompileMade)
+                    << src << ":" << srcPlanes << "->" << dst << ":" << dstPlanes << ": " << why;
+                std::string masked = over(line, src, dst, srcPlanes, dstPlanes);
+                const size_t edge = masked.find("edge=0,0,0 threads=0");
+                ASSERT_NE(edge, std::string::npos);
+                masked.replace(edge, strlen("edge=0,0,0 threads=0"), "edge=1,1,0 threads=1");
+                std::string key;
+                EXPECT_EQ(compile(masked, why, &key), TegraGM20BCompileMade) << masked << ": " << why;
+                EXPECT_NE(key.find(" | region=2"), std::string::npos) << key;
+            }
+            checkedBlur = true;
+        } else if (fn == "compute_clear") {
+            const std::string was = "tex=0:115:2:1:1:02030405";
+            const size_t at = line.find(was);
+            ASSERT_NE(at, std::string::npos);
+            for (const char *tex :
+                 {"tex=0:550:2:1:1:02030405:xr2p", "tex=0:550:2:1:1:02030405", "tex=0:554:2:1:1:02030405"}) {
+                std::string shaped = line;
+                shaped.replace(at, was.size(), tex);
+                std::string why;
+                EXPECT_EQ(compile(shaped, why), TegraGM20BCompileMade) << tex << ": " << why;
+            }
+            checkedClear = true;
         }
-        for (unsigned source : {550u, 554u}) {
-            std::string why;
-            EXPECT_EQ(compile(over(line, source, 115), why), TegraGM20BCompileMade) << source << ": " << why;
-        }
-        return;
     }
-    FAIL() << "the list has no narrow_blur_11_compute";
+    EXPECT_TRUE(checkedBlur) << "the list has no narrow_blur_11_compute";
+    EXPECT_TRUE(checkedClear) << "the list has no compute_clear";
 }
 
 // A record's texture entries as {offset, slot, kind and level}, in the set's order: what the pack's linker must keep
@@ -462,8 +530,7 @@ TEST_F(CACompute, MaskedEdgeDispatchCompilesBlurAndBackdropCaptureKernelsOnce)
             << tag << ": " << why;
         ASSERT_EQ(engine.compile(preparedFacts, entry, why), TegraGM20BCompileMade) << tag << ": " << why;
         gm20b::PackComputeFacts facts = {};
-        ASSERT_EQ(gm20b::decodeFactsEntry(entry, preparedFacts.content, facts, why),
-                  gm20b::RecordCache::Found::Record)
+        ASSERT_EQ(gm20b::decodeFactsEntry(entry, preparedFacts.content, facts, why), gm20b::RecordCache::Found::Record)
             << tag << ": " << why;
         EXPECT_EQ((facts.flags & gm20b::kComputeFactsMaskGrid) != 0u, expectMaskable) << tag;
 
@@ -517,6 +584,103 @@ TEST_F(CACompute, MaskedEdgeDispatchCompilesBlurAndBackdropCaptureKernelsOnce)
         }
     }
     EXPECT_EQ(captureChecked, 2u);
+}
+
+TEST_F(CACompute, DerivativeBackdropStatesRefuseFactsAndTwoPlaneCaptureCompiles)
+{
+    size_t refusedFacts = 0, testedTwoPlane = 0;
+    for (const std::string &line : compiler_test::corpusLines(getenv("SWITCH_CA_CAPTURE"))) {
+        if (!refusedFacts && line.find("fc_backdrop_downsample:53:00") != std::string::npos &&
+            line.find("label=com.apple.coreanimation.Kbd_Tcim") != std::string::npos) {
+            const std::vector<gm20b::CompileRequest> asked = made.of({line});
+            ASSERT_EQ(asked.size(), 1u);
+            gm20b::PackComputeFacts facts = {};
+            std::string why;
+            const int32_t res = queryFacts(asked[0], facts, why);
+            if (res == TegraGM20BCompileRefused) {
+                EXPECT_NE(why.find("feature: ComputeDerivatives"), std::string::npos) << why;
+                ++refusedFacts;
+            }
+        }
+        if (line.find("label=com.apple.coreanimation.Kbd_TimgA2Xh_Isrc ") != std::string::npos ||
+            line.find("label=com.apple.coreanimation.Kbdsde_TimgA2Xh_Isrc ") != std::string::npos) {
+            for (const auto &[srcPlanes, dstPlanes] :
+                 std::array<std::pair<bool, bool>, 3>{{{true, true}, {true, false}, {false, true}}}) {
+                const unsigned src = srcPlanes ? 550u : 115u;
+                const unsigned dst = dstPlanes ? 550u : 115u;
+                std::string shaped = over(line, src, dst, srcPlanes, dstPlanes);
+                std::string why;
+                EXPECT_EQ(compile(shaped, why), TegraGM20BCompileMade) << shaped << ": " << why;
+                const size_t edge = shaped.find("edge=0,0,0 threads=0");
+                ASSERT_NE(edge, std::string::npos);
+                shaped.replace(edge, strlen("edge=0,0,0 threads=0"), "edge=1,1,0 threads=1");
+                std::string key;
+                EXPECT_EQ(compile(shaped, why, &key), TegraGM20BCompileMade) << shaped << ": " << why;
+                EXPECT_NE(key.find(" | region=2"), std::string::npos) << key;
+                ++testedTwoPlane;
+            }
+            std::string withSampler = line;
+            const size_t osAt = withSampler.find(" os=24B119");
+            ASSERT_NE(osAt, std::string::npos);
+            withSampler.insert(osAt, " smp=0:1:1:0:0:0:0:0:7f7fffff:1:0:0:1:0");
+            std::string why;
+            EXPECT_EQ(compile(withSampler, why), TegraGM20BCompileMade) << withSampler << ": " << why;
+        }
+    }
+    EXPECT_GE(refusedFacts, 1u);
+    EXPECT_EQ(testedTwoPlane, 6u);
+}
+
+TEST_F(CACompute, PackHoldsArchiveBackdropCaptureStatesAndFacts)
+{
+    static const std::string kKernel = "kernel | ";
+    gm20b::Pack pack;
+    std::string unread;
+    ASSERT_TRUE(pack.load(getenv("SWITCH_PACK"), 0, unread)) << unread;
+
+    std::ifstream in(getenv("SWITCH_ARCHIVES"));
+    ASSERT_TRUE(in.good());
+    size_t states = 0;
+    for (std::string row; std::getline(in, row);) {
+        if (row.rfind("compute\t", 0) != 0 || row.find("\tdevice\t") == std::string::npos ||
+            row.find(" | k backdrop_capture_compute_tile_lph ") == std::string::npos)
+            continue;
+        const size_t form = row.find(" form=");
+        ASSERT_NE(form, std::string::npos) << row;
+        const std::string state = row.substr(form + 1);
+        const char *tex = state.find("fc_extended_range:53:01") != std::string::npos
+                              ? "0:550:2:1:1:02030405:xr2p,1:550:2:1:1:02030405:xr2p"
+                          : state.find("fc_unbounded_range:53:01") != std::string::npos
+                              ? "0:115:2:1:1:02030405,1:115:2:1:1:02030405"
+                              : "0:80:2:1:1:02030405,1:80:2:1:1:02030405";
+        for (const char *region : {"edge=0,0,0 threads=0", "edge=1,1,0 threads=1"}) {
+            const std::string line =
+                std::string("D ok=1 tg=32,32,1 ") + region + " ib=32,32 tex=" + tex + " | " + state;
+            const std::vector<gm20b::CompileRequest> asked = made.of({line});
+            ASSERT_FALSE(asked.empty()) << line;
+            std::string key = asked[0].key;
+            ASSERT_EQ(key.rfind(kKernel, 0), 0u) << key;
+            if (asked.size() > 1) {
+                const std::string split = " | region=1";
+                ASSERT_GT(key.size(), split.size());
+                ASSERT_EQ(key.compare(key.size() - split.size(), split.size(), split), 0) << key;
+                key.erase(key.size() - split.size());
+                key += " | region=2";
+            }
+            const std::string body = key.substr(kKernel.size());
+            const size_t tg = body.find(" | tg=");
+            ASSERT_NE(tg, std::string::npos) << body;
+            const gm20b::PackComputeFacts *facts = pack.computeFacts(gm20b::computeKeyHash(body.substr(0, tg)));
+            ASSERT_NE(facts, nullptr) << "pack missing compute facts for " << line;
+            EXPECT_NE(facts->flags & gm20b::kComputeFactsMaskGrid, 0u) << line;
+            const gm20b::PackKernel *held = pack.findKernel(gm20b::computeKeyHash(body));
+            ASSERT_NE(held, nullptr) << "pack missing kernel for " << line;
+            if (asked.size() > 1)
+                EXPECT_GE(held->regionWord, 0) << line;
+        }
+        ++states;
+    }
+    EXPECT_EQ(states, 25u);
 }
 
 #endif
