@@ -430,6 +430,7 @@ struct Texture {
     } cpuSeenGen;
 
     mutable UseStamp useStamp;
+
     // Copy-reset so views and value copies (copyImages, createView) never alias or double-release the owner's compressed span.
     struct OwnPrivateComp {
         PrivateComp comp;
@@ -447,9 +448,21 @@ struct Texture {
             return *this;
         }
     } privateComp;
+
     bool volatileState = false;
     bool purged = false;
     uint64_t volatileEpoch = 0;
+
+    bool plainMemoryless() const
+    {
+        return memoryless && !view && !tic && !va && !standIn && !sampled && !storeView && !luma && !chroma &&
+               !planarStandIn && !stencilTemp && !sampleRows && !ycbcrStore && !chain && !import && !texelRows &&
+               !callerPages && !dirtyId && !comptags && !span.valid() && !lease
+#if SWITCH_METAL_DIAGNOSTICS
+               && !heldBytes
+#endif
+            ;
+    }
 
     void markCpuDirty() const
     {

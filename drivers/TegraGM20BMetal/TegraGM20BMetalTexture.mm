@@ -78,9 +78,11 @@ void traceSurfaceImage(SwitchMetalTexture *t, const char *what, uint32_t seed)
         CFRelease(_surface);
         _surface = nullptr;
     }
-    if (_gm20bOk)
-        if (gRM && !gm20bRecycleHeapTexture(self))
+    if (_gm20bOk && gRM) {
+        const bool plainMemoryless = _kind == SwitchMetalTextureMemoryless && _raw.plainMemoryless();
+        if (!plainMemoryless && (!_heap || !gm20bRecycleHeapTexture(self)))
             gRM->raw->destroyTexture(_raw);
+    }
     if (_vicDstSurface)
         CFRelease(_vicDstSurface);
     if (_surface) {
@@ -323,6 +325,7 @@ id<MTLTexture> swizzled(id<MTLTexture> t, MTLTextureSwizzleChannels s)
     if (!x || identitySwizzle(s))
         return t;
     x->_descriptor.swizzle = s;
+    x->_computeMetaReady.store(false, std::memory_order_relaxed);
     const uint8_t channels[4] = {uint8_t(s.red), uint8_t(s.green), uint8_t(s.blue), uint8_t(s.alpha)};
     if (x->_gm20bOk)
         gRM->raw->swizzle(x->_raw, channels);

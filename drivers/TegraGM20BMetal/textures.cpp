@@ -474,6 +474,10 @@ bool Device::createLaidOut(const TextureAsk &ask, Texture &t, const ArenaAt *at)
 
 void Device::destroyTexture(Texture &t)
 {
+    if (t.plainMemoryless()) {
+        t = {};
+        return;
+    }
     if (t.view) {
         // its stand-in's and pool image's views are its own (viewCompanions); every other pointer is its texture's
         if (t.sampled)
