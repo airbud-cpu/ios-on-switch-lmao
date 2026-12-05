@@ -101,6 +101,9 @@ GPU_MODELS_SRCS = [
     "gpu/ReflectionKindsGoldens.swift",
     "gpu/RenderBoxCorner.swift",
     "gpu/ScratchOrder.swift",
+    "gpu/ThreeDLightingRun.swift",
+    "gpu/ThreeDMath.swift",
+    "gpu/ThreeDPipelineRun.swift",
     "gpu/TransferBesideReadback.swift",
     "gpu/ZcullSideEffects.swift",
     "gpu/ZoomTargetScene.swift",
@@ -490,6 +493,8 @@ TESTS_METAL_SRCS = [
     "tests/RegDumpQuietTest.swift",
     "tests/SurfaceSnapshotLayoutTest.swift",
     "tests/TextureTransferFailedTest.swift",
+    "tests/ThreeDPacingTest.swift",
+    "tests/ThreeDTests.swift",
 ]
 
 TESTS_NATIVE_SRCS = [

@@ -1142,6 +1142,7 @@ swift_library(
         ":core",
         ":gpu",
         ":gpu_forms",
+        ":gpu_models",
         ":kit",
         ":kit_common",
         ":kit_shared",

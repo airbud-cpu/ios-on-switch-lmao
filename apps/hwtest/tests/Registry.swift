@@ -78,6 +78,8 @@ public enum Registry {
         X1ViewportsTest(), X1ThreadsPerThreadgroupTest(), X1Mme2Test(),
         DecodePvrtcTest(), DecodeAstcNarrowTest(), DecodeAstcHdrTest(), DecodeNativeAstcPrecisionTest(),
         DecodeFreshTest(), DecodeReadbackTest(), DecodeViewsTest(), DecodeViewLifetimeTest(), DecodeUploadCostTest(),
+        ThreeDPipelineTest(), ThreeDShadowsLightingTest(), ThreeDInstancedMsaaTest(), ThreeDDeferredMrtTest(),
+        ThreeDPacingTest(),
     ]
 
     /// Routes the m2v removal moved onto the driver, each against Apple's GPU
