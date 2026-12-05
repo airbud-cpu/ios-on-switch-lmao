@@ -133,6 +133,27 @@ static void forwardCall(SwitchMetalEncoder *e, SEL selector, const void *argumen
     [_cb record:m];
 }
 
+static inline bool checkDrawFast(__unsafe_unretained SwitchMetalRenderEncoder *e,
+                                 __unsafe_unretained SwitchMetalCommandBuffer *cb)
+{
+    if (__builtin_expect(!cb->_encFailed && !e->_ended && e->_pipe != nil, 1)) {
+        const gm20b::Pipeline *pl = e->_pipe->_raw;
+        if (__builtin_expect(e->_count == 1 && e->_samples == 1 && !e->_turn && pl->singleColorFormat == e->_formats[0] &&
+                                 !e->_hasForms && pl == e->_drawn && !e->_drawnVariant &&
+                                 !cb->_passes.own(e->_passAt).xrPlaneBinds,
+                             1)) {
+            SWITCH_METAL_STAT(
+                if (e->_pipe->_caCatchAll) gm20b::gCaCatchAllDraws.fetch_add(1, std::memory_order_relaxed));
+            e->_checkedEligibility = e->_eligibility;
+            e->_checkedEpoch = cb->_plan.stateEpoch();
+            e->_checkedPipeline = pl;
+            e->_drawReady = true;
+            return true;
+        }
+    }
+    return [e checkDraw];
+}
+
 static void recordDrawIndexed(__unsafe_unretained SwitchMetalRenderEncoder *e, MTLPrimitiveType type, NSUInteger count,
                               MTLIndexType indexType, __unsafe_unretained id<MTLBuffer> buffer, NSUInteger offset,
                               NSUInteger instances, NSInteger baseVertex, NSUInteger baseInstance)
@@ -147,7 +168,7 @@ static void recordDrawIndexed(__unsafe_unretained SwitchMetalRenderEncoder *e, M
         return skip(cb, PredEncIndexedRange, offset, indexType, "an index type Metal has none of: the draw skipped");
     e->_drew = true;
     if (__builtin_expect(!e->_drawReady || cb->_encFailed || e->_ended, 0)) {
-        if (![e checkDraw])
+        if (!checkDrawFast(e, cb))
             return;
     } else {
         SWITCH_METAL_STAT(if (e->_pipe->_caCatchAll) gm20b::gCaCatchAllDraws.fetch_add(1, std::memory_order_relaxed));
@@ -159,7 +180,8 @@ static void recordDrawIndexed(__unsafe_unretained SwitchMetalRenderEncoder *e, M
         const bool hasResources = (bufMask | slots.touchedAny) != 0;
         gm20bRecordDrawIndexed(cb, uint8_t(type), uint32_t(count), uint8_t(indexType), (__bridge void *)buffer,
                                uint64_t(offset), uint32_t(instances), int32_t(baseVertex), uint32_t(baseInstance),
-                               e->_drawn, hasResources, bufMask != 0);
+                               e->_drawn, hasResources, bufMask != 0,
+                               indexBuffer->_stampSlot.load(std::memory_order_relaxed));
         return;
     }
     Cmd m = cmd(OpDrawIndexed, uint8_t(type));
@@ -348,6 +370,7 @@ static void recordDrawIndexed(__unsafe_unretained SwitchMetalRenderEncoder *e, M
     if (s && !ds)
         return gm20bCallInvalid(_cb, PredStateForeign, 0, 0, "a depth/stencil state not made by this device");
     _ds = ds ? ds->_raw.desc() : gm20b::DepthStencilDesc();
+    _dsSet = true;
     _eligibility++;
     _drawReady = false;
     SwitchMetalPass &pass = _cb->_passes.own(_passAt);
@@ -466,7 +489,7 @@ static void recordDraw(__unsafe_unretained SwitchMetalRenderEncoder *e, MTLPrimi
     e->_drew = true;
     __unsafe_unretained SwitchMetalCommandBuffer *cb = e->_cb;
     if (__builtin_expect(!e->_drawReady || cb->_encFailed || e->_ended, 0)) {
-        if (![e checkDraw])
+        if (!checkDrawFast(e, cb))
             return;
     } else {
         SWITCH_METAL_STAT(if (e->_pipe->_caCatchAll) gm20b::gCaCatchAllDraws.fetch_add(1, std::memory_order_relaxed));

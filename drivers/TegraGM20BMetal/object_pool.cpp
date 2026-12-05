@@ -14,7 +14,7 @@
 
 namespace {
 
-constexpr uint32_t kPools = 4, kKeptMost = 256;
+constexpr uint32_t kPools = 8, kKeptMost = 256;
 
 // Under TSan no block is kept: its allocator ends an instance's access history at free and starts the next one's at
 // calloc, and a block handed out again would carry the last instance's accesses into the next as races (the

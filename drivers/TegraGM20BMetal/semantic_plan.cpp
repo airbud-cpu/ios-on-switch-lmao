@@ -205,6 +205,9 @@ bool SwitchMetalCommandPlan::record(const Cmd &c, const uint64_t *extra, size_t 
         return false;
     SwitchMetalPlanOperation operation;
     operation.op = c.op;
+    if (encoder_ == OpEnd && c.op != OpRender && c.op != OpBlit && c.op != OpCompute && c.op != OpSignalEvent &&
+        c.op != OpWaitEvent)
+        hasOutsideEncoder_ = true;
     switch (c.op) {
     case OpRender:
     case OpBlit:
@@ -459,12 +462,14 @@ void SwitchMetalCommandPlan::addUses(size_t at, const gm20b::ResourceUse *uses, 
     operations_.own(at).uses = next;
     if (operations_.own(at).op == OpRender) {
         auto &enc = begins_.own(operations_.own(at).payload);
+        enc.usesContiguous = false;
         if (prev && prev != next)
             enc.multiUseSpan = true;
         else
             noteUseSpan(enc, next);
     } else if (encoder_ == OpRender && at >= encoderBegin_) {
         auto &enc = begins_.own(encoderBeginPayload_);
+        enc.usesContiguous = false;
         if (prev && prev != next)
             enc.multiUseSpan = true;
         else
@@ -536,6 +541,8 @@ void SwitchMetalCommandPlan::recordDraw(uint8_t primitive, uint32_t first, uint3
             enc.hasZeroDraw = true;
     } else if (encoder_ != OpEnd && recordingError_ == SwitchMetalPlanError::None) {
         recordingError_ = SwitchMetalPlanError::CommandAfterOtherWork;
+    } else if (encoder_ == OpEnd) {
+        hasOutsideEncoder_ = true;
     }
     const uint32_t payload = static_cast<uint32_t>(draws_.size());
     SwitchMetalPlanDraw *draw = draws_.emplaceUninit();
@@ -576,6 +583,8 @@ void SwitchMetalCommandPlan::recordDrawIndexed(uint8_t primitive, uint32_t count
             enc.hasZeroDraw = true;
     } else if (encoder_ != OpEnd && recordingError_ == SwitchMetalPlanError::None) {
         recordingError_ = SwitchMetalPlanError::CommandAfterOtherWork;
+    } else if (encoder_ == OpEnd) {
+        hasOutsideEncoder_ = true;
     }
     const uint32_t payload = static_cast<uint32_t>(draws_.size());
     SwitchMetalPlanDraw *draw = draws_.emplaceUninit();
@@ -632,6 +641,8 @@ void SwitchMetalCommandPlan::recordDispatch(const std::array<uint64_t, 3> &grid,
                                             bool perThread, bool maskEdge, const gm20b::ComputeDispatch &regions,
                                             void *pending, const void *kernel)
 {
+    if (encoder_ == OpEnd)
+        hasOutsideEncoder_ = true;
     const uint32_t stateIndex = captureKernel(kernel == nullptr);
     const uint32_t payload = static_cast<uint32_t>(dispatches_.size());
     SwitchMetalPlanDispatch *d = dispatches_.emplaceUninit();
@@ -828,6 +839,7 @@ void SwitchMetalCommandPlan::clear()
     currentScissorMode_ = 0;
     encoder_ = OpEnd;
     recordingError_ = SwitchMetalPlanError::None;
+    hasOutsideEncoder_ = false;
     encoderBegin_ = 0;
     encoderBeginPayload_ = 0;
     rangeCount_ = 0;

@@ -665,7 +665,9 @@ void gm20bClearCompileWaits(SwitchMetalCommandBuffer *cb);
 void gm20bNoteCompileWaitReady(SwitchMetalCommandBuffer *cb);
 // its scheduled or completed handlers (`list`) taken, once its sent flag was exchanged: under its lock only where `added`
 // says one was added
-NSArray *gm20bTakeHandlers(SwitchMetalCommandBuffer *cb, NSMutableArray *__strong &list, std::atomic<bool> &added);
+std::vector<MTLCommandBufferHandler> gm20bTakeHandlers(SwitchMetalCommandBuffer *cb,
+                                                       std::vector<MTLCommandBufferHandler> &list,
+                                                       std::atomic<bool> &added);
 
 // TegraGM20BMetalFinish.mm
 extern GpuMemoryRelease &gRawRelease;

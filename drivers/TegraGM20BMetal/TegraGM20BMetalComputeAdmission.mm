@@ -159,6 +159,21 @@ gm20b::KernelUse bufferUse(__unsafe_unretained SwitchMetalBuffer *b, uint64_t of
             writes};
 }
 
+inline bool textureAdmitSimple(__unsafe_unretained SwitchMetalTexture *t)
+{
+    const uint8_t state = t->_admitSimple.load(std::memory_order_relaxed);
+    if (__builtin_expect(state != 0, 1))
+        return state == 1;
+    const gm20b::Texture &raw = t->_raw;
+    if (!raw.tic)
+        return false;
+    const bool simple = t->_gm20bOk && !raw.standIn && !raw.xrPlanes && !raw.sampled && !raw.texelRows &&
+                        raw.addressMap == 0 && !raw.memoryless && !raw.converted() && !raw.planar && !raw.ycbcr &&
+                        !t->_movableBytes;
+    t->_admitSimple.store(simple ? 1 : 2, std::memory_order_relaxed);
+    return simple;
+}
+
 }  // namespace
 
 void kernelUses(SwitchMetalCommandBuffer *cb, size_t at, std::vector<gm20b::KernelUse> &uses)
@@ -237,6 +252,19 @@ bool admitComputeDispatch(__unsafe_unretained SwitchMetalCommandBuffer *cb, size
                     slot < 31 ? (__bridge SwitchMetalTexture *)textures[slot] : nil;
                 if (!t)
                     continue;
+                if (__builtin_expect(textureAdmitSimple(t), 1)) {
+                    if (__builtin_expect(x.window != 0 && entryViewFast(x, t) == gm20b::SlotView::None, 0)) {
+                        NSString *reason =
+                            [NSString stringWithFormat:@"Kernel %016llx's record views texture slot %u in "
+                                                       @"texels of another size (header word 0 %08x): %@",
+                                                       (unsigned long long)rec.keyHash, slot, x.window, textureFacts(t)];
+                        failCommandBuffer(cb, reason, MTLCommandBufferErrorInternal);
+                        if (why)
+                            *why = "a kernel record that views a texture slot in texels of another size";
+                        return false;
+                    }
+                    continue;
+                }
                 const bool writes = gm20b::kernelEntryWrites(rec, e);
                 // a load of an extended-range texture binds its stand-in where the record's view is the stand-in's own,
                 // else its codes (compute.cpp)
@@ -316,7 +344,7 @@ bool admitComputeDispatch(__unsafe_unretained SwitchMetalCommandBuffer *cb, size
         }
         plan.rememberAdmittedKernel(kernels, state.textures, state.samplers, shadowSlots);
     }
-    plan.setKernelUses(at, kernels, [&](std::vector<gm20b::ResourceUse> &exact) {
+    plan.setKernelUsesDirect(at, kernels, [&](auto &&emit) {
         const auto slotOf = [](void *ptr) -> uint32_t {
             return ptr ? ((__bridge SwitchMetalObject *)ptr)->_stampSlot.load(std::memory_order_relaxed) : 0u;
         };
@@ -332,15 +360,15 @@ bool admitComputeDispatch(__unsafe_unretained SwitchMetalCommandBuffer *cb, size
                 if (gm20b::kernelEntryKind(entry) == gm20b::KernelBuffer && entry.slot < 31) {
                     const auto &binding = bindings[entry.slot];
                     if (binding.source == gm20b::BufferBinding::Source::Buffer && binding.object)
-                        exact.push_back({binding.object, access, slotOf(binding.object)});
+                        emit(binding.object, access, slotOf(binding.object));
                 } else if ((gm20b::kernelEntryKind(entry) == gm20b::KernelTexture ||
                             gm20b::kernelEntryKind(entry) == gm20b::KernelTexturePlane) &&
                            gm20b::kernelTextureSlot(entry) < 31) {
                     if (void *tex = texObjects[gm20b::kernelTextureSlot(entry)])
-                        exact.push_back({tex, uint8_t(access | gm20b::ResourceUse::Sample), slotOf(tex)});
+                        emit(tex, uint8_t(access | gm20b::ResourceUse::Sample), slotOf(tex));
                 } else if (gm20b::kernelEntryKind(entry) == gm20b::KernelSampler && entry.slot < 16) {
                     if (void *samp = sampObjects[entry.slot])
-                        exact.push_back({samp, gm20b::ResourceUse::Read, slotOf(samp)});
+                        emit(samp, gm20b::ResourceUse::Read, slotOf(samp));
                 }
             }
         }

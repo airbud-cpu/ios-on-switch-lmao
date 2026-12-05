@@ -901,6 +901,11 @@ void Device::build(Pipeline &pl, const PackPipeline &pp, const PlacedProgram &vs
         }
     }
     pl.turnRefused = pp.flags & PipelineTurnRefused;
+    pl.singleColorFormat = (!pl.turnRefused && pl.samples == 1 && pl.samplePasses <= 1 && pl.colorFormats[0] != 0 &&
+                            !pl.colorFormats[1] && !pl.colorFormats[2] && !pl.colorFormats[3] && !pl.colorFormats[4] &&
+                            !pl.colorFormats[5] && !pl.colorFormats[6] && !pl.colorFormats[7])
+                               ? pl.colorFormats[0]
+                               : 0u;
     pl.xrSlots = pp.xrSlots;
     pl.writtenSlots = writtenSlots(pp);
     pl.own = isOwnState(pp.keyHash);

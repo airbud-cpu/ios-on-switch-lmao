@@ -74,19 +74,26 @@ static void resetRenderEncoder(__unsafe_unretained SwitchMetalRenderEncoder *e)
     e->_samples = 0;
     e->_turn = 0;
     e->_passAt = 0;
-    e->_ds = gm20b::DepthStencilDesc{};
+    if (__builtin_expect(e->_dsSet, 0)) {
+        e->_ds = gm20b::DepthStencilDesc{};
+        e->_dsSet = false;
+    }
     e->_hasForms = false;
     e->_shadowMode = 0;
     e->_caVertexSlot = 255;
     e->_drawReady = false;
     e->_renderAt = 0;
-    e->_visibility = nil;
-    e->_visibilityAccumulate = false;
+    if (__builtin_expect(e->_visibility != nil || e->_visibilityAccumulate, 0)) {
+        e->_visibility = nil;
+        e->_visibilityAccumulate = false;
+    }
     e->_drew = false;
-    e->_tessFactors = nil;
-    e->_tessFactorOffset = e->_tessFactorStride = 0;
-    e->_tessScale = 0;
-    e->_tessScaleSet = NO;
+    if (__builtin_expect(e->_tessFactors != nil || e->_tessScaleSet, 0)) {
+        e->_tessFactors = nil;
+        e->_tessFactorOffset = e->_tessFactorStride = 0;
+        e->_tessScale = 0;
+        e->_tessScaleSet = NO;
+    }
 }
 
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(__unsafe_unretained MTLRenderPassDescriptor *)d
@@ -105,7 +112,7 @@ static void resetRenderEncoder(__unsafe_unretained SwitchMetalRenderEncoder *e)
         }
     }
     if (!e) {
-        e = (__bridge_transfer SwitchMetalRenderEncoder *)gm20bPoolNew([SwitchMetalRenderEncoder class]);
+        e = (__bridge_transfer SwitchMetalRenderEncoder *)gm20bPoolNew(gSwitchMetalRenderEncoderClass);
         if (!_commandLog)
             _recycledRenderEncoder = e;
     }
@@ -367,14 +374,14 @@ static void resetRenderEncoder(__unsafe_unretained SwitchMetalRenderEncoder *e)
         }
     }
     if (!e) {
-        e = (__bridge_transfer SwitchMetalComputeEncoder *)gm20bPoolNew([SwitchMetalComputeEncoder class]);
+        e = (__bridge_transfer SwitchMetalComputeEncoder *)gm20bPoolNew(gSwitchMetalComputeEncoderClass);
         if (!_commandLog)
             _recycledComputeEncoder = e;
     }
     e->_type = type;
     beginEncoder(self, e);
     if (__builtin_expect(!_commandLog, 1)) {
-        _predicates.computeEncoder(type);
+        _predicates.computeEncoder(uint32_t(type));
         _plan.recordComputeBegin(uint32_t(type));
     } else {
         Cmd m = cmd(OpCompute);

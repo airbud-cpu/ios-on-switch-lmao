@@ -145,6 +145,7 @@ struct Pipeline {
     bool viewportIndex = false;     // its vertex program writes ViewportIndex (SPH OMAP, viewports.h)
     bool writesLayer = false;       // its last stage before the rasterizer writes Layer: SET_RT_LAYER takes it
     uint32_t colorFormats[8] = {};  // MTLPixelFormat of each color attachment the state was made for (0: none)
+    uint32_t singleColorFormat = 0;  // nonzero iff colorFormats[0] is the only color format, 1x sample, and !turnRefused
     // its vertex function is Core Animation's fixed_vert_l?h_spc (bounds.h), and attribute 0 (the position) as its key
     // gives it: floats from the stream's vertex start (0: no float position)
     bool caTransform = false;

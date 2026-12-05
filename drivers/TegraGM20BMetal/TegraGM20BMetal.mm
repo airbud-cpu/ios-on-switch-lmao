@@ -77,6 +77,9 @@ Class gSwitchMetalPipelineClass;
 Class gSwitchMetalDepthStencilClass;
 Class gSwitchMetalHeapClass;
 Class gSwitchMetalComputeStateClass;
+Class gSwitchMetalCommandBufferClass;
+Class gSwitchMetalRenderEncoderClass;
+Class gSwitchMetalComputeEncoderClass;
 
 namespace {
 
@@ -122,6 +125,9 @@ void gm20bReleaseStampSlot(uint32_t slot)
     gSwitchMetalDepthStencilClass = [SwitchMetalDepthStencil class];
     gSwitchMetalHeapClass = [SwitchMetalHeap class];
     gSwitchMetalComputeStateClass = objc_getClass("SwitchMetalComputeState");
+    gSwitchMetalCommandBufferClass = [SwitchMetalCommandBuffer class];
+    gSwitchMetalRenderEncoderClass = [SwitchMetalRenderEncoder class];
+    gSwitchMetalComputeEncoderClass = [SwitchMetalComputeEncoder class];
 }
 
 - (void)dealloc

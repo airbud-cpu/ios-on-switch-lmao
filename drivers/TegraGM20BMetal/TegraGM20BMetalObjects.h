@@ -94,6 +94,9 @@ extern Class gSwitchMetalPipelineClass;
 extern Class gSwitchMetalDepthStencilClass;
 extern Class gSwitchMetalHeapClass;
 extern Class gSwitchMetalComputeStateClass;
+extern Class gSwitchMetalCommandBufferClass;
+extern Class gSwitchMetalRenderEncoderClass;
+extern Class gSwitchMetalComputeEncoderClass;
 
 uint32_t gm20bAssignStampSlot(__unsafe_unretained SwitchMetalObject *object);
 void gm20bReleaseStampSlot(uint32_t slot);
@@ -323,6 +326,8 @@ enum class SwitchMetalShareable : uint8_t {
     MTLPurgeableState _purgeable;
     uint8_t _pred;                      // why the driver does not keep it (SwitchMetalPred; 0: it does)
     std::atomic<uint8_t> _bindSpecial;  // 0: unknown, 1: plain bind fast path, 2: special
+    std::atomic<uint8_t> _passSimple;   // 0: unknown, 1: plain 1-sample 2D renderable target, 2: special
+    std::atomic<uint8_t> _admitSimple;  // 0: unknown, 1: direct compute-admittable texture, 2: special
     SwitchMetalHeap *_heap;
     uint64_t _heapBytes;  // as SwitchMetalBuffer's
     bool _aliasable;
@@ -371,6 +376,7 @@ struct SwitchMetalClampedSampler {
 @public
     gm20b::Sampler _raw;
     MTLSamplerDescriptor *_descriptor;
+    bool _plainSampler;  // !_raw.desc.border && !_raw.desc.cubic
     std::atomic<bool> _idNamed;
     gm20b::Sampler _normalized;  // a pixel-coordinate sampler's twin of normalized coordinates, what a heap holds of it
     os_unfair_lock _clampedLock;
@@ -794,16 +800,17 @@ private:
     std::vector<uint32_t> _ownerStamps;
     uint32_t _ownerEpoch;
     gm20b::PointerMap<bool> _ownerKeys;  // fallback for non-stamped objects, retained until completion
-    NSMutableArray *_scheduledHandlers, *_completedHandlers;
+    std::vector<MTLCommandBufferHandler> _scheduledHandlers, _completedHandlers;
     std::atomic<bool>
         _handlersQueued;  // scheduled handlers went to its queue's _handlerExec: its completed ones go behind them
     SwitchMetalCommandBuffer
         *_before;  // enqueued before it on its queue, until its own completed handlers were handed on
     std::vector<SwitchMetalSubCommand>
-        *_commandLog;           // a sub-encoder's command buffer's log of what it records (null: none)
-    NSArray *_doneHandlers;     // its completed handlers, from finish() until they ran
-    bool _doneBehindScheduled;  // they run behind its scheduled handlers on the queue's handler queue
+        *_commandLog;                                    // a sub-encoder's command buffer's log of what it records (null: none)
+    std::vector<MTLCommandBufferHandler> _doneHandlers;  // its completed handlers, from finish() until they ran
+    bool _doneBehindScheduled;                           // they run behind its scheduled handlers on the queue's handler queue
     bool _emptyPendingCompletion;
+    bool _hasImportedResource;  // retained at least one IOSurface-backed or imported texture/buffer
     std::vector<SwitchMetalDeferredPresent> _deferredPresents, _donePresents, _scheduledPresents;
     std::atomic<bool> _hasDeferredPresents, _hasScheduledPresents;
     bool _latePresent;
@@ -1045,6 +1052,7 @@ uint64_t nextTraceId();
     uint8_t _turn;         // its turned attachments' rotation (rotation.h; 0: none)
     uint32_t _passAt;      // its pass's SwitchMetalPass (the command buffer's _passes)
     gm20b::DepthStencilDesc _ds;
+    bool _dsSet;
     bool _hasForms;                                 // non-default variant state was prepared on this encoder
     uint8_t _shadowMode;                            // 0: no pipeline yet, 1: plain, 2: caTransform
     uint8_t _caVertexSlot;                          // cached vertexSlot when _shadowMode == 2 (255: none)
@@ -1145,7 +1153,7 @@ void gm20bRecordDraw(__unsafe_unretained SwitchMetalCommandBuffer *cb, uint8_t p
 void gm20bRecordDrawIndexed(__unsafe_unretained SwitchMetalCommandBuffer *cb, uint8_t primitive, uint32_t count,
                             uint8_t indexType, void *indices, uint64_t indexOffset, uint32_t instances,
                             int32_t baseVertex, uint32_t baseInstance, const gm20b::Pipeline *native,
-                            bool hasResources = true, bool hasBuffers = true);
+                            bool hasResources = true, bool hasBuffers = true, uint32_t indexSlot = 0);
 void gm20bBeginKeptRender(__unsafe_unretained SwitchMetalCommandBuffer *cb, uint32_t passAt);
 void gm20bEndEncoder(__unsafe_unretained SwitchMetalCommandBuffer *cb);
 

@@ -204,18 +204,23 @@ static inline void bindBuffer(__unsafe_unretained SwitchMetalRenderEncoder *e, i
 {
     SWITCH_API(ApiBind);
     __unsafe_unretained SwitchMetalBuffer *x = gm20bAsBuffer(b);
-    if (b && !x)
-        return gm20bCallInvalid(e->_cb, PredCallBufForeign, uint64_t(stage) << 8 | index, b.length,
+    __unsafe_unretained SwitchMetalCommandBuffer *cb = e->_cb;
+    if (__builtin_expect(b && !x, 0))
+        return gm20bCallInvalid(cb, PredCallBufForeign, uint64_t(stage) << 8 | index, b.length,
                                 "a buffer not made by this device");
-    if (stage >= 1 && stage <= 2 && index < 31) {
+    if (__builtin_expect((stage == 1 || stage == 2) && index < 31, 1)) {
         if (b)
             e->_bufBound[stage - 1] |= 1u << index;
         else
             e->_bufBound[stage - 1] &= ~(1u << index);
-        e->_eligibility++;
-        e->_drawReady = false;
+        if (__builtin_expect(!cb->_commandLog, 1)) {
+            if (x)
+                gm20bRetainObject(cb, x);
+            cb->_plan.bindBuffer(uint32_t(stage - 1), uint32_t(index), (__bridge void *)b, offset);
+            return;
+        }
     }
-    setBinding(e->_cb, OpBuffer, stage, index, b, offset);
+    setBinding(cb, OpBuffer, stage, index, b, offset);
 }
 
 - (void)setVertexBuffer:(__unsafe_unretained id<MTLBuffer>)b offset:(NSUInteger)offset atIndex:(NSUInteger)index
@@ -232,11 +237,12 @@ static inline void bindBufferOffset(__unsafe_unretained SwitchMetalRenderEncoder
                                     NSUInteger index)
 {
     SWITCH_API(ApiBind);
-    if (stage >= 1 && stage <= 2 && index < 31 && (e->_bufBound[stage - 1] & (1u << index))) {
-        e->_eligibility++;
-        e->_drawReady = false;
+    __unsafe_unretained SwitchMetalCommandBuffer *cb = e->_cb;
+    if (__builtin_expect(!cb->_commandLog && (stage == 1 || stage == 2) && index < 31, 1)) {
+        cb->_plan.bindBufferOffset(uint32_t(stage - 1), uint32_t(index), offset);
+        return;
     }
-    setBinding(e->_cb, OpBufferOffset, stage, index, nil, offset);
+    setBinding(cb, OpBufferOffset, stage, index, nil, offset);
 }
 
 - (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
@@ -385,11 +391,34 @@ bool gm20bBindTexture(__unsafe_unretained SwitchMetalRenderEncoder *e, int stage
 {
     const bool textureChanged = gm20bBindTexture(self, 2, t, ti);
     bool samplerChanged = false;
-    if (__builtin_expect(!_ended && si < 16 && s != nil &&
-                             (__bridge void *)s == (__bridge void *)_cb->_renderSlots.samp[1][si] &&
-                             (_sampRecorded[1] & (1u << si)) != 0,
-                         1)) {
-        SWITCH_API(ApiBind);
+    __unsafe_unretained SwitchMetalCommandBuffer *cb = _cb;
+    const uint16_t bit = uint16_t(si < 16 ? 1u << si : 0);
+    if (__builtin_expect(!_ended && bit != 0 && s != nil, 1)) {
+        SwitchMetalRenderSlots &slots = cb->_renderSlots;
+        if (__builtin_expect((__bridge void *)s == (__bridge void *)slots.samp[1][si] && (_sampRecorded[1] & bit) != 0,
+                             1)) {
+            SWITCH_API(ApiBind);
+        } else if (__builtin_expect(!cb->_commandLog && !(_cubicMask[0] | _cubicMask[1]) && !_hasForms, 1)) {
+            __unsafe_unretained SwitchMetalSampler *r = gm20bAsSampler(s);
+            if (__builtin_expect(r != nil && r->_plainSampler, 1)) {
+                SWITCH_API(ApiBind);
+                const uint64_t epoch = cb->_plan.stateEpoch();
+                if (_sampEpoch != epoch) {
+                    _sampEpoch = epoch;
+                    _sampRecorded[0] = _sampRecorded[1] = 0;
+                }
+                slots.samp[1][si] = r;
+                slots.sampTouched[1] |= bit;
+                slots.touchedAny = 1;
+                _sampRecorded[1] |= bit;
+                gm20bRetainObject(cb, r);
+                cb->_plan.bindSampler(1u, uint32_t(si), (__bridge void *)s);
+            } else {
+                samplerChanged = gm20bBindSampler(self, 2, s, si);
+            }
+        } else {
+            samplerChanged = gm20bBindSampler(self, 2, s, si);
+        }
     } else {
         samplerChanged = gm20bBindSampler(self, 2, s, si);
     }

@@ -106,10 +106,15 @@ public:
     {
         if (!dirty_)
             return;
-        current_ = {};
+        resetValue(current_);
         ++generation_;
         pending_ = ~0u;
         dirty_ = false;
+    }
+
+    static void resetValue(T &value)
+    {
+        value = {};
     }
 
     void clear()
@@ -230,6 +235,18 @@ struct RasterState {
     // the vertex amplification count, then its view mappings' viewport and render target offsets
     std::array<uint32_t, 17> amplification{1};
 };
+
+template <> inline void StateSnapshots<RasterState>::resetValue(RasterState &value)
+{
+    if (__builtin_expect(value.set == RasterState::Pipeline, 1)) {
+        value.set = 0;
+        value.pipeline = nullptr;
+        value.nativePipeline = nullptr;
+        value.nativeVariant = nullptr;
+        return;
+    }
+    value = {};
+}
 
 static_assert(
     [] {

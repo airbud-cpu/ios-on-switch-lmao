@@ -577,6 +577,8 @@ static void markQueueScheduled(SwitchMetalCommandBuffer *cb)
 static void earlyWrittenSurfaces(SwitchMetalCommandBuffer *cb, std::vector<uint64_t> &handles)
 {
     handles.clear();
+    if (!cb->_hasImportedResource)
+        return;
     const SwitchMetalCommandPlan &plan = cb->_plan;
     plan.forEachOperationUseSlot(0, plan.size(), [&](void *object, uint8_t access, uint32_t slot) {
         if (access & gm20b::ResourceUse::Write)

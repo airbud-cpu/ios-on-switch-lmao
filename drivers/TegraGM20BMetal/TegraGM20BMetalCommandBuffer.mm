@@ -47,13 +47,15 @@ static std::vector<std::function<bool()>> copyCompileWaits(SwitchMetalCommandBuf
     return cb->_compileWaits;
 }
 
-NSArray *gm20bTakeHandlers(SwitchMetalCommandBuffer *cb, NSMutableArray *__strong &list, std::atomic<bool> &added)
+std::vector<MTLCommandBufferHandler> gm20bTakeHandlers(SwitchMetalCommandBuffer *cb,
+                                                       std::vector<MTLCommandBufferHandler> &list,
+                                                       std::atomic<bool> &added)
 {
-    if (!added.load())
-        return nil;
+    if (!added.load(std::memory_order_acquire))
+        return {};
     std::lock_guard<gm20b::UnfairMutex> l(cb->_lock);
-    NSArray *taken = list;
-    list = nil;
+    std::vector<MTLCommandBufferHandler> taken;
+    taken.swap(list);
     return taken;
 }
 
@@ -136,7 +138,7 @@ static void commandBufferDropped(void *object)
 // there too.
 void gm20bPoolCommandBuffers()
 {
-    if (!gm20bPoolInstances([SwitchMetalCommandBuffer class], commandBufferDropped))
+    if (!gm20bPoolInstances([SwitchMetalCommandBuffer class], commandBufferDropped, true))
         os_log_error(gm20bLog(), "SwitchMetal: command buffers are not pooled");
 }
 
@@ -167,9 +169,14 @@ void gm20bPoolCommandBuffers()
         __unsafe_unretained SwitchMetalTexture *root = texture->_levelsOwner ?: texture;
         facts.surfaceWrites = root->_surfaceWrites;
         facts.cpuBuffer = (__bridge void *)root->_buffer;
-    } else if (gm20bAsBuffer(object)) {
+        if (root->_surface || root->_raw.import || root->_raw.luma || root->_raw.texelRows ||
+            (root->_buffer && root->_buffer->_raw.import))
+            _hasImportedResource = true;
+    } else if (__unsafe_unretained SwitchMetalBuffer *buffer = gm20bAsBuffer(object)) {
         facts.kind = SwitchMetalResourceKind::Buffer;
         facts.cpuBuffer = (__bridge void *)object;
+        if (buffer->_raw.import)
+            _hasImportedResource = true;
     } else if (gm20bAsSampler(object))
         facts.kind = SwitchMetalResourceKind::Sampler;
     else if (gm20bAsHeap(object))
@@ -195,6 +202,9 @@ void gm20bRetainTextureSlow(__unsafe_unretained SwitchMetalCommandBuffer *cb,
     __unsafe_unretained SwitchMetalTexture *root = texture->_levelsOwner ?: texture;
     facts.surfaceWrites = root->_surfaceWrites;
     facts.cpuBuffer = (__bridge void *)root->_buffer;
+    if (root->_surface || root->_raw.import || root->_raw.luma || root->_raw.texelRows ||
+        (root->_buffer && root->_buffer->_raw.import))
+        cb->_hasImportedResource = true;
     cb->_plan.registerResource((__bridge void *)texture, facts, slot);
 }
 
@@ -277,7 +287,7 @@ static void emitDrawBindingUses(const SwitchMetalCommandPlan &plan, const gm20b:
 }
 
 static void resolveDrawUses(__unsafe_unretained SwitchMetalCommandBuffer *cb, const gm20b::Pipeline *native,
-                            bool captures, bool hasBuffers = true, bool hasResources = true)
+                            bool captures, bool hasBuffers = true, bool hasResources = true, uint32_t indexSlot = 0)
 {
     auto &plan = cb->_plan;
     const uint32_t index = plan.ownDraw(plan.size() - 1).state;
@@ -289,10 +299,13 @@ static void resolveDrawUses(__unsafe_unretained SwitchMetalCommandBuffer *cb, co
     if (!native || !native->rec)
         return;
     if (plan.inRenderEncoder()) {
-        plan.resolveRenderDrawUses(index, [&](auto add) {
-            if (hasResources)
-                emitDrawBindingUses(plan, native, hasBuffers, add);
-        });
+        plan.resolveRenderDrawUses(
+            index,
+            [&](auto add) {
+                if (hasResources)
+                    emitDrawBindingUses(plan, native, hasBuffers, add);
+            },
+            indexSlot);
         return;
     }
     plan.resolveRenderUses(index, native, [&](std::vector<gm20b::ResourceUse> &bound) {
@@ -354,7 +367,7 @@ void gm20bRecordDraw(__unsafe_unretained SwitchMetalCommandBuffer *cb, uint8_t p
 void gm20bRecordDrawIndexed(__unsafe_unretained SwitchMetalCommandBuffer *cb, uint8_t primitive, uint32_t count,
                             uint8_t indexType, void *indices, uint64_t indexOffset, uint32_t instances,
                             int32_t baseVertex, uint32_t baseInstance, const gm20b::Pipeline *native, bool hasResources,
-                            bool hasBuffers)
+                            bool hasBuffers, uint32_t indexSlot)
 {
     if (!cb->_encOpen)
         cb->_directIneligible = true;
@@ -362,7 +375,7 @@ void gm20bRecordDrawIndexed(__unsafe_unretained SwitchMetalCommandBuffer *cb, ui
     const bool resolves = captures && native && native->rec;
     cb->_plan.recordDrawIndexed(primitive, count, indexType, indices, indexOffset, instances, baseVertex, baseInstance,
                                 resolves);
-    resolveDrawUses(cb, native, captures, hasBuffers, hasResources);
+    resolveDrawUses(cb, native, captures, hasBuffers, hasResources, indexSlot);
 }
 
 void gm20bBeginKeptRender(__unsafe_unretained SwitchMetalCommandBuffer *cb, uint32_t passAt)
@@ -370,9 +383,20 @@ void gm20bBeginKeptRender(__unsafe_unretained SwitchMetalCommandBuffer *cb, uint
     cb->_predicates.otherWork();
     cb->_plan.recordRenderBegin(nullptr, passAt);
     cb->_recordedPass = passAt;
+    const SwitchMetalPass &facts = cb->_passes.own(passAt);
+    if (__builtin_expect(facts.colorMask == 1u && !facts.color[0].resolve && !facts.depth && !facts.zeta[1].texture &&
+                             !facts.depthResolve && !facts.stencilResolve,
+                         1)) {
+        const SwitchMetalPass::Color &a = facts.color[0];
+        __unsafe_unretained SwitchMetalTexture *tex = (SwitchMetalTexture *)a.texture;
+        cb->_plan.stampSingleRenderPassUse(
+            cb->_plan.size() - 1, (__bridge void *)a.texture,
+            uint8_t(gm20b::ResourceUse::Write | (a.load == MTLLoadActionLoad ? gm20b::ResourceUse::Read : 0)),
+            tex->_stampSlot.load(std::memory_order_relaxed));
+        return;
+    }
     gm20b::ResourceUse uses[20];
     size_t count = 0;
-    const SwitchMetalPass &facts = cb->_passes.own(passAt);
     for (uint8_t mask = facts.colorMask; mask; mask &= uint8_t(mask - 1)) {
         const SwitchMetalPass::Color &a = facts.color[__builtin_ctz(mask)];
         uses[count++] = {
@@ -624,9 +648,7 @@ void gm20bEndEncoder(__unsafe_unretained SwitchMetalCommandBuffer *cb)
     if (!block)
         return;
     if (!_committed.load(std::memory_order_relaxed)) {
-        if (!_scheduledHandlers)
-            _scheduledHandlers = [NSMutableArray array];
-        [_scheduledHandlers addObject:[block copy]];
+        _scheduledHandlers.push_back([block copy]);
         _hasScheduledHandlers.store(true, std::memory_order_relaxed);
         return;
     }
@@ -636,9 +658,7 @@ void gm20bEndEncoder(__unsafe_unretained SwitchMetalCommandBuffer *cb)
         // once scheduled() took the handlers, one added is run behind them (was: until they ran, it joined a list no one read
         // again, and a presentDrawable added then never presented)
         if (!_scheduledSent) {
-            if (!_scheduledHandlers)
-                _scheduledHandlers = [NSMutableArray array];
-            [_scheduledHandlers addObject:[block copy]];
+            _scheduledHandlers.push_back([block copy]);
         } else {
             _handlersQueued = true;
             MTLCommandBufferHandler copy = [block copy];
@@ -656,9 +676,7 @@ void gm20bEndEncoder(__unsafe_unretained SwitchMetalCommandBuffer *cb)
     if (!block)
         return;
     if (!_committed.load(std::memory_order_relaxed)) {
-        if (!_completedHandlers)
-            _completedHandlers = [NSMutableArray array];
-        [_completedHandlers addObject:[block copy]];
+        _completedHandlers.push_back([block copy]);
         _hasCompletedHandlers.store(true, std::memory_order_relaxed);
         return;
     }
@@ -667,11 +685,8 @@ void gm20bEndEncoder(__unsafe_unretained SwitchMetalCommandBuffer *cb)
     {
         std::lock_guard<gm20b::UnfairMutex> l(_lock);
         now = _completedSent;  // as addScheduledHandler: once finish() took the handlers
-        if (!now) {
-            if (!_completedHandlers)
-                _completedHandlers = [NSMutableArray array];
-            [_completedHandlers addObject:[block copy]];
-        }
+        if (!now)
+            _completedHandlers.push_back([block copy]);
     }
     if (now)
         block((id<MTLCommandBuffer>)self);
@@ -1029,7 +1044,8 @@ static void presentDrawableWithKind(SwitchMetalCommandBuffer *cb, id<MTLDrawable
 - (id<MTLCommandBuffer>)commandBuffer
 {
     SWITCH_API(ApiObject);
-    SwitchMetalCommandBuffer *b = [SwitchMetalCommandBuffer new];
+    SwitchMetalCommandBuffer *b =
+        (__bridge_transfer SwitchMetalCommandBuffer *)gm20bPoolNew(gSwitchMetalCommandBufferClass);
     b->_device = _device;
     b->_queue = self;
     b->_status.store(MTLCommandBufferStatusNotEnqueued, std::memory_order_relaxed);

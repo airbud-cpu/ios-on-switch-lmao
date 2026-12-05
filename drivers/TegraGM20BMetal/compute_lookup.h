@@ -3,6 +3,7 @@
 #include "lock.h"
 #include <algorithm>
 #include <array>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -444,16 +445,20 @@ public:
 
     template <typename Start>
     std::shared_ptr<Set> requestSingle(const ComputeSpecialization &base, const std::array<uint32_t, 3> &threads,
-                                       uint8_t regionMode, Start &&start)
+                                       uint8_t regionMode, Start &&start,
+                                       const ComputeSpecialization **keyOut = nullptr)
     {
         const uint64_t h = base.hashWith(threads, regionMode);
         std::shared_ptr<Job> job;
         std::shared_ptr<Set> set;
-        ComputeSpecialization key;
+        const ComputeSpecialization *entryKey = nullptr;
         {
             std::lock_guard<gm20b::UnfairMutex> hold(lock_);
             for (size_t i = 0; i < hashes_.size(); ++i) {
                 if (hashes_[i] == h && entries_[i].key.equalsWith(base, threads, regionMode)) {
+                    entryKey = &entries_[i].key;
+                    if (keyOut)
+                        *keyOut = entryKey;
                     if (!entries_[i].job->retryable()) {
                         if (!entries_[i].singleSet) {
                             auto made = std::make_shared<Set>();
@@ -463,7 +468,6 @@ public:
                         }
                         return entries_[i].singleSet;
                     }
-                    key = entries_[i].key;
                     job = std::make_shared<Job>();
                     set = std::make_shared<Set>();
                     set->count = 1;
@@ -473,7 +477,7 @@ public:
                     goto launch_single;
                 }
             }
-            key = base;
+            ComputeSpecialization key = base;
             key.threads = threads;
             key.regionMode = regionMode;
             job = std::make_shared<Job>();
@@ -481,7 +485,10 @@ public:
             set->count = 1;
             set->jobs[0] = job;
             hashes_.push_back(h);
-            entries_.push_back({key, job, set});
+            entries_.push_back({std::move(key), job, set});
+            entryKey = &entries_.back().key;
+            if (keyOut)
+                *keyOut = entryKey;
         }
 
     launch_single:
@@ -497,7 +504,7 @@ public:
             }
         } launch{job};
 
-        start(key, job);
+        start(*entryKey, job);
         launch.started = true;
         return set;
     }
@@ -511,7 +518,7 @@ private:
 
     gm20b::UnfairMutex lock_;
     std::vector<uint64_t> hashes_;
-    std::vector<Entry> entries_;
+    std::deque<Entry> entries_;
 };
 
 }  // namespace gm20b

@@ -88,6 +88,7 @@
                              double(d.lodMaxClamp), (int)d.normalizedCoordinates);
         return nil;
     }
+    r->_plainSampler = !r->_raw.desc.border && !r->_raw.desc.cubic;
     return (id<MTLSamplerState>)r;
 }
 

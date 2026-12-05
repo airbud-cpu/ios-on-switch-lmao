@@ -17,6 +17,8 @@ struct SwitchMetalRecording {
     uint32_t ownerEpoch = 1;
     gm20b::PointerMap<bool> ownerKeys;
     SwitchMetalRenderSlots renderSlots;
+    std::vector<MTLCommandBufferHandler> scheduledHandlers;
+    std::vector<MTLCommandBufferHandler> completedHandlers;
     size_t kept = 0;
 };
 
@@ -50,6 +52,8 @@ static void swapRecording(SwitchMetalCommandBuffer *b, SwitchMetalRecording &r)
     std::swap(b->_ownerEpoch, r.ownerEpoch);
     b->_ownerKeys.swap(r.ownerKeys);
     b->_renderSlots.swapClean(r.renderSlots);
+    b->_scheduledHandlers.swap(r.scheduledHandlers);
+    b->_completedHandlers.swap(r.completedHandlers);
 }
 
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
@@ -360,6 +364,8 @@ void gm20bRecordingDone(SwitchMetalCommandBuffer *b)
         r->ownerEpoch = 1;
     }
     r->ownerKeys.clear();
+    r->scheduledHandlers.clear();
+    r->completedHandlers.clear();
     coalesceBytes(r->bytes);
     gRecordings.keep(node);
 }

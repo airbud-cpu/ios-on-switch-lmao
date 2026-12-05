@@ -31,6 +31,16 @@ static bool heldInPlanes(SwitchMetalTexture *t)
     std::shared_ptr<SwitchMetalKernelSet> _kernel;
     SwitchMetalKernelSet *_kernelRaw;
     SwitchMetalKernelSet *_lastCbKernel;
+    struct RecentKernel {
+        __unsafe_unretained SwitchMetalComputeState *state = nil;
+        uint64_t hash = 0;
+        const gm20b::ComputeSpecialization *key = nullptr;
+        SwitchMetalKernelSet *raw = nullptr;
+        std::shared_ptr<SwitchMetalKernelSet> set;
+    };
+    std::array<RecentKernel, 8> _recentKernels;
+    uint8_t _recentKernelCount;
+    uint8_t _recentKernelNext;
     gm20b::ComputeDispatch _shape;
     bool _kernelCurrent;
     bool _kernelReady;
@@ -519,8 +529,41 @@ static void dispatchKernel(__unsafe_unretained SwitchMetalComputeEncoder *e, MTL
                     });
                 };
                 if (__builtin_expect(dispatch.count == 1, 1)) {
-                    e->_kernel = state->_kernels.requestSingle(e->_specialization, dispatch.regions[0].local,
-                                                               regionMode, launchKernel);
+                    const uint64_t h = e->_specialization.hashWith(dispatch.regions[0].local, regionMode);
+                    SwitchMetalKernelSet *cached = nullptr;
+                    for (uint8_t i = 0; i < e->_recentKernelCount; ++i) {
+                        const auto &rc = e->_recentKernels[i];
+                        if (rc.state == state && rc.hash == h &&
+                            rc.key->equalsWith(e->_specialization, dispatch.regions[0].local, regionMode)) {
+                            cached = rc.raw;
+                            break;
+                        }
+                    }
+                    if (__builtin_expect(cached != nullptr, 1)) {
+                        e->_kernelRaw = cached;
+                        e->_lastCbKernel = cached;
+                        e->_shape = dispatch;
+                        e->_kernelCurrent = true;
+                        e->_kernelReady = true;
+                        kernelPtr = cached;
+                        ready = true;
+                    } else {
+                        const gm20b::ComputeSpecialization *keyPtr = nullptr;
+                        e->_kernel = state->_kernels.requestSingle(e->_specialization, dispatch.regions[0].local,
+                                                                   regionMode, launchKernel, &keyPtr);
+                        e->_kernelRaw = e->_kernel.get();
+                        e->_shape = dispatch;
+                        e->_kernelCurrent = true;
+                        if (keyPtr && e->_kernelRaw &&
+                            e->_kernelRaw->state() == SwitchMetalKernelSet::State::Ready) {
+                            trackComputeJob(cb, e->_kernel);
+                            e->_lastCbKernel = e->_kernelRaw;
+                            const uint8_t slot = e->_recentKernelCount < e->_recentKernels.size()
+                                                     ? e->_recentKernelCount++
+                                                     : (e->_recentKernelNext++ & 7u);
+                            e->_recentKernels[slot] = {state, h, keyPtr, e->_kernelRaw, e->_kernel};
+                        }
+                    }
                 } else {
                     e->_kernel = std::make_shared<SwitchMetalKernelSet>();
                     e->_kernel->count = dispatch.count;
@@ -532,23 +575,25 @@ static void dispatchKernel(__unsafe_unretained SwitchMetalComputeEncoder *e, MTL
                             launchKernel(specialization, pendingJob);
                         });
                     }
+                    e->_kernelRaw = e->_kernel.get();
+                    e->_shape = dispatch;
+                    e->_kernelCurrent = true;
                 }
-                e->_kernelRaw = e->_kernel.get();
-                e->_shape = dispatch;
-                e->_kernelCurrent = true;
             }
-            kernelPtr = e->_kernelRaw;
-            const auto kernelState = kernelPtr ? kernelPtr->state() : SwitchMetalKernelSet::State::Refused;
-            // a kernel no compiler made fails its command buffer at submission (computeReadiness), as one still being
-            // made waits; one the compiler refused fails it as Metal's does a pipeline it could not compile
-            pending = kernelState == SwitchMetalKernelSet::State::Pending ||
-                      kernelState == SwitchMetalKernelSet::State::Failed;
-            ready = kernelState == SwitchMetalKernelSet::State::Ready;
-            e->_kernelReady = ready;
-            if (!ready && !pending) {
-                hit(cb, PredComputeKernel, groups[0]);
-                failCommandBuffer(cb, @"a compute kernel the shader compiler refused", MTLCommandBufferErrorInternal,
-                                  PredComputeKernel);
+            if (!ready) {
+                kernelPtr = e->_kernelRaw;
+                const auto kernelState = kernelPtr ? kernelPtr->state() : SwitchMetalKernelSet::State::Refused;
+                // a kernel no compiler made fails its command buffer at submission (computeReadiness), as one still being
+                // made waits; one the compiler refused fails it as Metal's does a pipeline it could not compile
+                pending = kernelState == SwitchMetalKernelSet::State::Pending ||
+                          kernelState == SwitchMetalKernelSet::State::Failed;
+                ready = kernelState == SwitchMetalKernelSet::State::Ready;
+                e->_kernelReady = ready;
+                if (!ready && !pending) {
+                    hit(cb, PredComputeKernel, groups[0]);
+                    failCommandBuffer(cb, @"a compute kernel the shader compiler refused",
+                                      MTLCommandBufferErrorInternal, PredComputeKernel);
+                }
             }
         }
     }

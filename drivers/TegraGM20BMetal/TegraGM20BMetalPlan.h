@@ -30,6 +30,9 @@ struct SwitchMetalPlanBegin {
     uint32_t range = gm20b::kNoSnapshot;  // its own prepared range (SwitchMetalCommandPlan::rangeIndex_), once it ended
     uint32_t unfinalDraws = 0;
     uint32_t singleUseSpan = 0;
+    uint32_t usesBegin = 0, usesCount = 0;
+    bool usesContiguous = false;
+    bool hasUpgradedUse = false;
     bool multiUseSpan = false;
     bool hasWaitFence = false;
     bool hasNonDraw = false;
@@ -193,6 +196,7 @@ class SwitchMetalCommandPlan {
     uint8_t currentScissorMode_ = 0;
     Op encoder_ = OpEnd;
     SwitchMetalPlanError recordingError_ = SwitchMetalPlanError::None;
+    bool hasOutsideEncoder_ = false;
     size_t encoderBegin_ = 0;
     uint32_t encoderBeginPayload_ = 0;
 
@@ -443,6 +447,62 @@ public:
         ++eligibilityGeneration_;
     }
 
+    void bindBuffer(uint32_t stage, uint32_t slot, void *object, uint64_t offset)
+    {
+        if (stage >= 2 || slot >= 31)
+            return;
+        bool resourcesChanged = false;
+        const bool changed = buffers[stage].update(slot, [&](auto &bindings) {
+            gm20b::BufferBinding value;
+            value.source = gm20b::BufferBinding::Source::Buffer;
+            value.object = object;
+            value.offset = offset;
+            value.length = 0;
+            value.stride = gm20b::kStaticStride;
+            void *prev =
+                bindings[slot].source == gm20b::BufferBinding::Source::Buffer ? bindings[slot].object : nullptr;
+            resourcesChanged = prev != object;
+            return gm20b::assignState(bindings[slot], value);
+        });
+        if (changed) {
+            const uint16_t bit = stage == 0 ? kTabBuf0 : kTabBuf1;
+            touchedTables_ |= bit;
+            renderDirty_ |= uint8_t(bit);
+            if (resourcesChanged)
+                ++resourceRevision_[0];
+            ++renderGeneration_;
+            ++eligibilityGeneration_;
+        }
+    }
+
+    void bindBufferOffset(uint32_t stage, uint32_t slot, uint64_t offset)
+    {
+        if (stage >= 2 || slot >= 31)
+            return;
+        const bool changed = buffers[stage].update(slot, [&](auto &bindings) {
+            auto &cur = bindings[slot];
+            if (cur.source == gm20b::BufferBinding::Source::Buffer ||
+                cur.source == gm20b::BufferBinding::Source::Offset) {
+                bool diff = gm20b::assignState(cur.offset, offset);
+                diff |= gm20b::assignState(cur.stride, gm20b::kStaticStride);
+                return diff;
+            }
+            cur.source = gm20b::BufferBinding::Source::Offset;
+            cur.object = nullptr;
+            cur.offset = offset;
+            cur.length = 0;
+            cur.stride = gm20b::kStaticStride;
+            return true;
+        });
+        if (changed) {
+            const uint16_t bit = stage == 0 ? kTabBuf0 : kTabBuf1;
+            touchedTables_ |= bit;
+            renderDirty_ |= uint8_t(bit);
+            ++renderGeneration_;
+            ++eligibilityGeneration_;
+        }
+    }
+
     void bindPipeline(void *pipeline, void *nativePipeline)
     {
         const bool changed = raster.update([&](gm20b::RasterState &state) {
@@ -501,6 +561,8 @@ public:
     {
         if (encoder_ != OpEnd)
             begins_.own(encoderBeginPayload_).end = size() + 1;
+        else
+            hasOutsideEncoder_ = true;
         encoder_ = OpEnd;
         operations_.push_back({OpEnd, 0, 0});
     }
@@ -745,11 +807,45 @@ public:
         operation.uses = span;
     }
 
+    template <typename Build> void setKernelUsesDirect(size_t at, const void *nativeKernel, Build build)
+    {
+        auto &operation = operations_.own(at);
+        const auto &state = kernelStates.own(dispatches_.own(operation.payload).state);
+        const ResourceKey key{state.resourceRevision, reinterpret_cast<uintptr_t>(nativeKernel)};
+        for (uint32_t i = 0, slot = recentKernelAt_; i < kRecentKernelUses;
+             ++i, slot = (slot + kRecentKernelUses - 1) % kRecentKernelUses) {
+            if (recentKernelKeys_[slot] == key) {
+                operation.uses = recentKernelUses_[slot];
+                return;
+            }
+        }
+        nextUseStampEpoch();
+        const uint32_t begin = static_cast<uint32_t>(uses_.size());
+        bool usedMap = false;
+        uint32_t unstamped = 0;
+        build([&](void *object, uint8_t access, uint32_t slot) {
+            appendDedupedUse({object, access, slot}, begin, usedMap, unstamped);
+        });
+        uint32_t span = 0;
+        if (uses_.size() > begin) {
+            if (useSpans_.empty())
+                useSpans_.push_back({});
+            span = static_cast<uint32_t>(useSpans_.size());
+            useSpans_.push_back({begin, static_cast<uint32_t>(uses_.size()) - begin});
+        }
+        recentKernelAt_ = (recentKernelAt_ + 1) % kRecentKernelUses;
+        recentKernelKeys_[recentKernelAt_] = key;
+        recentKernelUses_[recentKernelAt_] = span;
+        operation.uses = span;
+    }
+
     // O(1) encoder-scoped draw use stamping: skips resources already recorded in this render encoder with superset
     // access, emitting only new or upgraded entries directly into `uses_`.
-    template <typename Emit> void resolveRenderDrawUses(uint32_t state, Emit emit)
+    template <typename Emit> void resolveRenderDrawUses(uint32_t state, Emit emit, uint32_t indexSlot = 0)
     {
         const uint32_t begin = static_cast<uint32_t>(uses_.size());
+        bool allStamped = true;
+        bool upgraded = false;
         const auto add = [&](void *object, uint8_t access, uint32_t slot) {
             if (!object)
                 return;
@@ -763,9 +859,12 @@ public:
                     if ((stamp.access & access) == access)
                         return;
                     stamp.access |= access;
+                    upgraded = true;
                 } else {
                     stamp = {encoderUseEpoch_, access};
                 }
+            } else {
+                allStamped = false;
             }
             uses_.push_back({object, access, slot});
         };
@@ -779,15 +878,16 @@ public:
         emit(add);
         const SwitchMetalPlanDraw &last = draws_.own(operations_.back().payload);
         if (last.indices)
-            add(last.indices, gm20b::ResourceUse::Read, 0u);
+            add(last.indices, gm20b::ResourceUse::Read, indexSlot);
         if (last.arguments)
             add(last.arguments, gm20b::ResourceUse::Read, 0u);
+        const uint32_t added = static_cast<uint32_t>(uses_.size()) - begin;
         uint32_t span = 0;
-        if (uses_.size() > begin) {
+        if (added) {
             if (useSpans_.empty())
                 useSpans_.push_back({});
             span = static_cast<uint32_t>(useSpans_.size());
-            useSpans_.push_back({begin, static_cast<uint32_t>(uses_.size()) - begin});
+            useSpans_.push_back({begin, added});
         }
         auto &ref = renderStates.own(state);
         const bool wasUnfinal = !ref.usesFinal;
@@ -806,6 +906,48 @@ public:
                 enc.multiUseSpan = true;
             else
                 noteUseSpan(enc, span);
+            if (upgraded)
+                enc.hasUpgradedUse = true;
+            if (!allStamped) {
+                enc.usesContiguous = false;
+            } else if (added) {
+                if (enc.usesContiguous && begin == enc.usesBegin + enc.usesCount) {
+                    enc.usesCount += added;
+                } else if (!enc.usesContiguous && !enc.usesCount && !enc.singleUseSpan) {
+                    enc.usesBegin = begin;
+                    enc.usesCount = added;
+                    enc.usesContiguous = true;
+                } else if (enc.usesContiguous) {
+                    enc.usesContiguous = false;
+                }
+            }
+        }
+    }
+
+    void stampSingleRenderPassUse(size_t at, void *object, uint8_t access, uint32_t slot)
+    {
+        if (!object)
+            return;
+        if (!slot && slotOf_)
+            slot = slotOf_(object);
+        const uint32_t begin = static_cast<uint32_t>(uses_.size());
+        if (slot) {
+            if (slot >= encoderUseStamps_.size())
+                encoderUseStamps_.resize(size_t(slot) + 64u);
+            encoderUseStamps_[slot] = {encoderUseEpoch_, access};
+        }
+        uses_.push_back({object, access, slot});
+        if (useSpans_.empty())
+            useSpans_.push_back({});
+        const uint32_t span = static_cast<uint32_t>(useSpans_.size());
+        useSpans_.push_back({begin, 1u});
+        operations_.own(at).uses = span;
+        auto &enc = begins_.own(operations_.own(at).payload);
+        noteUseSpan(enc, span);
+        if (slot) {
+            enc.usesBegin = begin;
+            enc.usesCount = 1u;
+            enc.usesContiguous = true;
         }
     }
 
@@ -814,6 +956,7 @@ public:
         if (!count)
             return;
         const uint32_t begin = static_cast<uint32_t>(uses_.size());
+        bool allStamped = true;
         for (size_t i = 0; i < count; ++i) {
             const gm20b::ResourceUse &use = uses[i];
             if (!use.object)
@@ -835,6 +978,7 @@ public:
                 stamp = {encoderUseEpoch_, use.access};
                 uses_.push_back({use.object, use.access, slot});
             } else {
+                allStamped = false;
                 uint32_t k = begin;
                 while (k < uses_.size() && uses_.own(k).object != use.object)
                     ++k;
@@ -844,20 +988,28 @@ public:
                     uses_.own(k).access |= use.access;
             }
         }
-        if (uses_.size() == begin)
+        const uint32_t added = static_cast<uint32_t>(uses_.size()) - begin;
+        if (!added)
             return;
         if (useSpans_.empty())
             useSpans_.push_back({});
         const uint32_t span = static_cast<uint32_t>(useSpans_.size());
-        useSpans_.push_back({begin, static_cast<uint32_t>(uses_.size()) - begin});
+        useSpans_.push_back({begin, added});
         const uint32_t prev = operations_.own(at).uses;
         operations_.own(at).uses = span;
         if (operations_.own(at).op == OpRender) {
             auto &enc = begins_.own(operations_.own(at).payload);
-            if (prev && prev != span)
+            if (prev && prev != span) {
                 enc.multiUseSpan = true;
-            else
+                enc.usesContiguous = false;
+            } else {
                 noteUseSpan(enc, span);
+                if (allStamped && !prev) {
+                    enc.usesBegin = begin;
+                    enc.usesCount = added;
+                    enc.usesContiguous = true;
+                }
+            }
         }
     }
 
@@ -937,6 +1089,11 @@ public:
         return recordingError_ != SwitchMetalPlanError::None ? recordingError_
                : encoder_ != OpEnd                           ? SwitchMetalPlanError::UnclosedEncoder
                                                              : SwitchMetalPlanError::None;
+    }
+
+    bool hasOutsideEncoder() const
+    {
+        return hasOutsideEncoder_;
     }
 
     const SwitchMetalPlanBegin &begin(size_t at) const
@@ -1023,6 +1180,8 @@ public:
     {
         rangeCount_ = 0;
         rangeIndex_.clear();
+        for (size_t i = 0; i < begins_.size(); ++i)
+            begins_.own(i).range = gm20b::kNoSnapshot;
     }
 
     const SwitchMetalPlanControl &control(size_t at) const
