@@ -87,12 +87,46 @@ gm20b::UnfairMutex gStampSlotLock;
 std::vector<uint32_t> &gFreeStampSlots = *new std::vector<uint32_t>;
 uint32_t gNextStampSlot = 0;
 
+struct ThreadStampSlotCache {
+    static constexpr uint32_t kCap = 16;
+    uint32_t slots[kCap] = {};
+    uint32_t count = 0;
+
+    ~ThreadStampSlotCache()
+    {
+        if (!count)
+            return;
+        std::lock_guard<gm20b::UnfairMutex> l(gStampSlotLock);
+        for (uint32_t i = 0; i < count; ++i) {
+            gFreeStampSlots.push_back(slots[i]);
+            std::push_heap(gFreeStampSlots.begin(), gFreeStampSlots.end(), std::greater<uint32_t>{});
+        }
+        count = 0;
+    }
+};
+
+ThreadStampSlotCache &threadStampSlots()
+{
+    static thread_local ThreadStampSlotCache cache;
+    return cache;
+}
+
 }  // namespace
 
 uint32_t gm20bAssignStampSlot(__unsafe_unretained SwitchMetalObject *object)
 {
+    ThreadStampSlotCache &tc = threadStampSlots();
+    if (tc.count) {
+        const uint32_t candidate = tc.slots[--tc.count];
+        uint32_t expected = 0;
+        if (object->_stampSlot.compare_exchange_strong(expected, candidate, std::memory_order_acq_rel,
+                                                       std::memory_order_acquire))
+            return candidate;
+        tc.slots[tc.count++] = candidate;
+        return expected;
+    }
     std::lock_guard<gm20b::UnfairMutex> l(gStampSlotLock);
-    if (const uint32_t existing = object->_stampSlot.load(std::memory_order_relaxed))
+    if (const uint32_t existing = object->_stampSlot.load(std::memory_order_acquire))
         return existing;
     uint32_t slot = 0;
     if (!gFreeStampSlots.empty()) {
@@ -102,12 +136,23 @@ uint32_t gm20bAssignStampSlot(__unsafe_unretained SwitchMetalObject *object)
     } else {
         slot = ++gNextStampSlot;
     }
-    object->_stampSlot.store(slot, std::memory_order_release);
+    uint32_t expected = 0;
+    if (!object->_stampSlot.compare_exchange_strong(expected, slot, std::memory_order_acq_rel,
+                                                    std::memory_order_acquire)) {
+        gFreeStampSlots.push_back(slot);
+        std::push_heap(gFreeStampSlots.begin(), gFreeStampSlots.end(), std::greater<uint32_t>{});
+        return expected;
+    }
     return slot;
 }
 
 void gm20bReleaseStampSlot(uint32_t slot)
 {
+    ThreadStampSlotCache &tc = threadStampSlots();
+    if (tc.count < ThreadStampSlotCache::kCap) {
+        tc.slots[tc.count++] = slot;
+        return;
+    }
     std::lock_guard<gm20b::UnfairMutex> l(gStampSlotLock);
     gFreeStampSlots.push_back(slot);
     std::push_heap(gFreeStampSlots.begin(), gFreeStampSlots.end(), std::greater<uint32_t>{});
@@ -517,6 +562,7 @@ id<MTLDevice> metal_device_open(const char *packPath, uint64_t stack, uint64_t r
         return gRM->device;  // one per process
     gm20bPoolEncoders();
     gm20bPoolCommandBuffers();
+    gm20bPoolTextures();
     gm20b::Device *dev = nullptr;
     std::string err;
     gm20b::OpenFailure failure = gm20b::OpenFailure::Structural;

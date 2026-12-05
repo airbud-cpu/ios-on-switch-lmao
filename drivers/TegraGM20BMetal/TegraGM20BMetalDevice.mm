@@ -35,27 +35,27 @@ bool sameMemorylessShape(const gm20b::shapes::TextureShape &a, const gm20b::shap
            a.samples == b.samples && a.array == b.array && a.rotation == b.rotation;
 }
 
-id<MTLTexture> makeFastMemoryless(SwitchMetalDevice *device, MTLTextureDescriptor *d)
+id<MTLTexture> makeFastMemoryless(SwitchMetalDevice *device, MTLTextureDescriptor *d, const SwitchMetalTexDesc &desc)
 {
-    gm20b::shapes::TextureShape s = textureShape(d);
+    gm20b::shapes::TextureShape s = desc.shape;
     s.ownMemory = true;
     if (s.rotation || s.samples > 1 || s.format == uint32_t(MTLPixelFormatX32_Stencil8) ||
         s.type == uint32_t(MTLTextureTypeTextureBuffer))
         return nil;
-    const MTLTextureSwizzleChannels swiz = d.swizzle;
-    if (!identitySwizzle(swiz))
+    if (!identitySwizzle(desc.swizzle))
         return nil;
-    const MTLResourceOptions opts = d.resourceOptions;
-    const bool allowOpt = d.allowGPUOptimizedContents;
-    const MTLTextureCompressionType compType = d.compressionType;
+    const MTLResourceOptions opts = desc.resourceOptions;
+    const bool allowOpt = desc.allowGPUOptimizedContents;
+    const MTLTextureCompressionType compType = desc.compressionType;
     static thread_local MemorylessRecipes recipes;
     for (const MemorylessRecipe &r : recipes.kept) {
         if (r.made && r.resourceOptions == opts && r.allowOptimized == allowOpt && r.compressionType == compType &&
             sameMemorylessShape(r.shape, s)) {
             if (!r.descriptor)
                 return nil;
-            SwitchMetalTexture *t = [SwitchMetalTexture new];
+            SwitchMetalTexture *t = gm20bNewTextureObject();
             t->_device = device;
+            t->_props = desc;
             t->_descriptor = r.descriptor;
             t->_kind = SwitchMetalTextureMemoryless;
             t->_raw = r.raw;
@@ -82,8 +82,9 @@ id<MTLTexture> makeFastMemoryless(SwitchMetalDevice *device, MTLTextureDescripto
     copy.swizzle = MTLTextureSwizzleChannelsDefault;
     r.descriptor = copy;
     r.made = true;
-    SwitchMetalTexture *t = [SwitchMetalTexture new];
+    SwitchMetalTexture *t = gm20bNewTextureObject();
     t->_device = device;
+    t->_props = desc;
     t->_descriptor = r.descriptor;
     t->_kind = SwitchMetalTextureMemoryless;
     t->_raw = r.raw;
@@ -266,14 +267,16 @@ id<MTLTexture> makeFastMemoryless(SwitchMetalDevice *device, MTLTextureDescripto
     SwitchMetalBuffer *buffer = [(id)b isKindOfClass:[SwitchMetalBuffer class]] ? (SwitchMetalBuffer *)b : nil;
     if (!buffer || n > UINT32_MAX)
         return nil;
-    SwitchMetalTexture *t = [SwitchMetalTexture new];
+    SwitchMetalTexture *t = gm20bNewTextureObject();
     t->_device = self;
     t->_kind = SwitchMetalTextureBuffer;
     t->_buffer = buffer;
-    t->_descriptor = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:f
-                                                                            width:n
-                                                                  resourceOptions:b.resourceOptions
-                                                                            usage:MTLTextureUsageShaderRead];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:f
+                                                                                      width:n
+                                                                            resourceOptions:b.resourceOptions
+                                                                                      usage:MTLTextureUsageShaderRead];
+    gm20bReadTexDesc(td, t->_props);
+    t->_descriptor = td;
     t->_gm20bOk = gRM->raw->createTexelBuffer(buffer->_raw, 0, uint32_t(n), uint32_t(f), t->_raw, UINT32_MAX);
     return t->_gm20bOk ? (id<MTLTexture>)t : nil;
 }
@@ -512,14 +515,17 @@ id<MTLTexture> makeFastMemoryless(SwitchMetalDevice *device, MTLTextureDescripto
 {
     if (gm20bCAPassCapture())
         gm20bCAPassTexture(d);
-    const MTLStorageMode storage = d.storageMode;
+    SwitchMetalTexDesc desc;
+    gm20bReadTexDesc(d, desc);
+    const MTLStorageMode storage = MTLStorageMode(desc.shape.storage);
     if (storage == MTLStorageModeMemoryless) {
-        if (id<MTLTexture> fast = makeFastMemoryless(self, d))
+        if (id<MTLTexture> fast = makeFastMemoryless(self, d, desc))
             return fast;
-        return swizzled([self gm20bNewTexture:d tiled:false], d.swizzle);
+        return swizzled([self gm20bNewTexture:d tiled:false], desc.swizzle);
     }
     id<MTLTexture> made = swizzled(
-        [self gm20bNewTexture:d tiled:storage == MTLStorageModePrivate || storage == MTLStorageModeShared], d.swizzle);
+        [self gm20bNewTexture:d tiled:storage == MTLStorageModePrivate || storage == MTLStorageModeShared],
+        desc.swizzle);
     gm20bWantCompressed(made);
     return made;
 }
@@ -596,9 +602,9 @@ static bool refusedTexture(const gm20b::shapes::TextureShape &s)
                      (unsigned long)d.textureType);
         return nil;
     }
-    SwitchMetalTexture *t = [SwitchMetalTexture new];
+    SwitchMetalTexture *t = gm20bNewTextureObject();
     t->_device = self;
-    t->_descriptor = [d copy];
+    gm20bInitTextureDesc(t, d);
     t->_kind = route == Route::Memoryless ? SwitchMetalTextureMemoryless : SwitchMetalTexturePool;
     const uint32_t kind = route != Route::Memoryless && (tiled || route != Route::Plain) ? privateCompressedKind(d) : 0;
     t->_gm20bOk = gm20b::shapes::create(*gRM->raw, s, route, tiled, kind, t->_raw);

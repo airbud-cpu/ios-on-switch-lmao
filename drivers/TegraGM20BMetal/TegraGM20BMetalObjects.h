@@ -20,6 +20,7 @@
 #include <unordered_set>
 #include "SwitchFrameTimeline.h"
 #include "gpu.h"
+#include "TegraGM20BMetalDescPod.h"
 #include "TegraGM20BMetalPredicates.h"
 #include "finish_state.h"
 #include "handler_order.h"
@@ -274,7 +275,9 @@ enum class SwitchMetalShareable : uint8_t {
     std::atomic<bool> _readAsData;  // a blit copied out of it or a kernel took it, as recorded (resolve_rule.h)
     SwitchMetalFreshMark _freshWaits;
     MTLTextureDescriptor *_descriptor;
+    SwitchMetalTexDesc _props;
     IOSurfaceRef _surface;
+    uint32_t _surfaceId;
     IOSurfaceRef _vicDstSurface;
     uint32_t _vicSrcId;
     uint32_t _vicDstId;

@@ -317,6 +317,7 @@ id<MTLTexture> swizzled(id<MTLTexture> t, MTLTextureSwizzleChannels s);
 void visibilityError(SwitchMetalCommandBuffer *cb, uint64_t mode, uint64_t offset, const char *why);
 void eventError(SwitchMetalCommandBuffer *cb, bool signal, const char *why);
 bool keepExtendedRange(MTLTextureDescriptor *d, gm20b::Texture &t, bool overBuffer);
+bool keepExtendedRange(const SwitchMetalTexDesc &desc, gm20b::Texture &t, bool overBuffer);
 // The header type (gm20b::fx::kTex*) of a texture or view of `type`; -1: one the driver makes none of
 int viewHeaderType(MTLTextureType type);
 
@@ -427,6 +428,7 @@ bool gm20bVicFallbackToGpu(SwitchMetalTexture *t);
 // TegraGM20BMetalUnsupported.mm: why the device has no form of a state of `d` (null: it has), and that refusal as a creation answers
 // it (nil, its error)
 const char *gm20bUnsupportedRenderState(MTLRenderPipelineDescriptor *d);
+const char *gm20bUnsupportedRenderState(uint64_t patchType, uint64_t maxTessFactor, uint64_t maxAmp);
 id gm20bRefuseUnsupported(const char *why, NSError **error);
 
 // TegraGM20BMetalStates.mm: the state of `d` as the pack and the archives it lists answer, nil where it is Metal's binary archive
@@ -658,6 +660,14 @@ extern std::atomic<void (*)(SwitchMetalGrowStage)> gm20bBytesGrowProbe;
 // before the device's first command buffer
 void gm20bPoolEncoders();
 void gm20bPoolCommandBuffers();
+void gm20bPoolTextures();
+SwitchMetalTexture *gm20bNewTextureObject();
+static inline void gm20bInitTextureDesc(__unsafe_unretained SwitchMetalTexture *t,
+                                        __unsafe_unretained MTLTextureDescriptor *d)
+{
+    gm20bReadTexDesc(d, t->_props);
+    t->_descriptor = [d copy];
+}
 // cb's state changed: its waiters woken, with no lock
 void gm20bChanged(SwitchMetalCommandBuffer *cb);
 void gm20bSetCompileWaits(SwitchMetalCommandBuffer *cb, std::vector<std::function<bool()>> waits);
@@ -692,7 +702,9 @@ void completionLoop();
 
 // TegraGM20BMetalSurfaceWrites.mm
 SurfaceWriteCount *holdSurfaceWrites(IOSurfaceRef s);  // a texture over `s` made: its surface's count, held
+SurfaceWriteCount *holdSurfaceWritesId(uint32_t surfaceId);
 void releaseSurfaceWrites(IOSurfaceRef s, SurfaceWriteCount *count);
+void releaseSurfaceWritesId(uint32_t surfaceId, SurfaceWriteCount *count);
 void surfaceConverted(SurfaceWriteCount *count, bool made);  // a planar or YCbCr texture over its surface made, or gone
 uint64_t surfaceWrites(const SurfaceWriteCount *count);
 void noteSurfaceWrite(SurfaceWriteCount *count);

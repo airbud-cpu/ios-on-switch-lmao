@@ -183,26 +183,42 @@ std::atomic<bool> gGm20bAnyCaTransform{false};
 SwitchMetalPipeline *gm20bPipelineShell(SwitchMetalDevice *device, MTLRenderPipelineDescriptor *d, MTLPipelineOption o,
                                         NSError **error)
 {
-    if (const char *why = gm20bUnsupportedRenderState(d))
+    static Class kFuncClass = [SwitchMetalFunction class];
+    SwitchMetalRenderPipelinePod pod;
+    const bool hasPod = gm20bReadRenderPipelinePod(d, 0, pod);
+    __unsafe_unretained id<MTLFunction> rawVf = hasPod ? pod.vertexFunction : d.vertexFunction;
+    __unsafe_unretained id<MTLFunction> rawFf = hasPod ? pod.fragmentFunction : d.fragmentFunction;
+    SwitchMetalFunction *vf = gm20bIsClass(rawVf, kFuncClass) ? (SwitchMetalFunction *)rawVf : nil;
+    SwitchMetalFunction *ff = gm20bIsClass(rawFf, kFuncClass) ? (SwitchMetalFunction *)rawFf : nil;
+    if (hasPod && vf && vf->_patchType)
+        gm20bReadRenderPipelinePod(d, vf->_patchType, pod);
+
+    const char *why = nullptr;
+    if (hasPod) {
+        const uint64_t patchType = vf ? vf->_patchType : (rawVf ? rawVf.patchType : 0);
+        why = gm20bUnsupportedRenderState(patchType, pod.maxTessellationFactor, pod.fields.amplification);
+    } else {
+        why = gm20bUnsupportedRenderState(d);
+    }
+    if (why)
         return gm20bRefuseUnsupported(why, error);
+
     SwitchMetalPipeline *p = [SwitchMetalPipeline new];
     p->_device = device;
-    p.label = d.label;
-    SWITCH_METAL_STAT(p->_caCatchAll = gm20b::caCatchAll(d.label.UTF8String));
-    p->_alphaControl = gm20b::alphaControl(d.alphaToCoverageEnabled, d.alphaToOneEnabled);
-    SwitchMetalFunction *vf = [(id)d.vertexFunction isKindOfClass:[SwitchMetalFunction class]]
-                                  ? (SwitchMetalFunction *)d.vertexFunction
-                                  : nil;
-    SwitchMetalFunction *ff = [(id)d.fragmentFunction isKindOfClass:[SwitchMetalFunction class]]
-                                  ? (SwitchMetalFunction *)d.fragmentFunction
-                                  : nil;
+    __unsafe_unretained NSString *label = hasPod ? pod.label : d.label;
+    if (label)
+        p.label = label;
+    SWITCH_METAL_STAT(p->_caCatchAll = gm20b::caCatchAll(label.UTF8String));
+    p->_alphaControl = hasPod ? gm20b::alphaControl(pod.fields.alphaToCoverage != 0, pod.alphaToOne)
+                              : gm20b::alphaControl(d.alphaToCoverageEnabled, d.alphaToOneEnabled);
     // a state linking functions is packed under them too (its key names each), where they are framework libraries' as well
     SWITCH_METAL_CREATION_STAMP(keyBegan);
-    p->_completable = ownFunctions(d);
+    p->_completable = vf != nil && (!rawFf || ff != nil);
     p->_packable = p->_completable && !vf->_framework.empty() && (!ff || vf->_framework == ff->_framework) &&
                    metal_linked_packable(d);
     // A state the pack holds is found by its fast key; the text of its key is made only for a state the pack lacks
-    const uint64_t fast = p->_completable ? gm20bKeepKey(p, d, vf, ff) : 0;
+    const uint64_t fast =
+        p->_completable ? (hasPod ? gm20bKeepKeyPod(p, pod, vf, ff) : gm20bKeepKey(p, d, vf, ff)) : 0;
     const gm20b::PackRun held = p->_packable ? gRM->raw->pack().fastRun(fast) : gm20b::PackRun();
     uint64_t keyHash = held.records ? held.first->keyHash : 0;
     if (!keyHash) {

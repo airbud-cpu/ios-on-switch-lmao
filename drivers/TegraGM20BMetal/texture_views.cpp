@@ -186,9 +186,20 @@ bool Device::createView(const Texture &of, uint32_t format, Texture &t)
             memcpy(tic_.cpu + 32 * t.tic, w, 32);
             noteTicWrite();
         } else if (!of.sampled) {
-            writeTic(t);
+            if (of.tic && of.type != fx::kTexOneDBuffer && of.samples == 1) {
+                uint32_t w[8];
+                memcpy(w, tic_.cpu + 32 * of.tic, 32);
+                w[0] = f->tic0;
+                setField(w, 150, 150, f->srgb ? 1 : 0);
+                memcpy(tic_.cpu + 32 * t.tic, w, 32);
+                noteTicWrite();
+            } else {
+                writeTic(t);
+            }
         }
     }
+    if (!of.sampled && !xrSampled(format) && !srgbPair(format))
+        return true;
     if (viewCompanions(*this, of, format, t, [&](const Texture &over, uint32_t overFormat, Texture &out) {
             return createView(over, overFormat, out);
         }))

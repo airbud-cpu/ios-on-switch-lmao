@@ -62,7 +62,7 @@ static inline bool heapTake(SwitchMetalHeap *h, uint64_t bytes)
 
 static inline void applyDirectSwizzle(SwitchMetalTexture *t, MTLTextureSwizzleChannels s)
 {
-    t->_descriptor.swizzle = s;
+    t->_props.swizzle = s;
     t->_computeMetaReady.store(false, std::memory_order_relaxed);
     const uint8_t channels[4] = {uint8_t(s.red), uint8_t(s.green), uint8_t(s.blue), uint8_t(s.alpha)};
     if (t->_gm20bOk)
@@ -126,7 +126,7 @@ id<MTLTexture> makeArenaTexture(SwitchMetalHeap *h, MTLTextureDescriptor *d, con
         if (!gm20b::decodedFormat(uint32_t(d.pixelFormat)))
             return [made newTextureViewWithPixelFormat:d.pixelFormat];
         if (made)
-            ((SwitchMetalTexture *)made)->_descriptor = [d copy];
+            gm20bInitTextureDesc((SwitchMetalTexture *)made, d);
         return made && gm20bKeepDecodedBlocks((SwitchMetalTexture *)made) ? made : nil;
     }
     gm20b::Texture raw{};
@@ -145,9 +145,9 @@ id<MTLTexture> makeArenaTexture(SwitchMetalHeap *h, MTLTextureDescriptor *d, con
         gRM->raw->destroyTexture(raw);
         return nil;
     }
-    SwitchMetalTexture *t = [SwitchMetalTexture new];
+    SwitchMetalTexture *t = gm20bNewTextureObject();
     t->_device = h->_device;
-    t->_descriptor = [d copy];
+    gm20bInitTextureDesc(t, d);
     t->_kind = SwitchMetalTexturePool;
     t->_raw = raw;
     t->_gm20bOk = true;
@@ -155,7 +155,7 @@ id<MTLTexture> makeArenaTexture(SwitchMetalHeap *h, MTLTextureDescriptor *d, con
     t->_aliasable = offset.has_value();
     if (h->_descriptor.storageMode != MTLStorageModePrivate && h->_members)
         h->_members->markCpuDirty();
-    return swizzled((id<MTLTexture>)t, d.swizzle);
+    return swizzled((id<MTLTexture>)t, t->_props.swizzle);
 }
 
 }  // namespace
@@ -702,16 +702,18 @@ bool gm20bRecycleHeapTexture(SwitchMetalTexture *t)
         return nil;
     if (gm20bCAPassCapture())
         gm20bCAPassTexture(d);
-    const gm20b::shapes::TextureShape shape = textureShape(d);
+    SwitchMetalTexDesc desc;
+    gm20bReadTexDesc(d, desc);
+    const gm20b::shapes::TextureShape &shape = desc.shape;
     const bool privateArena = _arena && _storageMode == MTLStorageModePrivate;
     if (privateArena) {
-        const MTLResourceOptions opts = d.resourceOptions;
+        const MTLResourceOptions opts = desc.resourceOptions;
         if (matchingOptions(self, opts)) {
-            const bool allowOpt = d.allowGPUOptimizedContents;
-            const MTLTextureCompressionType compType = d.compressionType;
+            const bool allowOpt = desc.allowGPUOptimizedContents;
+            const MTLTextureCompressionType compType = desc.compressionType;
             const HeapRecipe &r = heapRecipe(shape, d, opts, allowOpt, compType);
             if (r.prepared.ok) {
-                const MTLTextureSwizzleChannels swiz = d.swizzle;
+                const MTLTextureSwizzleChannels swiz = desc.swizzle;
                 const bool idSwiz = identitySwizzle(swiz);
                 gm20b::RecycledHeapShell shell;
                 if (_shellPool) {
@@ -729,9 +731,10 @@ bool gm20bRecycleHeapTexture(SwitchMetalTexture *t)
                         destroyRecycledShell(shell);
                         return nil;
                     }
-                    t = [SwitchMetalTexture new];
+                    t = gm20bNewTextureObject();
                     t->_device = _device;
-                    t->_descriptor = idSwiz ? r.descriptor : [d copy];
+                    t->_props = desc;
+                    t->_descriptor = idSwiz ? r.descriptor : gm20bInternTexDescriptor(desc, d, true);
                     t->_kind = SwitchMetalTexturePool;
                     bool roomExceeded = false;
                     if (gRM->raw->createPreparedHeapCompressed(r.prepared, t->_raw, _arena - 1, usedAfter, _size,
@@ -764,9 +767,10 @@ bool gm20bRecycleHeapTexture(SwitchMetalTexture *t)
                     }
                 }
                 if (!t) {
-                    t = [SwitchMetalTexture new];
+                    t = gm20bNewTextureObject();
                     t->_device = _device;
-                    t->_descriptor = idSwiz ? r.descriptor : [d copy];
+                    t->_props = desc;
+                    t->_descriptor = idSwiz ? r.descriptor : gm20bInternTexDescriptor(desc, d, true);
                     t->_kind = SwitchMetalTexturePool;
                 }
                 if (!gRM->raw->createPreparedHeapArena(_arena - 1, r.prepared, t->_raw,
