@@ -171,7 +171,7 @@ void planSegments(SwitchMetalCommandBuffer *cb)
         }
     }
     // A loop's record is read where the range after its range starts: the last range that lays loops gets an empty one
-    if (!cb->_segs.empty() && !cb->_segs.back().event &&
+    if (cb->_predicates.loops() && !cb->_segs.empty() && !cb->_segs.back().event &&
         gm20b::laysLoops(loopTape(cb), cb->_segs.back().from, cb->_segs.back().to)) {
         SwitchMetalSegment after{cb->_segs.back().to, cb->_segs.back().to};
         after.held = true;

@@ -79,7 +79,7 @@ constexpr Budget kBudget[kSteps] = {
     {"set the scissor", 0.3, {110, 110, 110}},
     {"draw indexed", 0.5, {1650, 1650, 1650}},
     {"end a pass", 1, {3800, 3800, 3800}},
-    {"commit", 5, {23000, 23000, 23000}},
+    {"commit", 5, {14500, 14500, 14500}},
     // it spins and then blocks for the worker: its count is how long the worker took (59 to 12,879), not code of its own
     {"wait until scheduled", 5, {0, 0, 0}},
     {"new heap texture", 2, {3400, 3200, 3200}},
@@ -655,7 +655,7 @@ struct ObjectBudget {
 };
 
 constexpr ObjectBudget kObjects[] = {
-    {"new memoryless texture", 2, {5900, 5900, 5900}},
+    {"new memoryless texture", 2, {2600, 2600, 2600}},
     {"new texture view", 2, {5900, 5900, 5900}},
     {"new texture over a known surface", 3, {10500, 10500, 10500}},
     {"new render state the pack holds", 3, {43500, 21200, 21000}},

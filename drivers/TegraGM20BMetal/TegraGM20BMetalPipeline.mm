@@ -7,8 +7,10 @@ namespace {
 
 // Tape commands recorded since the worker was last handed a command buffer before it is handed again: each hand-off may
 // wake the worker, and what was not handed is left for the commit to encode. Fast CBs finishing below kHandOffDelayNs
-// skip the worker handoff so the calling thread can encode directly at commit without a cross-thread hop.
+// skip the worker handoff so the calling thread can encode directly at commit without a cross-thread hop. After the
+// first hand-off the worker reads every published encoder while awake; kReHandOff batches re-wakes if it slept.
 constexpr uint32_t kHandOff = 24;
+constexpr uint32_t kReHandOff = 72;
 constexpr uint64_t kHandOffDelayNs = 250000;
 
 uint64_t handOffDelayTicks()
@@ -182,7 +184,8 @@ void gm20bPublishEncoder(__unsafe_unretained SwitchMetalCommandBuffer *cb)
     const uint64_t published = uint64_t(cb->_endedAt) << 32 | length;
     cb->_endedAt = cb->_encAt;
     cb->_handedCommands += uint32_t(length - cb->_encAt);
-    if (cb->_handedCommands < kHandOff || cb->_pipelineVeto.load(std::memory_order_relaxed)) {
+    const uint32_t threshold = cb->_handedOnce ? kReHandOff : kHandOff;
+    if (cb->_handedCommands < threshold || cb->_pipelineVeto.load(std::memory_order_relaxed)) {
         cb->_published.store(published, std::memory_order_release);
         return;
     }
