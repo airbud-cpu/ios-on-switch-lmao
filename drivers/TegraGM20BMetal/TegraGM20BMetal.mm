@@ -294,8 +294,34 @@ void gm20bNoteResourceWriters(SwitchMetalCommandBuffer *cb, size_t from, size_t 
     if (!seqno)
         return;
     const uint64_t packed = packWriterFence(generation, seqno);
+    __unsafe_unretained SwitchMetalHeap *lastHeap = nil;
     cb->_plan.forEachWritten(from, to, [&](void *object) {
-        noteWrittenObject((__bridge id)object, packed);
+        if (!object)
+            return;
+        __unsafe_unretained id obj = (__bridge id)object;
+        if (SwitchMetalTexture *t = gm20bAsTexture(obj)) {
+            noteWriterFenceKey(t->_identity, packed);
+            if (__builtin_expect(t->_levelsOwner != nil && t->_levelsOwner != t, 0))
+                noteWriterFenceKey(t->_levelsOwner->_identity, packed);
+            if (__builtin_expect(t->_parent != nil, 0))
+                noteWriterFenceKey(t->_parent->_identity, packed);
+            if (__builtin_expect(t->_buffer != nil, 0)) {
+                noteWriterFenceKey(t->_buffer->_identity, packed);
+                if (t->_buffer->_heap && t->_buffer->_heap != lastHeap) {
+                    noteWriterFenceKey(heapFenceKey(t->_buffer->_heap), packed);
+                    lastHeap = t->_buffer->_heap;
+                }
+                noteWriterFenceKey(surfaceFenceKey(t->_buffer->_raw.import), packed);
+            }
+            if (t->_heap && t->_heap != lastHeap) {
+                noteWriterFenceKey(heapFenceKey(t->_heap), packed);
+                lastHeap = t->_heap;
+            }
+            if (__builtin_expect(t->_raw.import != nullptr, 0))
+                noteWriterFenceKey(surfaceFenceKey(t->_raw.import), packed);
+            return;
+        }
+        noteWrittenObject(obj, packed);
     });
 }
 

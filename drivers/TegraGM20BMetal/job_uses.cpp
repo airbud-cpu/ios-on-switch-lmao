@@ -30,7 +30,11 @@ bool CommandBuffer::useMember(uint64_t va, uint64_t bytes, bool write, bool host
         return false;
     if (write && !(m->access & TegraGM20BSurfaceWrite))
         dev_->set_.promote(dev_->k_, m->handle);
-    memberUses_.push_back({m->handle, write ? uint32_t(TegraGM20BSurfaceWrite) : uint32_t(TegraGM20BSurfaceRead)});
+    const uint32_t access = write ? uint32_t(TegraGM20BSurfaceWrite) : uint32_t(TegraGM20BSurfaceRead);
+    if (!memberUses_.empty() && memberUses_.back().handle == m->handle)
+        memberUses_.back().access |= access;
+    else
+        memberUses_.push_back({m->handle, access});
     memberHostWritten_ |= hostWritten;
     return true;
 }
@@ -178,7 +182,7 @@ void CommandBuffer::noteArenaKindSlow(const ArenaStorage *arena)
     cbRanges.record(arena->offset, bytes, arena->kind, kindSwitchGen_);
 }
 
-void CommandBuffer::use(const Buffer &buffer, bool write, bool noted)
+void CommandBuffer::useBufferSlow(const Buffer &buffer, bool write, bool noted)
 {
     SWITCH_METAL_ENCODE_COUNT(Uses);
     // Ahead of the memo: a buffer named once is written again after a release, which then has host-visible data to flush
@@ -232,7 +236,7 @@ void CommandBuffer::use(const Buffer &buffer, bool write, bool noted)
     useStorage(buffer.va, buffer.length, write, hostWritten, buffer.span.storage);
 }
 
-void CommandBuffer::use(const Texture &texture, bool write)
+void CommandBuffer::useTextureSlow(const Texture &texture, bool write)
 {
     SWITCH_METAL_ENCODE_COUNT(Uses);
     const auto range = texture.storageRange();

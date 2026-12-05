@@ -242,6 +242,7 @@ CommandBuffer *Device::begin()
     cb.alphaHeld_ = alphaHeld_;
     cb.sampleMaskHeld_ = sampleMaskHeld_;
     cb.clampRangeHeld_ = clampRangeHeld_;
+    cb.dsDefaultOff_ = dsDefaultOff_;
     memcpy(cb.clampRange_, clampRange_, sizeof clampRange_);
     cb.tiledCacheSize_ = tiledCacheSize_;
     cb.ds_ = ds_;
@@ -323,14 +324,6 @@ CommandBuffer *Device::begin()
 LoopStream CommandBuffer::loopStream(Push &p, uint32_t *&start)
 {
     return {p, start, segments_, dev_->push_.bo.cpu, dev_->push_.bo.va};
-}
-
-void CommandBuffer::segment(uint32_t *from, uint32_t *to)
-{
-    if (to == from)
-        return;
-    const uint64_t va = dev_->push_.bo.va + (reinterpret_cast<uint8_t *>(from) - dev_->push_.bo.cpu);
-    segments_.append({va, uint32_t(to - from), 0});
 }
 
 void CommandBuffer::timestamps(const counters::Stamp *stamps, size_t count)
@@ -866,6 +859,7 @@ bool CommandBuffer::commit(uint32_t &seqno)
     d.alphaHeld_ = alphaHeld_;
     d.sampleMaskHeld_ = sampleMaskHeld_;
     d.clampRangeHeld_ = clampRangeHeld_;
+    d.dsDefaultOff_ = dsDefaultOff_;
     memcpy(d.clampRange_, clampRange_, sizeof clampRange_);
     d.tiledCacheSize_ = tiledCacheSize_;
     d.ds_ = ds_;

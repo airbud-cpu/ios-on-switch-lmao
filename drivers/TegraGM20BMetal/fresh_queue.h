@@ -35,6 +35,11 @@ public:
         return any_.load(std::memory_order_acquire);
     }
 
+    const std::atomic<bool> &anyFlag() const
+    {
+        return any_;
+    }
+
     // How many wait: a diagnostic's count, which takes the queue's lock
     size_t size()
     {

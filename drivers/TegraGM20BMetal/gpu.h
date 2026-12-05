@@ -294,6 +294,11 @@ public:
         return role_ == Role::RenderServer || criticalPriority_.load(std::memory_order_relaxed);
     }
 
+    bool anySplitPipeline() const
+    {
+        return anySplitPipeline_.load(std::memory_order_relaxed);
+    }
+
     uint64_t bandBudgetNs() const
     {
 #if SWITCH_METAL_DIAGNOSTICS
@@ -2063,6 +2068,7 @@ private:
     uint32_t alphaHeld_ = ~0u;       // and SET_ANTI_ALIAS_ALPHA_CONTROL (~0: not known)
     uint32_t sampleMaskHeld_ = ~0u;  // and SET_SAMPLE_MASK_X0_Y0..X1_Y1 (~0: not known)
     bool clampRangeHeld_ = false;
+    bool dsDefaultOff_ = false;
     uint32_t clampRange_[2] = {};
     DepthStencilRegs ds_;  // and its depth/stencil registers
     RasterHeld rasterHeld_;
@@ -2532,7 +2538,17 @@ private:
     std::array<Killed, 4> killedKept_{};
     uint32_t killedNext_ = 0;
     mutable std::atomic<uint32_t> killedError_{0};
-    uint8_t *alloc(Ring &r, uint32_t bytes, uint32_t align, uint64_t &va);
+    uint8_t *alloc(Ring &r, uint32_t bytes, uint32_t align, uint64_t &va)
+    {
+        const uint64_t at = (r.head + align - 1) & ~uint64_t(align - 1);
+        if (__builtin_expect(!overflowing_ && bytes && at + bytes <= r.clear && at >= r.head, 1)) {
+            r.head = at + bytes;
+            va = r.bo.va + at;
+            return r.bo.cpu + at;
+        }
+        return allocSlow(r, bytes, align, va);
+    }
+    uint8_t *allocSlow(Ring &r, uint32_t bytes, uint32_t align, uint64_t &va);
     void retire(Ring &r, uint32_t seqno);
     bool ownWords(const Ring &r, uint64_t at, uint64_t bytes) const;
     bool outgrow(Ring &r, uint32_t bytes, uint64_t &at);
@@ -2746,7 +2762,16 @@ private:
     // member the frame path reads moves.
     ReleaseEpoch chunkReleases_;
     ReleaseEpoch::Stamp growAsked_ = 0;
+    std::atomic<bool> anySplitPipeline_{false};
 };
+
+inline void CommandBuffer::segment(uint32_t *from, uint32_t *to)
+{
+    if (to == from)
+        return;
+    const uint64_t va = dev_->push_.bo.va + (reinterpret_cast<uint8_t *>(from) - dev_->push_.bo.cpu);
+    segments_.append({va, uint32_t(to - from), 0});
+}
 
 // NV topology for an MTLPrimitiveType (point, line, lineStrip, triangle, triangleStrip)
 uint32_t nvTopology(uint32_t mtlPrimitive);

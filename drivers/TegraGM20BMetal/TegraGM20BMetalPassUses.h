@@ -23,12 +23,19 @@ __attribute__((objc_externally_retained)) inline void planPassUses(SwitchMetalCo
     for (uint8_t m = colorMask; m; m &= uint8_t(m - 1)) {
         const unsigned j = unsigned(__builtin_ctz(m));
         __unsafe_unretained SwitchMetalTexture *t = (SwitchMetalTexture *)pass.color[j].texture;
-        if (t && t->_viewPart && t->_levelsOwner && t->_levelsOwner->_raw.chain && t->_levelsOwner->_raw.layers == 1 &&
-            t->_levelsOwner->_raw.depth == 1 && !t->_raw.span.bytes) {
+        if (t && __builtin_expect(t->_viewPart, 0) && t->_levelsOwner && t->_levelsOwner->_raw.chain &&
+            t->_levelsOwner->_raw.layers == 1 && t->_levelsOwner->_raw.depth == 1 && !t->_raw.span.bytes) {
             const uint32_t level = t->_levelsBase + uint32_t(pass.color[j].level);
-            uses.colorWriteBytes[j] = gm20b::mipLevelRangeBytes(t->_levelsOwner->_raw.chain->layout, level, 1);
+            if (const uint64_t bytes = gm20b::mipLevelRangeBytes(t->_levelsOwner->_raw.chain->layout, level, 1)) {
+                uses.colorWriteBytes[j] = bytes;
+                uses.hasColorWriteBytes = true;
+            }
         }
     }
+    if (__builtin_expect(!header.rasterCount && !header.hasNonDraw && !header.hasZeroDraw && !header.hasWaitFence &&
+                             !header.unfinalDraws && end == begin + 2,
+                         0))
+        return;
     const bool simpleAttachments = colorMask <= 3u && !pass.depth && !pass.depthResolve && !pass.stencilResolve &&
                                    (!(colorMask & 1u) || !pass.color[0].resolve) &&
                                    (!(colorMask & 2u) || !pass.color[1].resolve);

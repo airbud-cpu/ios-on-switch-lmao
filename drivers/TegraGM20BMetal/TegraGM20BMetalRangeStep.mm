@@ -231,6 +231,21 @@ bool SwitchMetalRangeEncode::command(size_t at, const SwitchMetalPlanOperation &
     SwitchMetalCommandBuffer *cb = cb_;
     gm20b::CommandBuffer *rc = rc_;
     const bool own = !ahead_;
+    if (op.op == OpDrawIndexed && at != from_) {
+        const SwitchMetalPlanDraw &draw = cb->_plan.drawAt(op.payload, own);
+        {
+            SWITCH_METAL_ENCODE_SPAN(State);
+            encodePlannedDrawState(cb, draw.state, *rc, re_, stateCursor_, own, &namedBytesChunk_);
+        }
+        __unsafe_unretained SwitchMetalBuffer *indices = (__bridge SwitchMetalBuffer *)draw.indices;
+        if (__builtin_expect(indices != nil && (indices->_raw.volatileState || indices->_raw.purged), 0))
+            useBuffer(rc, indices, false);
+        if (!re_->drawIndexed(draw.primitive, draw.count, draw.indexType == MTLIndexTypeUInt16 ? 2 : 4,
+                              indices ? &indices->_raw : nullptr, draw.indexOffset, draw.instances, draw.baseVertex,
+                              draw.baseInstance, why_))
+            return refused();
+        return true;
+    }
     if (op.op == OpDraw && at != from_) {
         const SwitchMetalPlanDraw &draw = cb->_plan.drawAt(op.payload, own);
         {

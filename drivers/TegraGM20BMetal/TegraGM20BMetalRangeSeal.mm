@@ -181,7 +181,7 @@ bool SwitchMetalRangeEncode::closeEncoders()
         ce_.reset();
         endKernelShadows();
     }
-    if (re_ && !turned_.end(*rc_, why_)) {
+    if (re_ && turned_.active() && !turned_.end(*rc_, why_)) {
         gm20bPassWorkFails(cb_, ahead_, *why_, MTLCommandBufferErrorInternal);
         return fail(PredPassRotated, *why_);
     }
@@ -369,10 +369,14 @@ bool SwitchMetalRangeEncode::seal(size_t to)
                 __unsafe_unretained SwitchMetalTexture *t = (__bridge SwitchMetalTexture *)use.object;
                 __unsafe_unretained SwitchMetalTexture *owner = gm20bStorageOwner(t);
                 owner->_ownerWriteGen++;
-                __atomic_store_n(&t->_shadowCurrent, false, __ATOMIC_RELEASE);
-                __atomic_store_n(&owner->_shadowCurrent, false, __ATOMIC_RELEASE);
-                __atomic_store_n(&t->_standInCurrent, false, __ATOMIC_RELEASE);
-                __atomic_store_n(&owner->_standInCurrent, false, __ATOMIC_RELEASE);
+                if (__builtin_expect(__atomic_load_n(&t->_shadowCurrent, __ATOMIC_RELAXED), 0))
+                    __atomic_store_n(&t->_shadowCurrent, false, __ATOMIC_RELEASE);
+                if (__builtin_expect(__atomic_load_n(&owner->_shadowCurrent, __ATOMIC_RELAXED), 0))
+                    __atomic_store_n(&owner->_shadowCurrent, false, __ATOMIC_RELEASE);
+                if (__builtin_expect(__atomic_load_n(&t->_standInCurrent, __ATOMIC_RELAXED), 0))
+                    __atomic_store_n(&t->_standInCurrent, false, __ATOMIC_RELEASE);
+                if (__builtin_expect(__atomic_load_n(&owner->_standInCurrent, __ATOMIC_RELAXED), 0))
+                    __atomic_store_n(&owner->_standInCurrent, false, __ATOMIC_RELEASE);
                 if (needWrittenTargets) {
                     void *key =
                         owner->_surfaceWrites ? static_cast<void *>(owner->_surfaceWrites) : (__bridge void *)owner;

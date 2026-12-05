@@ -66,7 +66,29 @@ struct SetView {
     } useCache;
 
     // The member [va, va + bytes) lies in, else null
-    const SetMember *find(uint64_t va, uint64_t bytes) const;
+    const SetMember *find(uint64_t va, uint64_t bytes) const
+    {
+        const size_t n = members.size();
+        const uint32_t h0 = findHint_[0];
+        if (__builtin_expect(h0 < n, 1)) {
+            const SetMember &m = members[h0];
+            if (va >= m.va && va - m.va < m.bytes && bytes <= m.bytes - (va - m.va))
+                return &m;
+        }
+        const uint32_t h1 = findHint_[1];
+        if (__builtin_expect(h1 < n && h1 != h0, 1)) {
+            const SetMember &m = members[h1];
+            if (va >= m.va && va - m.va < m.bytes && bytes <= m.bytes - (va - m.va)) {
+                findHint_[1] = h0;
+                findHint_[0] = h1;
+                return &m;
+            }
+        }
+        return findSlow(va, bytes);
+    }
+
+    const SetMember *findSlow(uint64_t va, uint64_t bytes) const;
+    mutable uint32_t findHint_[2] = {0, 0};
 
     bool holds(uint64_t va, uint64_t bytes) const
     {

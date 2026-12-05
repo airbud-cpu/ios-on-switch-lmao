@@ -81,6 +81,7 @@ void Device::offerSplit(Pipeline &pl, SplitSource &&source)
         return;
     pl.ownedSplitSource = std::make_unique<SplitSource>(std::move(source));
     __atomic_store_n(&pl.splitSource, pl.ownedSplitSource.get(), __ATOMIC_RELEASE);
+    anySplitPipeline_.store(true, std::memory_order_relaxed);
 }
 
 bool Device::placeSplitPrograms(const SplitSource &source, PlacedProgram &fs, uint32_t &prologue,

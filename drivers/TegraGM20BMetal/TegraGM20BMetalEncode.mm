@@ -314,14 +314,20 @@ bool SwitchMetalRangeEncode::resources(size_t from, size_t to)
             rc->clean(buffer->_raw.cpu, buffer->_raw.length, write);
     };
     const auto visitBuffer = [&](const SwitchMetalRangeResource &use) {
-        pitchBuffer(use);
-        cleanBuffer(use);
+        if (__builtin_expect(use.facts.cpuBuffer != nullptr, 0)) {
+            pitchBuffer(use);
+            cleanBuffer(use);
+        }
         const bool write = (use.access & gm20b::ResourceUse::Write) != 0;
         const bool explicitWrite = write && (use.access & gm20b::ResourceUse::Explicit) != 0;
-        if (explicitWrite)
+        if (__builtin_expect(explicitWrite, 0))
             rc->namingResources(false);
-        useBuffer(rc, (__bridge SwitchMetalBuffer *)use.object, write);
-        if (explicitWrite)
+        __unsafe_unretained SwitchMetalBuffer *buffer = (__bridge SwitchMetalBuffer *)use.object;
+        if (__builtin_expect(buffer != nil && !buffer->_raw.volatileState && !buffer->_raw.purged, 1))
+            rc->use(buffer->_raw, write);
+        else
+            useBuffer(rc, buffer, write);
+        if (__builtin_expect(explicitWrite, 0))
             rc->namingResources(true);
     };
     const auto isNativePlane = [](const gm20b::Texture &t) {
@@ -334,17 +340,18 @@ bool SwitchMetalRangeEncode::resources(size_t from, size_t to)
     const bool trackAhead = !whole_;
     const bool seedShadows = ahead_ && (cb_->_sampledShadows || cb_->_standIns);
     const auto visitTexture = [&](const SwitchMetalRangeResource &use) {
-        pitchBuffer(use);
+        if (__builtin_expect(use.facts.cpuBuffer != nullptr, 0))
+            pitchBuffer(use);
         __unsafe_unretained SwitchMetalTexture *texture = (__bridge SwitchMetalTexture *)use.object;
         const bool writes = use.access & gm20b::ResourceUse::Write;
         const bool nativePlane = isNativePlane(texture->_raw);
         if (trackAhead && (use.access & gm20b::ResourceUse::Sample)) {
-            if (use.facts.roles & SwitchMetalResourceFacts::Converted) {
+            if (__builtin_expect((use.facts.roles & SwitchMetalResourceFacts::Converted) != 0, 0)) {
                 SwitchMetalTexture *owner = gm20bStorageOwner(texture);
                 if (std::find(planar.begin(), planar.end(), owner) == planar.end())
                     planar.push_back(owner);
             }
-            if (seedShadows) {
+            if (__builtin_expect(seedShadows, 0)) {
                 const gm20b::Texture &raw = texture->_raw;
                 if (raw.sampled || gm20b::xrPlanesPooled(raw))
                     fresh_.insert(texture);
@@ -352,7 +359,7 @@ bool SwitchMetalRangeEncode::resources(size_t from, size_t to)
                     standInFresh_.insert(gm20bStandInHolder(texture));
             }
         }
-        if (nativePlane) {
+        if (__builtin_expect(nativePlane, 0)) {
             hasNativePlane = true;
             const bool eligibleNativeWrite =
                 writes && !(use.access & gm20b::ResourceUse::Explicit) && !(use.access & gm20b::ResourceUse::Sample) &&
@@ -365,18 +372,27 @@ bool SwitchMetalRangeEncode::resources(size_t from, size_t to)
             }
         }
         if (writes || (use.access & gm20b::ResourceUse::Explicit) || !(use.access & gm20b::ResourceUse::Sample)) {
-            rc->requirePitch(texture->_raw.import, writes);
-            for (const gm20b::Texture *plane : {texture->_raw.luma, texture->_raw.chroma})
-                if (plane)
-                    rc->requirePitch(plane->import, writes);
+            if (__builtin_expect(texture->_raw.import != nullptr, 0))
+                rc->requirePitch(texture->_raw.import, writes);
+            if (__builtin_expect(texture->_raw.luma != nullptr || texture->_raw.chroma != nullptr, 0)) {
+                for (const gm20b::Texture *plane : {texture->_raw.luma, texture->_raw.chroma})
+                    if (plane && plane->import)
+                        rc->requirePitch(plane->import, writes);
+            }
         }
-        if (!nativePlane) {
-            cleanBuffer(use);
+        if (__builtin_expect(!nativePlane, 1)) {
+            if (__builtin_expect(use.facts.cpuBuffer != nullptr, 0))
+                cleanBuffer(use);
             const bool explicitWrite = writes && (use.access & gm20b::ResourceUse::Explicit) != 0;
-            if (explicitWrite)
+            if (__builtin_expect(explicitWrite, 0))
                 rc->namingResources(false);
-            useTexture(rc, texture, writes);
-            if (explicitWrite)
+            if (__builtin_expect(!texture->_levelsOwner && !texture->_raw.volatileState && !texture->_raw.purged &&
+                                     !texture->_buffer && !texture->_raw.luma && !texture->_raw.chroma,
+                                 1))
+                rc->use(texture->_raw, writes);
+            else
+                useTexture(rc, texture, writes);
+            if (__builtin_expect(explicitWrite, 0))
                 rc->namingResources(true);
         }
     };
@@ -581,47 +597,50 @@ uint32_t SwitchMetalRangeEncode::ineligible(size_t from, size_t until, size_t &s
         // range (verified again at resume() before the commit submits).
         uint32_t veto = 0;
         const bool checkShadows = ahead_ && (cb_->_sampledShadows || cb_->_standIns);
-        plan.forEachResource(at, end, SwitchMetalResourceKind::Texture, [&](const SwitchMetalRangeResource &use) {
-            if (veto || !(use.access & gm20b::ResourceUse::Sample))
-                return;
-            if (use.facts.roles & SwitchMetalResourceFacts::Converted) {
-                __unsafe_unretained SwitchMetalTexture *owner =
-                    gm20bStorageOwner((__bridge SwitchMetalTexture *)use.object);
-                uint32_t seed = 0;
-                uint64_t writes = 0, nativeGen = 0;
-                if (!convertedCurrentNow(rc_, owner, seed, writes, nativeGen) ||
-                    textureWrittenInRange(plan, from_, end, owner)) {
-                    veto = VetoPlanar;
+        if (__builtin_expect(checkShadows || (plan.rangeRoles(at, end) & SwitchMetalResourceFacts::Converted) != 0,
+                             0)) {
+            plan.forEachResource(at, end, SwitchMetalResourceKind::Texture, [&](const SwitchMetalRangeResource &use) {
+                if (veto || !(use.access & gm20b::ResourceUse::Sample))
                     return;
+                if (use.facts.roles & SwitchMetalResourceFacts::Converted) {
+                    __unsafe_unretained SwitchMetalTexture *owner =
+                        gm20bStorageOwner((__bridge SwitchMetalTexture *)use.object);
+                    uint32_t seed = 0;
+                    uint64_t writes = 0, nativeGen = 0;
+                    if (!convertedCurrentNow(rc_, owner, seed, writes, nativeGen) ||
+                        textureWrittenInRange(plan, from_, end, owner)) {
+                        veto = VetoPlanar;
+                        return;
+                    }
                 }
-            }
-            if (!checkShadows)
-                return;
-            __unsafe_unretained SwitchMetalTexture *t = (__bridge SwitchMetalTexture *)use.object;
-            const gm20b::Texture &raw = t->_raw;
-            if (raw.sampled || gm20b::xrPlanesPooled(raw) || raw.texelRows) {
-                if ((use.access & gm20b::ResourceUse::Write) ||
-                    (!fresh_.count(t) && !shadowCurrentNow(rc_, generation_, t)) ||
-                    textureWrittenInRange(plan, from_, end, gm20bStorageOwner(t))) {
-                    veto = VetoShadows;
+                if (!checkShadows)
                     return;
+                __unsafe_unretained SwitchMetalTexture *t = (__bridge SwitchMetalTexture *)use.object;
+                const gm20b::Texture &raw = t->_raw;
+                if (raw.sampled || gm20b::xrPlanesPooled(raw) || raw.texelRows) {
+                    if ((use.access & gm20b::ResourceUse::Write) ||
+                        (!fresh_.count(t) && !shadowCurrentNow(rc_, generation_, t)) ||
+                        textureWrittenInRange(plan, from_, end, gm20bStorageOwner(t))) {
+                        veto = VetoShadows;
+                        return;
+                    }
                 }
-            }
-            // During ahead_ we never inspect cb_->_xrStandIns (owned by the recording thread); TegraGM20BMetalCubic.mm
-            // halts ahead encoding with VetoShadows before any encoder that falls back to an xrPlanes stand-in.
-            if (raw.standIn && !raw.xrPlanes) {
-                __unsafe_unretained SwitchMetalTexture *holder = gm20bStandInHolder(t);
-                __unsafe_unretained SwitchMetalTexture *owner = gm20bStorageOwner(holder);
-                if ((use.access & gm20b::ResourceUse::Write) ||
-                    (!standInFresh_.count(holder) && !standInCurrentNow(rc_, generation_, holder)) ||
-                    textureWrittenInRange(plan, from_, end, owner)) {
-                    veto = VetoShadows;
-                    return;
+                // During ahead_ we never inspect cb_->_xrStandIns (owned by the recording thread); TegraGM20BMetalCubic.mm
+                // halts ahead encoding with VetoShadows before any encoder that falls back to an xrPlanes stand-in.
+                if (raw.standIn && !raw.xrPlanes) {
+                    __unsafe_unretained SwitchMetalTexture *holder = gm20bStandInHolder(t);
+                    __unsafe_unretained SwitchMetalTexture *owner = gm20bStorageOwner(holder);
+                    if ((use.access & gm20b::ResourceUse::Write) ||
+                        (!standInFresh_.count(holder) && !standInCurrentNow(rc_, generation_, holder)) ||
+                        textureWrittenInRange(plan, from_, end, owner)) {
+                        veto = VetoShadows;
+                        return;
+                    }
                 }
-            }
-        });
-        if (veto)
-            return veto;
+            });
+            if (veto)
+                return veto;
+        }
         if (op == OpRender && end > at && end <= until) {
             const auto &enc = plan.begin(at);
             if (!enc.hasNonDraw && !enc.hasZeroDraw) {
@@ -642,7 +661,7 @@ bool SwitchMetalRangeEncode::enter(size_t begin)
     const size_t end = cb_->_plan.encoderEnd(begin);
     if (!resources(begin, end))
         return false;
-    if (rc_->pitchAfterNativeRead()) {
+    if (__builtin_expect(rc_->hasNativeReads() && rc_->pitchAfterNativeRead(), 0)) {
         rc_->abandon();
         abandoned_ = true;
         return stop(VetoNative);

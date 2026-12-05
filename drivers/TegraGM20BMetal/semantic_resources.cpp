@@ -54,12 +54,14 @@ void SwitchMetalCommandPlan::classifyRange(Range &range)
     const UseSpan span = ownSpan(range.uses);
     range.resources.clear();
     range.first = {};
+    range.roles = 0;
     uint8_t maxKind = 0;
     bool sorted = true;
     for (uint32_t i = 0; i < span.count; ++i) {
         const auto &use = uses_.own(span.begin + i);
         const SwitchMetalResourceFacts *found = factsOf(use.object, use.slot);
         const SwitchMetalResourceFacts facts = found ? *found : SwitchMetalResourceFacts{};
+        range.roles |= facts.roles;
         const uint8_t kind = uint8_t(facts.kind);
         if (kind < maxKind)
             sorted = false;

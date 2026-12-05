@@ -226,7 +226,7 @@ const FormatInfo *formatInfo(uint32_t mtl)
 
 // ---- device: rings ----
 
-uint8_t *Device::alloc(Ring &r, uint32_t bytes, uint32_t align, uint64_t &va)
+uint8_t *Device::allocSlow(Ring &r, uint32_t bytes, uint32_t align, uint64_t &va)
 {
     uint64_t at = (r.head + align - 1) & ~uint64_t(align - 1);
     if (at + bytes > r.bo.bytes)
@@ -455,6 +455,7 @@ void Device::emitContext(Push &p)
             v = ~0u;
         emitDepthStencil(p, depthStencilRegs(DepthStencilDesc(), 0, 0, false, false), unknown);
         ds_ = unknown;
+        dsDefaultOff_ = true;
     }
     heldSegment_.lose();
     clampRangeHeld_ = false;

@@ -237,6 +237,8 @@ FreshEntries takeNamed(SwitchMetalCommandBuffer *cb, size_t from, size_t to)
 
 }  // namespace
 
+const std::atomic<bool> &gm20bFreshAny = gFresh.anyFlag();
+
 void establishFreshBuffer(SwitchMetalBuffer *b)
 {
     addWaiting(b);
@@ -347,7 +349,7 @@ FreshWrites::FreshWrites(SwitchMetalCommandBuffer *cb, size_t from, size_t to, g
     putBack(std::move(later));
 }
 
-bool FreshWrites::claim(SwitchMetalCommandBuffer *cb, size_t from, size_t to)
+bool FreshWrites::claimSlow(SwitchMetalCommandBuffer *cb, size_t from, size_t to)
 {
     if (!gFresh.any())
         return false;

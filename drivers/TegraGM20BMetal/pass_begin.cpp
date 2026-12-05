@@ -81,16 +81,28 @@ uint64_t CommandBuffer::zcullSlot(uint64_t zetaVa, uint64_t bytes, int &slot)
 
 void RenderEncoder::clearTouchedBindings()
 {
-    for (uint32_t stage = 0; stage < 2; stage++)
-        for (uint32_t slots = touched_.buffers[stage]; slots; slots &= slots - 1)
-            bufs_[stage][__builtin_ctz(slots)] = Bound{};
-    using Words = SlotMaskWords<StageTextureMask>;
-    for (uint32_t at = 0; at < 2; at++) {
-        for (size_t w = 0; w < Words::kWords; w++)
-            for (uint32_t slots = Words::word(touched_.textures[at], w); slots; slots &= slots - 1)
-                textures_[at][32 * w + __builtin_ctz(slots)] = nullptr;
-        for (uint32_t slots = touched_.samplers[at]; slots; slots &= slots - 1)
-            samplers_[at][__builtin_ctz(slots)] = nullptr;
+    const uint32_t anyScalar =
+        touched_.buffers[0] | touched_.buffers[1] | touched_.samplers[0] | touched_.samplers[1] | touched_.strides;
+    const bool anyTex = anySlot(touched_.textures[0]) || anySlot(touched_.textures[1]);
+    if (!anyScalar && !anyTex)
+        return;
+    if (touched_.buffers[0] | touched_.buffers[1]) {
+        for (uint32_t stage = 0; stage < 2; stage++)
+            for (uint32_t slots = touched_.buffers[stage]; slots; slots &= slots - 1)
+                bufs_[stage][__builtin_ctz(slots)] = Bound{};
+    }
+    if (anyTex) {
+        using Words = SlotMaskWords<StageTextureMask>;
+        for (uint32_t at = 0; at < 2; at++) {
+            for (size_t w = 0; w < Words::kWords; w++)
+                for (uint32_t slots = Words::word(touched_.textures[at], w); slots; slots &= slots - 1)
+                    textures_[at][32 * w + __builtin_ctz(slots)] = nullptr;
+        }
+    }
+    if (touched_.samplers[0] | touched_.samplers[1]) {
+        for (uint32_t at = 0; at < 2; at++)
+            for (uint32_t slots = touched_.samplers[at]; slots; slots &= slots - 1)
+                samplers_[at][__builtin_ctz(slots)] = nullptr;
     }
     for (uint32_t slots = touched_.strides; slots; slots &= slots - 1)
         vertexStrides_[__builtin_ctz(slots)] = UINT32_MAX;
@@ -102,22 +114,38 @@ void RenderEncoder::remake()
     static_assert(std::is_trivially_destructible_v<RenderEncoderPass>,
                   "RenderEncoderPass must be trivially destructible");
     const bool clearGeometry = !cb_ || cb_->geometryRevision_ == 0;
+    const bool wasDrawn = drew_;
     const uint32_t cold = coldDirty_;
     const uint16_t streams = streamsBound_;
     const uint8_t shadows = shadowMask_;
     const uint8_t memless = memorylessMask_;
     pass_.resetActive();
-    if (cold) {
+    if (__builtin_expect(cold != 0, 0)) {
         if (cold & kColdTess)
             tess_ = Tessellation{};
         if (cold & kColdAmp) {
             memset(amplificationViewports_, 0, sizeof(amplificationViewports_));
             memset(amplificationLayers_, 0, sizeof(amplificationLayers_));
+            heldAmplification_ = {~0u};
         }
         if (cold & kColdReach) {
             memset(reachScissor_, 0, sizeof(reachScissor_));
             memset(reachViewport_, 0, sizeof(reachViewport_));
         }
+        if (cold & kColdZcull)
+            zcull_ = ZcullPass{};
+        if (cold & kColdSeparate)
+            separate_ = SeparateZeta{};
+        if (cold & kColdDepthBias)
+            depthBias_ = DepthBiasFactors{};
+        if (cold & kColdCandidate)
+            candidate_ = DrawTiming{};
+        if (cold & kColdDs) {
+            ds_ = DepthStencilDesc{};
+            stencilRef_[0] = stencilRef_[1] = 0;
+        }
+        if (cold & kColdBlend)
+            memset(blendColor_, 0, sizeof(blendColor_));
     }
     for (uint16_t s = streams; s; s &= uint16_t(s - 1)) {
         const uint32_t idx = uint32_t(__builtin_ctz(s));
@@ -131,31 +159,39 @@ void RenderEncoder::remake()
     auto *const pass = static_cast<RenderEncoderPass *>(this);
     new (pass) RenderEncoderPass();
     clearTouchedBindings();
-    descriptors_.resetLight();
-    if (spillUploads_) {
-        (*spillUploads_)[0].forget();
-        (*spillUploads_)[1].forget();
+    if (wasDrawn) {
+        descriptors_.resetLight();
+        if (__builtin_expect(spillUploads_ != nullptr, 0)) {
+            (*spillUploads_)[0].forget();
+            (*spillUploads_)[1].forget();
+        }
+        if (__builtin_expect(wideDescriptors_ != nullptr, 0))
+            wideDescriptors_->forget();
+        descriptorBinding_.reset();
     }
-    if (wideDescriptors_)
-        wideDescriptors_->forget();
-    descriptorBinding_.reset();
-    views_.reset();
-    if (visibility_)
+    if (__builtin_expect(views_.viewports != 1 || views_.scissors != 1 || views_.dirtyViewports ||
+                             views_.dirtyScissors || views_.swizzled != 1,
+                         0))
+        views_.reset();
+    if (__builtin_expect(visibility_ != nullptr, 0))
         visibility_->clear();
     written_.clear();
     written_.clearRopLayers();
     planned_.reset();
-    bodies_.clear();
-    rects_.clear();
-    initialClears_.clear();
-    tiles_.clear();
-    if (clearGeometry)
+    if (!bodies_.empty())
+        bodies_.clear();
+    if (!rects_.empty())
+        rects_.clear();
+    if (!initialClears_.empty())
+        initialClears_.clear();
+    if (!tiles_.empty())
+        tiles_.clear();
+    if (__builtin_expect(clearGeometry, 0))
         geometryCache_.clear();
 }
 
 RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
 {
-    const PassMemorylessHints memorylessHints = std::exchange(gPassMemorylessHints, {});
     const auto refused = [why](const char *rule) -> RenderEncoder * {
         if (why)
             *why = rule;
@@ -169,10 +205,99 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
     e.bindingRevision_ = ++geometryRevision_;
     e.cb_ = this;
     e.dev_ = dev_;
-    e.pass_.copyActiveFrom(pass);
     e.mayFetch_ = pass.mayFetch;
     SWITCH_METAL_PROFD(e.prologueMark_ = dev_->spans_.reserve());
     SWITCH_METAL_DIAGNOSTIC(if (drawTimes_) e.timePassBegin());
+    const Texture *const t0 = pass.count == 1 ? pass.color[0].texture : nullptr;
+    if (__builtin_expect(t0 && !pass.depthStencil.texture && !pass.hiddenZeta && !pass.separate.stencil &&
+                             pass.layers <= 1 && t0->blockLinear && t0->renderable && !t0->memoryless &&
+                             !t0->shadowTarget && !t0->zetaPages && !t0->zeta && !t0->rotation && t0->samples <= 1 &&
+                             !pass.positions.count && pass.noWrittenPlanes,
+                         1)) {
+        e.pass_.color[0] = pass.color[0];
+        e.pass_.count = 1;
+        e.pass_.depthStencil.texture = nullptr;
+        e.pass_.separate.stencil = nullptr;
+        e.pass_.biasDepthBits = pass.biasDepthBits;
+        e.pass_.width = pass.width;
+        e.pass_.height = pass.height;
+        e.pass_.storageMask = pass.storageMask;
+        e.pass_.arrayedStorageMask = pass.arrayedStorageMask;
+        e.pass_.positions.count = 0;
+        e.pass_.hiddenZeta = false;
+        e.pass_.layers = 1;
+        e.pass_.drawn = pass.drawn;
+        e.pass_.metalDraws = pass.metalDraws;
+        e.pass_.mayFetch = pass.mayFetch;
+        e.samples_ = 1;
+        e.rasterSamples_ = 1;
+        e.areaW_ = pass.width ? std::min(t0->width, pass.width) : t0->width;
+        e.areaH_ = pass.height ? std::min(t0->height, pass.height) : t0->height;
+        encodersOpened_++;
+        use(*t0, true);
+        const ColorAttachment &a = e.pass_.color[0];
+        bool hasStoredDontCare = false, hasStoredClear = false, hasNarrowable = false;
+        if (a.load != ColorAttachment::Load) {
+            e.attachmentWrites_.rop = 1u;
+            e.clearableMask_ = 1u;
+            if (__atomic_load_n(&t0->ropBlendSerial, __ATOMIC_RELAXED) != 0)
+                __atomic_store_n(&t0->ropBlendSerial, uint64_t(0), __ATOMIC_RELAXED);
+            if (a.load == ColorAttachment::Clear) {
+                hasStoredClear = a.store;
+                hasNarrowable = clearSeenOnlyByDraws(a.store, 1, false, e.pass_.drawn);
+            } else {
+                hasStoredDontCare = a.store;
+            }
+        }
+        e.passHasVolatileColor_ = t0->storageRange().gpuVolatile;
+        e.trackRects_ = hasStoredDontCare && !hasStoredClear;
+        e.whole_ = !e.trackRects_ && !hasNarrowable;
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+        e.probeFetchRung_ = dev_->probeFetchRung.load(std::memory_order_relaxed);
+        e.fetchBarrierMode_ = uint8_t(dev_->fetchBarrier.load(std::memory_order_relaxed));
+#endif
+#if SWITCH_METAL_DIAGNOSTICS
+        e.probeNvn_ = dev_->probeNvn.load(std::memory_order_relaxed);
+        e.probeZcullKeep_ = dev_->probeZcullKeep.load(std::memory_order_relaxed);
+#endif
+        if (e.attachmentWrites_.rop && e.mayFetch_) {
+            DrawGeometry cleared;
+            cleared.limit = {0, 0, e.areaW_, e.areaH_};
+            e.written_.add(cleared);
+        }
+        e.depthRange_[0] = 0.0f;
+        e.depthRange_[1] = 1.0f;
+        e.spillDirty_ = true;
+        e.vp_[0] = 0.0;
+        e.vp_[1] = 0.0;
+        e.vp_[2] = double(e.areaW_);
+        e.vp_[3] = double(e.areaH_);
+        e.defaultViewport_ = true;
+        e.defaultViewportWordsReady_ = false;
+        e.viewportDirty_ = true;
+        e.views_.viewports = 1;
+        e.sc_[0] = 0;
+        e.sc_[1] = 0;
+        e.sc_[2] = e.areaW_;
+        e.sc_[3] = e.areaH_;
+        e.scissor_[0] = e.areaW_ << 16;
+        e.scissor_[1] = e.areaH_ << 16;
+        e.scissorDirty_ = true;
+        e.views_.scissors = 1;
+        e.extrasAtBegin_ = extrasLive_;
+        if (__builtin_expect(extrasLive_ != nullptr, 0)) {
+            heldSegment_.lose();
+            SWITCH_METAL_DIAGNOSTIC(dev_->stats.segmentExtrasLosses++);
+            extrasLive_ = nullptr;
+        } else {
+            heldSegment_.passBoundary();
+        }
+        passes++;
+        inRender_ = true;
+        return &e;
+    }
+    const PassMemorylessHints memorylessHints = std::exchange(gPassMemorylessHints, {});
+    e.pass_.copyActiveFrom(pass);
     // the render hardware takes one memory layout for all of a pass's color targets (nvk_rendering_linear): block-linear when
     // one of them is, or is a pitch target the hardware cannot take (rendered through a shadow either way), or beside a zeta,
     // its pitch ones then rendered through block-linear shadows as NVK does, or when every one is memoryless; memoryless ones
@@ -394,6 +519,7 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
             backings_.push_back(b);
         }
         e.separate_ = pass.separate;
+        e.coldDirty_ |= RenderEncoder::kColdSeparate;
         e.separateTemp_ = temporary;
         backings_.push_back(temporary);
     }
@@ -474,6 +600,7 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
     // (a mixed pass keeps zcull off: which sample layout its regions take under target-independent rasterisation is not
     // in the class header)
     if (activeZeta) {
+        e.coldDirty_ |= RenderEncoder::kColdZcull;
         ZcullAsk zask;
         zask.on = dev_->zcullOn_ && e.rasterSamples_ <= e.samples_;
 #if SWITCH_METAL_DIAGNOSTICS
@@ -521,11 +648,8 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
         cleared.limit = {0, 0, e.areaW_, e.areaH_};
         e.written_.add(cleared);
     }
-    // the body goes straight into the push ring; the pass prologue (targets, clears) is written at end() and runs first
-    e.reserve();
+    // the body goes straight into the push ring on first emit; the pass prologue (targets, clears) is written at end()
     {
-        const float wf = float(e.areaW_), hf = float(e.areaH_);
-        const float halfW = 0.5f * wf, halfNegH = 0.5f * (-hf);
         e.depthRange_[0] = 0.0f;
         e.depthRange_[1] = 1.0f;
         e.spillDirty_ = true;
@@ -533,15 +657,8 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
         e.vp_[1] = 0.0;
         e.vp_[2] = double(e.areaW_);
         e.vp_[3] = double(e.areaH_);
-        e.viewport_[0] = fbits(halfW);
-        e.viewport_[1] = fbits(halfNegH);
-        e.viewport_[2] = 0x3f800000u;
-        e.viewport_[3] = e.viewport_[0];
-        e.viewport_[4] = fbits(hf + halfNegH);
-        e.viewport_[5] = 0u;
-        const uint32_t cw = std::min(e.areaW_, 65535u), ch = std::min(e.areaH_, 65535u);
-        e.viewport_[6] = cw << 16;
-        e.viewport_[7] = ch << 16;
+        e.defaultViewport_ = true;
+        e.defaultViewportWordsReady_ = false;
         e.viewportDirty_ = true;
         e.views_.viewports = 1;
         e.sc_[0] = 0;

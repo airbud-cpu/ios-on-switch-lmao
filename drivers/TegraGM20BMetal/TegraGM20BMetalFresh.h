@@ -16,6 +16,7 @@ void establishFreshBuffer(SwitchMetalBuffer *b);
 // ahead of its first use
 bool freshFills(SwitchMetalTexture *t, MTLTextureDescriptor *d);
 bool gm20bHasFreshPending();
+extern const std::atomic<bool> &gm20bFreshAny;
 // Whether `cb`'s recorded operations name any texture or buffer currently waiting for its first contents
 bool gm20bCommandBufferNamesFresh(SwitchMetalCommandBuffer *cb);
 // How many textures and buffers wait for their first use: for a diagnostic, as it takes the queue's lock
@@ -32,11 +33,17 @@ public:
     ~FreshWrites();
     // An encode ahead's encoder [from, to): the fresh textures it names first taken; whether one of them needs its contents
     // written (written(): in a blit of its own, after the encoder before it ended and ahead of this one)
-    bool claim(SwitchMetalCommandBuffer *cb, size_t from, size_t to);
+    bool claim(SwitchMetalCommandBuffer *cb, size_t from, size_t to)
+    {
+        if (__builtin_expect(!gm20bFreshAny.load(std::memory_order_acquire), 1))
+            return false;
+        return claimSlow(cb, from, to);
+    }
     void written(gm20b::CommandBuffer &rc);
     void submitted(SwitchMetalCommandBuffer *cb);
 
 private:
+    bool claimSlow(SwitchMetalCommandBuffer *cb, size_t from, size_t to);
     std::vector<id> handled_, pending_;
     bool submitted_ = false;
 };

@@ -203,6 +203,7 @@ class SwitchMetalCommandPlan {
     struct Range {
         size_t from = 0, to = 0;
         uint32_t uses = 0;
+        uint8_t roles = 0;
         std::vector<void *> pipelines, variants;
         std::vector<size_t> computes;
         std::vector<SwitchMetalRangeResource> resources;
@@ -1216,6 +1217,12 @@ public:
         const size_t index = size_t(kind);
         for (uint32_t i = range.first[index]; i < range.first[index + 1]; ++i)
             visit(range.resources[i]);
+    }
+
+    uint8_t rangeRoles(size_t from, size_t to) const
+    {
+        const Range *found = findRange(from, to);
+        return found ? found->roles : 0;
     }
 
     // every resource of the range [from, to) prepareRange cached, with its facts; false: none cached

@@ -508,7 +508,7 @@ bool RenderEncoder::drawIndexed(uint32_t primitive, uint32_t count, uint32_t ind
     const uint64_t fetchEnd = offset < ib->length ? (ib->length + 3) & ~uint64_t(3) : ib->length,
                    inside = fetchEnd > offset ? (fetchEnd - offset) / indexSize : 0;
     Buffer zero;
-    zero.hostVisible = false;
+    bool isZero = false;
     drawIndexCpuSafe_ = false;
     // the index fetch's last byte: the draw's last index where the buffer holds every one, else the buffer's fetch end,
     // the hardware reading index 0 past it (caps row 3D-B11); a draw of no index the buffer holds reads the zero page under
@@ -521,27 +521,35 @@ bool RenderEncoder::drawIndexed(uint32_t primitive, uint32_t count, uint32_t ind
 #else
     constexpr uint32_t probedLimit = 0;
 #endif
-    if (probedLimit) {
+    if (__builtin_expect(probedLimit != 0, 0)) {
         indexLimit = probedLimit;
-    } else if (count > inside && !inside) {
-        zero.va = dev_->zero_.va;
-        zero.cpu = dev_->zero_.cpu;
-        zero.length = dev_->zero_.bytes;
-        ib = &zero;
-        indexLimit = std::min<uint64_t>(indexLimit, dev_->zero_.bytes);
-        drawIndexCpuSafe_ = uint64_t(count) * indexSize <= dev_->zero_.bytes;
-        offset = 0;
-    } else if (count > inside) {
-        indexLimit = fetchEnd - offset;
+    } else if (__builtin_expect(count > inside, 0)) {
+        if (!inside) {
+            zero.hostVisible = false;
+            zero.va = dev_->zero_.va;
+            zero.cpu = dev_->zero_.cpu;
+            zero.length = dev_->zero_.bytes;
+            ib = &zero;
+            isZero = true;
+            indexLimit = std::min<uint64_t>(indexLimit, dev_->zero_.bytes);
+            drawIndexCpuSafe_ = uint64_t(count) * indexSize <= dev_->zero_.bytes;
+            offset = 0;
+        } else {
+            indexLimit = fetchEnd - offset;
+        }
     }
-    cb_->use(*ib, false);
-    if (ib->gpuVolatile)
-        cb_->noteVolatileShaderInput();
-    // Never scan potentially GPU-produced indices to choose a CPU cache range. Cached vertex bindings are
-    // cleaned conservatively below; WC vertices need no clean.
+    const uint64_t va = ib->va + offset, last = va + indexLimit - 1;
+    const bool sameIb = !isZero && ib == ibBuf_ && va == ibVa_ && last == ibEnd_ && indexSize == ibSize_;
     const uint8_t *at = ib->cpu + offset;
-    if (ib->hostVisible && !ib->wc)
-        cb_->clean(at, std::min<uint64_t>(indexLimit, uint64_t(count) * indexSize));
+    if (!sameIb) {
+        cb_->use(*ib, false);
+        if (ib->gpuVolatile)
+            cb_->noteVolatileShaderInput();
+        // Never scan potentially GPU-produced indices to choose a CPU cache range. Cached vertex bindings are
+        // cleaned conservatively below; WC vertices need no clean.
+        if (ib->hostVisible && !ib->wc)
+            cb_->clean(at, std::min<uint64_t>(indexLimit, uint64_t(count) * indexSize));
+    }
     drawIndices_ = at;
     drawIndexSize_ = indexSize;
     drawIndexCount_ = count;
@@ -578,17 +586,19 @@ bool RenderEncoder::drawIndexed(uint32_t primitive, uint32_t count, uint32_t ind
     drawIndices_ = nullptr;
     if (!prepared)
         return skippedDraw();
-    const uint64_t va = ib->va + offset, last = va + indexLimit - 1;
-    if (va != ibVa_ || last != ibEnd_ || indexSize != ibSize_) {
-        p_.inc(INDEX_BUFFER_A, {uint32_t(va >> 32), uint32_t(va), uint32_t(last >> 32), uint32_t(last)});
-        p_.m(DA_PRIMITIVE_RESTART_INDEX, indexSize == 2 ? 0xffffu : 0xffffffffu);
-        cb_->restart_ = indexSize == 2 ? 0xffffu : 0xffffffffu;
-        p_.m(INDEX_BUFFER_E, indexSize == 2 ? 1 : 2);  // INDEX_SIZE TWO_BYTES / FOUR_BYTES
-        ibVa_ = va;
-        ibEnd_ = last;
-        ibSize_ = indexSize;
+    if (!sameIb) {
+        if (va != ibVa_ || last != ibEnd_ || indexSize != ibSize_) {
+            p_.inc(INDEX_BUFFER_A, {uint32_t(va >> 32), uint32_t(va), uint32_t(last >> 32), uint32_t(last)});
+            p_.m(DA_PRIMITIVE_RESTART_INDEX, indexSize == 2 ? 0xffffu : 0xffffffffu);
+            cb_->restart_ = indexSize == 2 ? 0xffffu : 0xffffffffu;
+            p_.m(INDEX_BUFFER_E, indexSize == 2 ? 1 : 2);  // INDEX_SIZE TWO_BYTES / FOUR_BYTES
+            ibVa_ = va;
+            ibEnd_ = last;
+            ibSize_ = indexSize;
+        }
+        ibBuf_ = isZero ? nullptr : ib;
     }
-    const MixedDraw mixed = mixedForm(*emitted_);
+    const MixedDraw mixed = __builtin_expect(rasterSamples_ <= samples_, 1) ? MixedDraw::Whole : mixedForm(*emitted_);
     const bool split = splitsSamples(mixed);
     const uint32_t drawnInstances = amplifies() ? instances * amplifications_ : instances;
     const auto laterSamples = [&] {
@@ -615,7 +625,12 @@ bool RenderEncoder::drawIndexed(uint32_t primitive, uint32_t count, uint32_t ind
         cb_->draws++;
         return true;
     }
-    if (drawnWhole(*pl)) {
+    if (dev_->compositorClass() && !amplifies() && !(pl->viewportIndex && views_.viewports > 1)) {
+        if (p_.room() < kInstanceWords)
+            reserve();
+        mme::draw(p_, params_, true, 0, count, instances, uint32_t(baseVertex), baseInstance);
+        finishDraw(count, drawnInstances);
+    } else if (drawnWhole(*pl)) {
         wholeDraw(*pl, true, 0, count, instances, uint32_t(baseVertex), baseInstance);
         finishDraw(count, drawnInstances);
     } else {

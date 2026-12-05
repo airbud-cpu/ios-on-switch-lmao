@@ -79,16 +79,31 @@ void applyObjects(const ObjectSnapshots<N> &table, uint32_t from, uint32_t to, S
 #endif
         return;
     }
+    if (!hasOld) {
+        const auto *chunks = table.chunksData(own);
+        const auto &toHeader = toEntry.header;
+#if SWITCH_METAL_PROF
+        cursor.slotsCompared += N;
+        cursor.slotsInTables += N;
+#endif
+        forEachSlot(toSet, [&](uint32_t slot) {
+            apply(slot, chunks[toHeader[slot / K]][slot % K]);
+        });
+        return;
+    }
+    using Mask = typename ObjectSnapshots<N>::Mask;
+    const Mask edited = to == from + 1 ? toEntry.changed : everySlot<Mask>();
+    const Mask slots = slotsToCompare(edited, from, N, cursor) & toSet;
+    if (!anySlot(slots))
+        return;
     const auto *chunks = table.chunksData(own);
     const auto &toHeader = toEntry.header;
-    const auto &fromEntry = entries[hasOld ? from : to];
+    const auto &fromEntry = entries[from];
     const auto &fromHeader = fromEntry.header;
     const auto fromSet = fromEntry.bound;
-    using Mask = typename ObjectSnapshots<N>::Mask;
-    const Mask edited = hasOld ? (to == from + 1 ? toEntry.changed : everySlot<Mask>()) : everySlot<Mask>();
-    forEachSlot(slotsToCompare(edited, from, N, cursor) & toSet, [&](uint32_t slot) {
+    forEachSlot(slots, [&](uint32_t slot) {
         void *cur = chunks[toHeader[slot / K]][slot % K];
-        if (!hasOld || !hasSlot(fromSet, slot) || cur != chunks[fromHeader[slot / K]][slot % K])
+        if (!hasSlot(fromSet, slot) || cur != chunks[fromHeader[slot / K]][slot % K])
             apply(slot, cur);
     });
 }

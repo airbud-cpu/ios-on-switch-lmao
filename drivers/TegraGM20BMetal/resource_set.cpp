@@ -63,15 +63,24 @@ uint32_t registered(const std::vector<TegraGM20BAbiSurfaceUse> &uses, uint64_t h
 }
 }  // namespace
 
-const SetMember *SetView::find(uint64_t va, uint64_t bytes) const
+const SetMember *SetView::findSlow(uint64_t va, uint64_t bytes) const
 {
     const auto after = std::upper_bound(members.begin(), members.end(), va, [](uint64_t at, const SetMember &m) {
         return at < m.va;
     });
     if (after == members.begin())
         return nullptr;
-    const SetMember &m = *std::prev(after);
-    return va - m.va < m.bytes && bytes <= m.bytes - (va - m.va) ? &m : nullptr;
+    const auto it = std::prev(after);
+    const SetMember &m = *it;
+    if (va - m.va < m.bytes && bytes <= m.bytes - (va - m.va)) {
+        const uint32_t idx = uint32_t(it - members.begin());
+        if (findHint_[0] != idx) {
+            findHint_[1] = findHint_[0];
+            findHint_[0] = idx;
+        }
+        return &m;
+    }
+    return nullptr;
 }
 
 const SetMember *SetView::findHandle(uint64_t handle) const
