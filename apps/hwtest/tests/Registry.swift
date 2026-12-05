@@ -202,8 +202,10 @@ public enum Registry {
         UISceneTests.all + [VideoAlphaTest()] + PacingTests.all
             + [
                 ScalePacingTest(), TitleScrollTest(), AnimTimingTest(), GPUCompositorBreakdownTest(),
-                CCWidgetsPacingTest(), TouchScrollABTest(),
+                CCWidgetsPacingTest(),
             ]
+            + HitchTheoryTests.all
+            + [TouchScrollABTest()]
 
     public static let all: [any HWTest] =
         [CPUAsyncTimersTest(), RegDumpQuietTest()] + gpuScenes + metal + gm20bRoutes + GPUPathTests.all
