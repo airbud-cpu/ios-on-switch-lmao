@@ -1,8 +1,8 @@
-// madvise(MADV_FREE_REUSABLE) of one page, the call libmalloc makes each time it frees one: 7 a frame on Core
-// Animation's render thread and 1600 a second across the system on boot C04955F1. What the kernel may do for that
-// page, as a source guard on both trees. Per page: no allocation, no zero fill, eight PTE stores (the page's four
-// entries twice: the second pass clears a marker bit), one barrier, one invalidate of the four entries and one
-// synchronise.
+// madvise(MADV_FREE_REUSABLE) of one or more pages, the call libmalloc makes when freeing chunks. What the kernel may
+// do, as a source guard on both trees. Per single-mapped page: no allocation, no zero fill, four PTE stores (skipping
+// pass 2 and the marker bit), one barrier, one invalidate and one synchronise. Multi-page ranges coalesce PTE barrier,
+// TLBI and synchronise via pmap_clear_refmod_range_options, bailing out before unfolding contiguous hints under
+// PMAP_LOCK_SHARED. Delayed work that only clears/sets reference or wakes pages skips VM_CHECK_MEMORYSTATUS.
 #include <gtest/gtest.h>
 
 #include <string>
@@ -48,24 +48,71 @@ TEST(XnuMadviseReusableSource, SmallRangesTakeNoDelayedWorkContext)
     }
 }
 
-TEST(XnuMadviseReusableSource, ClearingAPagesBitsIsOneBarrierOneInvalidateOneSynchronise)
+TEST(XnuMadviseReusableSource, ClearingAPagesBitsIsOnePassOneBarrierOneInvalidateOneSynchronise)
 {
     for (const char *tree : kTrees) {
         SCOPED_TRACE(tree);
         const std::string pmapC = SourceText(std::string(tree) + "/osfmk/arm/pmap/pmap.c");
         const std::string body = Body(pmapC, "arm_force_fast_fault_with_flush_range(\n\tppnum_t         ppnum,");
 
-        /* Pass 1 stores the page's four entries with a marker on those to invalidate; pass 2 clears the marker. */
+        /* Single-mapped pages skip the marker and pass 2; shared pages still clear the marker in pass 2. */
         EXPECT_EQ(Count(body, "write_pte_fast(pte_p, tmplate);"), 1u);
         EXPECT_EQ(Count(body, "write_pte_fast(pte_p, spte);"), 1u);
+        EXPECT_NE(
+            body.find("if (orig_pve_p == PV_ENTRY_NULL) {\n\t\t\t\t\t\tsingle_pmap = pmap;\n\t\t\t\t\t\tsingle_va = va;"),
+            std::string::npos);
+        EXPECT_NE(body.find("if (single_pmap != PMAP_NULL) {\n"
+                            "\t\t\tpmap_get_pt_ops(single_pmap)->flush_tlb_region_async(single_va,"),
+                  std::string::npos);
         EXPECT_EQ(Count(body, "FLUSH_PTE_STRONG();"), 1u);
-        EXPECT_EQ(Count(body, "flush_tlb_region_async("), 1u);
+        EXPECT_EQ(Count(body, "flush_tlb_region_async("), 2u);
         EXPECT_NE(body.find("pt_attr_page_size(pmap_get_pt_attr(pmap)) * PAGE_RATIO, pmap, true, false);"),
                   std::string::npos);
         EXPECT_EQ(Count(body, "sync_tlb_flush();"), 1u);
-        /* A block is unfolded only through the walker, which a page never mapped with the hint leaves at once. */
+        /* A block is unfolded only through the walker, or bailed out when flush_range holds PMAP_LOCK_SHARED. */
         EXPECT_EQ(Count(body, "switch_pmap_hint_unfold_locked("), 0u);
         EXPECT_EQ(Count(body, "switch_pmap_pv_unfold_hints_ex(pai, mode, options, false);"), 1u);
+        EXPECT_NE(body.find("if (__improbable(flush_range != NULL && switch_hint_managed_test(phys))) {\n"
+                            "\t\t\t\tflush_range->ptfr_unfold_pn = ppnum;\n"
+                            "\t\t\t\tpvh_unlock(pai);\n"
+                            "\t\t\t\treturn FALSE;"),
+                  std::string::npos);
+    }
+}
+
+TEST(XnuMadviseReusableSource, BulkRefmodClearIsEnabledAndDeadlockFreeWithoutRangeTlbi)
+{
+    for (const char *tree : kTrees) {
+        SCOPED_TRACE(tree);
+        const std::string pmapC = SourceText(std::string(tree) + "/osfmk/arm/pmap/pmap.c");
+        const std::string rangeEntry = Body(pmapC, "pmap_clear_refmod_range_options(\n");
+        const std::string twig = Body(pmapC, "phys_attribute_clear_twig_internal(\n");
+        const std::string range = Body(pmapC, "phys_attribute_clear_range_internal(\n");
+
+        EXPECT_EQ(Count(rangeEntry, "__ARM_RANGE_TLBI__"), 0u);
+        EXPECT_NE(rangeEntry.find("phys_attribute_clear_range(pmap, start, end, bits, options);"), std::string::npos);
+        EXPECT_NE(twig.find("curr_pte_p += PAGE_RATIO, va += pmap_vm_page_size"), std::string::npos);
+        EXPECT_NE(twig.find("pte == ARM_PTE_EMPTY || ARM_PTE_IS_COMPRESSED(pte, curr_pte_p)"), std::string::npos);
+        EXPECT_NE(twig.find("if (__improbable(flush_range->ptfr_unfold_pn != 0)) {\n\t\t\t\t\treturn va;"),
+                  std::string::npos);
+        EXPECT_NE(range.find("FLUSH_PTE_STRONG();"), std::string::npos);
+        EXPECT_NE(range.find("flush_range.ptfr_flush_end - flush_range.ptfr_flush_start"), std::string::npos);
+        EXPECT_NE(range.find("phys_attribute_clear_internal(flush_range.ptfr_unfold_pn, bits, options, NULL);"),
+                  std::string::npos);
+    }
+}
+
+TEST(XnuMadviseReusableSource, ReferenceOnlyDelayedWorkSkipsMemorystatusCheck)
+{
+    for (const char *tree : kTrees) {
+        SCOPED_TRACE(tree);
+        const std::string vmRes = SourceText(std::string(tree) + "/osfmk/vm/vm_resident.c");
+        const std::string body = Body(vmRes, "vm_page_do_delayed_work(\n");
+
+        EXPECT_NE(body.find("any_mask |= dwp->dw_mask;"), std::string::npos);
+        EXPECT_NE(body.find("DW_clear_reference | DW_set_reference | DW_clear_busy | DW_PAGE_WAKEUP"),
+                  std::string::npos);
+        EXPECT_EQ(Count(body, "VM_CHECK_MEMORYSTATUS;"), 1u);
     }
 }
 
