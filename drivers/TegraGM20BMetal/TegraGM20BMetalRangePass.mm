@@ -291,9 +291,9 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
     size_t sub = at;
     for (; sub == at || (sub < to_ && gm20bContinuesPass(cb, sub));
          sub = (own ? cb->_plan.ownBegin(sub).end : cb->_plan.begin(sub).end)) {
+        const auto &subHeader = sub == at ? header : (own ? cb->_plan.ownBegin(sub) : cb->_plan.begin(sub));
         const SwitchMetalPass &subPass =
-            sub == at ? pass
-                      : (own ? cb->_passes.own(cb->_plan.ownBegin(sub).pass) : cb->_passes[cb->_plan.begin(sub).pass]);
+            sub == at ? pass : (own ? cb->_passes.own(subHeader.pass) : cb->_passes[subHeader.pass]);
         if (sampledShadows_)
             refresh(sub);
         if (standIns_ && !standIns(sub))
@@ -304,7 +304,8 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
             if (!imagePlanes(sub, p))
                 return false;
         }
-        passStorageMasks(cb, sub, p, own);
+        if (subHeader.rasterCount)
+            passStorageMasks(cb, sub, p, own);
         p.hiddenZeta |= subPass.testsHiddenZeta;
         shaderTestsDepth |= subPass.shaderTestsDepth;
         testsStencil |= subPass.testsStencil;
@@ -387,7 +388,8 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
                                  raw.nativePlane == ~0u && !raw.standIn && !raw.xrPlanes && !raw.texelRows &&
                                  !raw.rotation && !raw.sampled && !raw.ycbcr && !raw.luma && !raw.chroma &&
                                  !raw.volatileState && !raw.purged && !t->_levelsOwner && !t->_buffer &&
-                                 !gm20b::formatStandIn(raw.format),
+                                 (raw.format == 80 || raw.format == 70 || raw.format == 115 || raw.format == 81 ||
+                                  raw.format == 71 || !gm20b::formatStandIn(raw.format)),
                              1)) {
             if (!fresh_.empty())
                 fresh_.erase(t);
@@ -404,10 +406,19 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
             p.color[j].discard = !p.color[j].store;
             if (a.load == MTLLoadActionClear) {
                 const MTLClearColor k = a.clear;
-                const double exact[4] = {k.red, k.green, k.blue, k.alpha};
-                if (!gm20b::integerClearSlots(raw.format, exact, p.color[j].clear))
-                    for (int c = 0; c < 4; c++)
-                        p.color[j].clear[c] = float(exact[c]);
+                if (__builtin_expect(raw.format == 80 || raw.format == 70 || raw.format == 115 || raw.format == 81 ||
+                                         raw.format == 71,
+                                     1)) {
+                    p.color[j].clear[0] = float(k.red);
+                    p.color[j].clear[1] = float(k.green);
+                    p.color[j].clear[2] = float(k.blue);
+                    p.color[j].clear[3] = float(k.alpha);
+                } else {
+                    const double exact[4] = {k.red, k.green, k.blue, k.alpha};
+                    if (!gm20b::integerClearSlots(raw.format, exact, p.color[j].clear))
+                        for (int c = 0; c < 4; c++)
+                            p.color[j].clear[c] = float(exact[c]);
+                }
             }
             p.count = j + 1;
             continue;
@@ -604,22 +615,30 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
             texelRowsTargets(pass);
     }
     p.metalDraws = true;
-    uint8_t candidateColors = 0;
-    for (uint32_t j = 0; j < p.count && j < 8; ++j)
-        if (const gm20b::Texture *t = p.color[j].texture;
-            t && t->memoryless && p.color[j].load != gm20b::ColorAttachment::Load && !p.color[j].store &&
-            !((p.storageMask | p.arrayedStorageMask) >> j & 1))
-            candidateColors |= uint8_t(1u << j);
-    for (const auto &r : resolves_)
-        candidateColors &= uint8_t(~(1u << r.attachment));
-    for (const auto &ft : formatTargets_)
-        candidateColors &= uint8_t(~(1u << ft.second));
-    const bool candidateZeta = p.depthStencil.texture && p.depthStencil.texture->memoryless && !p.separate.stencil &&
-                               !p.depthStencil.loaded && !p.depthStencil.stored && !p.depthStencil.resolved &&
-                               !p.hiddenZeta && !shaderTestsDepth && !testsStencil;
-    const gm20b::PassMemorylessHints hints =
-        passMemorylessHints(cb, at, fusedEnd, fuseLimit, own, candidateColors, candidateZeta);
-    gm20b::ScopedPassMemorylessHints memorylessHints(hints);
+    std::optional<gm20b::ScopedPassMemorylessHints> memorylessHints;
+    if (__builtin_expect(
+            p.count != 1 || p.depthStencil.texture != nullptr || (p.color[0].texture && p.color[0].texture->memoryless),
+            0)) {
+        uint8_t candidateColors = 0;
+        for (uint32_t j = 0; j < p.count && j < 8; ++j)
+            if (const gm20b::Texture *t = p.color[j].texture;
+                t && t->memoryless && p.color[j].load != gm20b::ColorAttachment::Load && !p.color[j].store &&
+                !((p.storageMask | p.arrayedStorageMask) >> j & 1))
+                candidateColors |= uint8_t(1u << j);
+        for (const auto &r : resolves_)
+            candidateColors &= uint8_t(~(1u << r.attachment));
+        for (const auto &ft : formatTargets_)
+            candidateColors &= uint8_t(~(1u << ft.second));
+        const bool candidateZeta = p.depthStencil.texture && p.depthStencil.texture->memoryless &&
+                                   !p.separate.stencil && !p.depthStencil.loaded && !p.depthStencil.stored &&
+                                   !p.depthStencil.resolved && !p.hiddenZeta && !shaderTestsDepth && !testsStencil;
+        if (candidateColors != 0 || candidateZeta) {
+            const gm20b::PassMemorylessHints hints =
+                passMemorylessHints(cb, at, fusedEnd, fuseLimit, own, candidateColors, candidateZeta);
+            if (hints.untouchedColorMask || hints.untouchedZeta)
+                memorylessHints.emplace(hints);
+        }
+    }
     // the recording failed every pass Metal's validation stops (TegraGM20BMetalPassErrors.h): render() refuses the rest for
     // want of memory alone
     if (!(re_ = rc->render(p, why_))) {
@@ -630,7 +649,6 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
     passDraws_ = rc->draws;
     planSplitPrograms(cb, at, *re_, own, fuseLimit);
     gm20b::PassUses &planned = re_->plannedUses();
-    planned.reset();
     planned.known = true;
     planPassUses(cb, at, planned, own);
     return true;

@@ -448,6 +448,8 @@ bool Device::createLaidOut(const TextureAsk &ask, Texture &t, const ArenaAt *at)
         fx::mipChainTic(chain->layout, chain->va, f->tic0, f->srgb, 0, ask.levels, w);
         // the texture's header: the chain's (visible at the next header invalidate)
         memcpy(tic_.cpu + 32 * t.tic, w, 32);
+        if (ask.storeViews)
+            makeStoreViews(*chain, ask.format, w);
         noteTicWrite();
         t.chain = chain;
         SWITCH_METAL_DIAGNOSTIC(stats.chains++);
@@ -472,6 +474,10 @@ bool Device::createLaidOut(const TextureAsk &ask, Texture &t, const ArenaAt *at)
 
 void Device::destroyTexture(Texture &t)
 {
+    if (t.plainMemoryless()) {
+        t = {};
+        return;
+    }
     if (t.view) {
         // its stand-in's and pool image's views are its own (viewCompanions); every other pointer is its texture's
         if (t.sampled)
@@ -539,7 +545,7 @@ void Device::destroyTexture(Texture &t)
         freeOwnedZeta(t.va, deferred);
     }
     if (t.chain) {
-        for (const uint32_t *tics : {t.chain->levelTic, t.chain->levelCodesTic})
+        for (const uint32_t *tics : {t.chain->levelTic, t.chain->levelCodesTic, t.chain->levelStoreTic})
             for (uint32_t level = 0; level < fx::kMaxLevels; level++)
                 if (tics[level])
                     freeTic(tics[level]);

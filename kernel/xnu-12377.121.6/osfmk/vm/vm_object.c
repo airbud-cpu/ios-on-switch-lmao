@@ -2408,7 +2408,7 @@ deactivate_pages_in_object(
 {
 	vm_page_t       m;
 	int             p;
-	struct  vm_page_delayed_work    dw_array;
+	struct  vm_page_delayed_work    dw_array[8];
 	struct  vm_page_delayed_work    *dwp, *dwp_start;
 	bool            dwp_finish_ctx = TRUE;
 	int             dw_count;
@@ -2426,15 +2426,15 @@ deactivate_pages_in_object(
 	dw_count = 0;
 	dw_limit = DELAYED_WORK_LIMIT(DEFAULT_DELAYED_WORK_LIMIT);
 	/*
-	 * Switch: one page's work fits the context on the stack, and libmalloc frees one page a call; the zone
-	 * allocation and free of a 32-entry context was about 6% of each such call on the A57.
+	 * Switch: up to 8 pages' work fits on the stack, covering libmalloc's 16 KiB xzone
+	 * freelist chunks and 64/128 KiB gzone frees without a 32-entry zone allocation.
 	 */
-	if (size > PAGE_SIZE_64) {
+	if (size > 8 * PAGE_SIZE_64) {
 		dwp_start = vm_page_delayed_work_get_ctx();
 	}
 	if (dwp_start == NULL) {
-		dwp_start = &dw_array;
-		dw_limit = 1;
+		dwp_start = dw_array;
+		dw_limit = MIN(dw_limit, 8);
 		dwp_finish_ctx = FALSE;
 	}
 

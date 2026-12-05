@@ -13,6 +13,7 @@
 #import "TegraGM20BMetalIndirect.h"
 #include "heap_fit.h"
 #include "limits_fill.h"
+#include "object_pool.h"
 
 #include <algorithm>
 #include <functional>
@@ -77,6 +78,9 @@ Class gSwitchMetalPipelineClass;
 Class gSwitchMetalDepthStencilClass;
 Class gSwitchMetalHeapClass;
 Class gSwitchMetalComputeStateClass;
+Class gSwitchMetalCommandBufferClass;
+Class gSwitchMetalRenderEncoderClass;
+Class gSwitchMetalComputeEncoderClass;
 
 namespace {
 
@@ -84,12 +88,46 @@ gm20b::UnfairMutex gStampSlotLock;
 std::vector<uint32_t> &gFreeStampSlots = *new std::vector<uint32_t>;
 uint32_t gNextStampSlot = 0;
 
+struct ThreadStampSlotCache {
+    static constexpr uint32_t kCap = 16;
+    uint32_t slots[kCap] = {};
+    uint32_t count = 0;
+
+    ~ThreadStampSlotCache()
+    {
+        if (!count)
+            return;
+        std::lock_guard<gm20b::UnfairMutex> l(gStampSlotLock);
+        for (uint32_t i = 0; i < count; ++i) {
+            gFreeStampSlots.push_back(slots[i]);
+            std::push_heap(gFreeStampSlots.begin(), gFreeStampSlots.end(), std::greater<uint32_t>{});
+        }
+        count = 0;
+    }
+};
+
+ThreadStampSlotCache &threadStampSlots()
+{
+    static thread_local ThreadStampSlotCache cache;
+    return cache;
+}
+
 }  // namespace
 
 uint32_t gm20bAssignStampSlot(__unsafe_unretained SwitchMetalObject *object)
 {
+    ThreadStampSlotCache &tc = threadStampSlots();
+    if (tc.count) {
+        const uint32_t candidate = tc.slots[--tc.count];
+        uint32_t expected = 0;
+        if (object->_stampSlot.compare_exchange_strong(expected, candidate, std::memory_order_acq_rel,
+                                                       std::memory_order_acquire))
+            return candidate;
+        tc.slots[tc.count++] = candidate;
+        return expected;
+    }
     std::lock_guard<gm20b::UnfairMutex> l(gStampSlotLock);
-    if (const uint32_t existing = object->_stampSlot.load(std::memory_order_relaxed))
+    if (const uint32_t existing = object->_stampSlot.load(std::memory_order_acquire))
         return existing;
     uint32_t slot = 0;
     if (!gFreeStampSlots.empty()) {
@@ -99,12 +137,26 @@ uint32_t gm20bAssignStampSlot(__unsafe_unretained SwitchMetalObject *object)
     } else {
         slot = ++gNextStampSlot;
     }
-    object->_stampSlot.store(slot, std::memory_order_release);
+    uint32_t expected = 0;
+    if (!object->_stampSlot.compare_exchange_strong(expected, slot, std::memory_order_acq_rel,
+                                                    std::memory_order_acquire)) {
+        gFreeStampSlots.push_back(slot);
+        std::push_heap(gFreeStampSlots.begin(), gFreeStampSlots.end(), std::greater<uint32_t>{});
+        return expected;
+    }
     return slot;
 }
 
 void gm20bReleaseStampSlot(uint32_t slot)
 {
+    constexpr uint32_t kThreadCacheMaxSlot = 256u;
+    if (slot < kThreadCacheMaxSlot) {
+        ThreadStampSlotCache &tc = threadStampSlots();
+        if (tc.count < ThreadStampSlotCache::kCap) {
+            tc.slots[tc.count++] = slot;
+            return;
+        }
+    }
     std::lock_guard<gm20b::UnfairMutex> l(gStampSlotLock);
     gFreeStampSlots.push_back(slot);
     std::push_heap(gFreeStampSlots.begin(), gFreeStampSlots.end(), std::greater<uint32_t>{});
@@ -122,6 +174,9 @@ void gm20bReleaseStampSlot(uint32_t slot)
     gSwitchMetalDepthStencilClass = [SwitchMetalDepthStencil class];
     gSwitchMetalHeapClass = [SwitchMetalHeap class];
     gSwitchMetalComputeStateClass = objc_getClass("SwitchMetalComputeState");
+    gSwitchMetalCommandBufferClass = [SwitchMetalCommandBuffer class];
+    gSwitchMetalRenderEncoderClass = [SwitchMetalRenderEncoder class];
+    gSwitchMetalComputeEncoderClass = [SwitchMetalComputeEncoder class];
 }
 
 - (void)dealloc
@@ -243,8 +298,34 @@ void gm20bNoteResourceWriters(SwitchMetalCommandBuffer *cb, size_t from, size_t 
     if (!seqno)
         return;
     const uint64_t packed = packWriterFence(generation, seqno);
+    __unsafe_unretained SwitchMetalHeap *lastHeap = nil;
     cb->_plan.forEachWritten(from, to, [&](void *object) {
-        noteWrittenObject((__bridge id)object, packed);
+        if (!object)
+            return;
+        __unsafe_unretained id obj = (__bridge id)object;
+        if (SwitchMetalTexture *t = gm20bAsTexture(obj)) {
+            noteWriterFenceKey(t->_identity, packed);
+            if (__builtin_expect(t->_levelsOwner != nil && t->_levelsOwner != t, 0))
+                noteWriterFenceKey(t->_levelsOwner->_identity, packed);
+            if (__builtin_expect(t->_parent != nil, 0))
+                noteWriterFenceKey(t->_parent->_identity, packed);
+            if (__builtin_expect(t->_buffer != nil, 0)) {
+                noteWriterFenceKey(t->_buffer->_identity, packed);
+                if (t->_buffer->_heap && t->_buffer->_heap != lastHeap) {
+                    noteWriterFenceKey(heapFenceKey(t->_buffer->_heap), packed);
+                    lastHeap = t->_buffer->_heap;
+                }
+                noteWriterFenceKey(surfaceFenceKey(t->_buffer->_raw.import), packed);
+            }
+            if (t->_heap && t->_heap != lastHeap) {
+                noteWriterFenceKey(heapFenceKey(t->_heap), packed);
+                lastHeap = t->_heap;
+            }
+            if (__builtin_expect(t->_raw.import != nullptr, 0))
+                noteWriterFenceKey(surfaceFenceKey(t->_raw.import), packed);
+            return;
+        }
+        noteWrittenObject(obj, packed);
     });
 }
 
@@ -511,6 +592,7 @@ id<MTLDevice> metal_device_open(const char *packPath, uint64_t stack, uint64_t r
         return gRM->device;  // one per process
     gm20bPoolEncoders();
     gm20bPoolCommandBuffers();
+    gm20bPoolTextures();
     gm20b::Device *dev = nullptr;
     std::string err;
     gm20b::OpenFailure failure = gm20b::OpenFailure::Structural;
@@ -600,6 +682,7 @@ id<MTLDevice> metal_device_open(const char *packPath, uint64_t stack, uint64_t r
                     }))
                     gRM->raw->scrubWait(seqno, generation);
             }
+            gm20bReleaseHeapPools(light);
             const gm20b::Device::Trimmed kept = gRM->raw->trim(!light);
             if (!light) {
                 if (!renderServer && gRM->committed.load(std::memory_order_acquire) == 0)
@@ -618,6 +701,8 @@ id<MTLDevice> metal_device_open(const char *packPath, uint64_t stack, uint64_t r
             gRM->raw->trimArenas(gRM->committed);
             if (!light) {
                 releaseRecordings(!renderServer);
+                if (!renderServer)
+                    gm20bDrainObjectPools();
                 gm20bTrimCompiledLibraries();
                 if (gRM->completion)
                     gRM->completion->trim();

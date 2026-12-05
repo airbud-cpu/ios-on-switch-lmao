@@ -12,6 +12,10 @@
 
 #include "kernel/tests/xnu_ui_scale_sites_checks.h"
 
+extern "C" {
+#include "translate/arm64e/a64x/a64x.h"
+}
+
 using switch_ui_scale_sites::AddressOf;
 using switch_ui_scale_sites::BranchTarget;
 using switch_ui_scale_sites::TextMapping;
@@ -1105,7 +1109,7 @@ TEST(XnuUiScaleSites24B119, TableReloadUsesEffectiveFocusAndKeepsItsResetAndDrag
     EXPECT_TRUE(site->every_scale);
     ASSERT_EQ(site->edits, 2u);
     EXPECT_EQ(site->slot, 3u);
-    EXPECT_EQ(switch_ui_scale_sites::TextSlots("../xnu-12377.121.6/osfmk/vm/vm_shared_region.c"), 6u);
+    EXPECT_EQ(switch_ui_scale_sites::TextSlots("../xnu-12377.121.6/osfmk/vm/vm_shared_region.c"), 8u);
     EXPECT_EQ(switch_ui_scale_sites::TextSlots("../xnu-10063.141.1/osfmk/vm/vm_shared_region.c"), 5u);
     const switch_us_edit &first = site->edit[0], &second = site->edit[1];
     EXPECT_EQ(AddressOf(*site, first, 0), 0x184c56508u);
@@ -1229,6 +1233,8 @@ TEST(XnuUiScaleSites24B119, OnlyHardwareAndCompatibilitySitesApplyAtScaleOne)
                                  name == "UIKitCore table reload focus request only when effective focus is allowed" ||
                                  name == "UIKitCore iPad keyboard layout class below 730 points" ||
                                  name == "CoreMotion motion capabilities of J181 without its motion coprocessor" ||
+                                 name == "QuartzCore imageblock compute for the blur chain" ||
+                                 name == "QuartzCore variable blur mips as compute" ||
                                  name == "NewsCore US storefront fallback for unsupported regions";
         EXPECT_EQ(kCache.sites[i].every_scale, every_scale) << name;
     }
@@ -1333,5 +1339,75 @@ TEST(XnuUiScaleSites24B119, SpringBoardLaunchImagePrefers2xTableAtFractionalScal
     EXPECT_EQ(table_for(1.6, true), 2);
     for (double stock_scale : {0.0, 1.0, 2.0, 3.0}) {
         EXPECT_EQ(table_for(stock_scale, true), table_for(stock_scale, false)) << stock_scale;
+    }
+}
+
+// Core Animation's compute paths over imageblocks. Its Metal context answers ContextProperty 0x29 from bit 3 of its
+// feature word (-supportsFamily: MTLGPUFamilyApple4; the case at 0x1843438b4 is that property's alone in 24B119's jump
+// table at 0x1843438ec), and the variable blur's mip levels test the bit themselves beside their own switch.
+TEST(XnuUiScaleSites24B119, CoreAnimationTakesItsImageblockComputePathsUnderItsOwnSwitches)
+{
+    const switch_us_site *property = Named("QuartzCore imageblock compute for the blur chain");
+    const switch_us_site *mips = Named("QuartzCore variable blur mips as compute");
+    ASSERT_NE(property, nullptr);
+    ASSERT_NE(mips, nullptr);
+    EXPECT_TRUE(property->every_scale);
+    EXPECT_TRUE(mips->every_scale);
+    EXPECT_EQ(property->slot, 6u);
+    EXPECT_EQ(mips->slot, 7u);
+
+    ASSERT_EQ(property->edits, 1u);
+    const switch_us_edit &answer = property->edit[0];
+    EXPECT_EQ(answer.kind, SWITCH_US_FIXED);
+    EXPECT_EQ(AddressOf(*property, answer, 0), 0x1843438b4u);
+    ASSERT_EQ(answer.length, 12u);
+    EXPECT_EQ(Word(answer.stock), 0xb94e2d08u);      // ldr w8, [x8, #0xe2c]: the feature word
+    EXPECT_EQ(Word(answer.stock + 4), 0x53030d00u);  // ubfx w0, w8, #3, #1: its Apple4 bit
+    EXPECT_EQ(Word(answer.stock + 8), 0xd65f03c0u);  // ret
+    ASSERT_EQ(answer.at, 4u);
+    ASSERT_EQ(answer.size, 4u);
+    const uint32_t yes = Word(answer.patched);
+    EXPECT_EQ(yes & 0xffe0001fu, 0x52800000u) << "movz w0";
+    EXPECT_EQ((yes >> 5) & 0xffffu, 1u);
+
+    ASSERT_EQ(mips->edits, 1u);
+    const switch_us_edit &level = mips->edit[0];
+    EXPECT_EQ(level.kind, SWITCH_US_FIXED);
+    EXPECT_EQ(AddressOf(*mips, level, 0), 0x1845da8b4u);
+    ASSERT_EQ(level.length, 20u);
+    EXPECT_EQ(Word(level.stock), 0x395ad929u);      // ldrb w9, [x9, #0x6b6]: CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR
+    EXPECT_EQ(Word(level.stock + 4), 0x5200012au);  // eor w10, w9, #0x1
+    EXPECT_EQ(Word(level.stock + 8), 0xb94e2e69u);  // ldr w9, [x19, #0xe2c]: the feature word
+    EXPECT_EQ(Word(level.stock + 16) & 0xff00001fu, 0x54000000u) << "b.eq";
+    EXPECT_EQ(BranchTarget(AddressOf(*mips, level, 16), Word(level.stock + 16)), 0x1845db598u);
+    ASSERT_EQ(level.at, 12u);
+    ASSERT_EQ(level.size, 4u);
+
+    // ands wzr, w10, <w9 or w10>, <shift> #<amount>, then b.eq: whether a level is rendered, not dispatched
+    auto rendered = [](uint32_t tst, bool disabled, uint32_t features) {
+        EXPECT_EQ(tst & 0xff2003ffu, 0x6a00015fu) << "tst w10, a shifted register";
+        const uint32_t w10 = disabled ? 0u : 1u, rm = (tst >> 16) & 0x1f, amount = (tst >> 10) & 0x3f;
+        EXPECT_TRUE(rm == 9 || rm == 10);
+        const uint32_t value = rm == 9 ? features : w10;
+        const uint32_t operand = ((tst >> 22) & 3) == 1 ? value >> amount : value << amount;
+        return (w10 & operand) == 0;
+    };
+    const uint32_t shipped = Word(level.stock + 12), patched = Word(level.patched);
+    const uint32_t apple3 = 0x7u, apple4 = 0xfu;
+    EXPECT_TRUE(rendered(shipped, false, apple3));
+    EXPECT_FALSE(rendered(shipped, false, apple4));
+    EXPECT_TRUE(rendered(shipped, true, apple4));
+    for (uint32_t features : {apple3, apple4}) {
+        EXPECT_FALSE(rendered(patched, false, features)) << features;
+        EXPECT_TRUE(rendered(patched, true, features)) << features << ": Apple's switch still turns the path off";
+    }
+
+    // The image's cache is translated offline (translate/arm64e), and the kernel compares the translated page: every
+    // instruction the two sites must find is one the translation leaves as Apple wrote it, and so is each one written
+    for (const switch_us_site *site : {property, mips}) {
+        const switch_us_edit &edit = site->edit[0];
+        for (unsigned at = 0; at < edit.length; at += 4)
+            EXPECT_EQ(a64x_classify(Word(edit.stock + at)), A64X_OK) << site->applied << " + " << at;
+        EXPECT_EQ(a64x_classify(Word(edit.patched)), A64X_OK) << site->applied;
     }
 }

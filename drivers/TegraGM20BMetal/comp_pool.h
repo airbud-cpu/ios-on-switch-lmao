@@ -2,7 +2,7 @@
 #pragma once
 #include <algorithm>
 #include <cstdint>
-#include <map>
+#include <utility>
 #include <vector>
 #include "comp.h"
 
@@ -33,7 +33,7 @@ struct CompChunk {
     uint32_t aliasLeases = 0;
     uint64_t idleCommit = 0;
     uint64_t idleNs = 0;
-    std::map<uint64_t, uint64_t> free;
+    std::vector<std::pair<uint64_t, uint64_t>> free;
 
     bool live() const
     {
@@ -92,18 +92,23 @@ public:
                 CompChunk &ch = chunks_[i];
                 if (!ch.live() || ch.kind != kind || (!ch.empty()) != wantActive || ch.bo.bytes - ch.used < need)
                     continue;
-                for (auto it = ch.free.begin(); it != ch.free.end(); ++it) {
-                    const uint64_t start = it->first, len = it->second;
+                for (size_t j = 0; j < ch.free.size(); ++j) {
+                    const uint64_t start = ch.free[j].first, len = ch.free[j].second;
                     const uint64_t at = (start + a - 1) & ~(a - 1);
                     if (at < start || at > start + len || start + len - at < need)
                         continue;
                     const uint64_t head = at - start;
                     const uint64_t tail = (start + len) - (at + need);
-                    ch.free.erase(it);
-                    if (head)
-                        ch.free[start] = head;
-                    if (tail)
-                        ch.free[at + need] = tail;
+                    if (!head && !tail) {
+                        ch.free.erase(ch.free.begin() + ptrdiff_t(j));
+                    } else if (!head) {
+                        ch.free[j] = {at + need, tail};
+                    } else if (!tail) {
+                        ch.free[j].second = head;
+                    } else {
+                        ch.free[j].second = head;
+                        ch.free.insert(ch.free.begin() + ptrdiff_t(j) + 1, {at + need, tail});
+                    }
                     ch.used += need;
                     out = {i, at, need, ch.bo.va + at, kind};
                     return true;
@@ -276,7 +281,8 @@ private:
         ch.aliasLeases = aliasLeases;
         ch.idleCommit = commit;
         ch.idleNs = now;
-        ch.free[0] = bo.bytes;
+        ch.free.reserve(16);
+        ch.free.push_back({0, bo.bytes});
         for (uint32_t i = 0; i < chunks_.size(); ++i)
             if (!chunks_[i].live()) {
                 chunks_[i] = std::move(ch);
@@ -289,21 +295,24 @@ private:
     static void returnSpan(CompChunk &ch, uint64_t offset, uint64_t bytes)
     {
         ch.used -= bytes;
-        auto next = ch.free.lower_bound(offset);
-        if (next != ch.free.end() && offset + bytes == next->first) {
-            bytes += next->second;
-            next = ch.free.erase(next);
+        auto next = std::lower_bound(
+            ch.free.begin(), ch.free.end(), offset,
+            [](const std::pair<uint64_t, uint64_t> &entry, uint64_t value) {
+                return entry.first < value;
+            });
+        const bool mergePrev = next != ch.free.begin() && (next - 1)->first + (next - 1)->second == offset;
+        const bool mergeNext = next != ch.free.end() && offset + bytes == next->first;
+        if (mergePrev && mergeNext) {
+            (next - 1)->second += bytes + next->second;
+            ch.free.erase(next);
+        } else if (mergePrev) {
+            (next - 1)->second += bytes;
+        } else if (mergeNext) {
+            next->first = offset;
+            next->second += bytes;
+        } else {
+            ch.free.insert(next, {offset, bytes});
         }
-        bool merged = false;
-        if (next != ch.free.begin()) {
-            auto prev = std::prev(next);
-            if (prev->first + prev->second == offset) {
-                prev->second += bytes;
-                merged = true;
-            }
-        }
-        if (!merged)
-            ch.free[offset] = bytes;
     }
 
     std::vector<CompChunk> chunks_;

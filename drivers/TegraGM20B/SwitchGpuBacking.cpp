@@ -268,9 +268,10 @@ void release_gpu_side(switch_gpu_backing *backing)
 	switch_gpu_backing_forget_mapped(backing);
 	switch_gpu_backing_writer_free_locked(backing);
 	if (backing->host_acquire.engine)
-		switch_gpu_backing_drop_token(backing->host_acquire);
+		switch_gpu_backing_drop_held(backing->host_acquire, backing->host_acquire_handle);
 	for (uint32_t i = 0; i < backing->access_count; ++i)
-		switch_gpu_backing_drop_token(backing->accesses[i].token);
+		switch_gpu_backing_drop_held(backing->accesses[i].token,
+					     backing->accesses[i].handle);
 	IODelete(backing->accesses, switch_gpu_backing_access, backing->access_capacity);
 	IODelete(backing->cpu_current, uint64_t, backing->cpu_current_pages);
 	if (backing->gpu_memory)
@@ -283,6 +284,8 @@ void release_pages(switch_gpu_backing *backing)
 		backing->release_owner(backing->owner);
 	free_pages(backing->pages);
 	IOLockFree(backing->lock);
+	if (backing->spare_lease)
+		IODelete(backing->spare_lease, switch_gpu_cpu_lease, 1);
 	IODelete(backing, switch_gpu_backing, 1);
 }
 }  // namespace

@@ -273,6 +273,7 @@ typedef struct NmbDirectDispatch {
     const NmbDirectBoundSampler *samplers;
     uint32_t samplerCount;
     uint32_t regionMode;
+    uint32_t imageblock[2];  // the encoder's setImageblockWidth:height:, 0 by 0: never set
 } NmbDirectDispatch;
 
 typedef struct NmbDirectKernelWrite {
@@ -280,6 +281,7 @@ typedef struct NmbDirectKernelWrite {
     uint32_t viewFormat;  // a texture's view: its VkFormat, its VkComponentSwizzles with the texture's own composed in
     uint32_t components[4];  //   (identity where the function swizzles itself), 0: no view
     uint32_t plane;          // 1: the view of a two-plane RGB10A8_2P_XR10 texture's alpha plane (R8_UINT) at its slot
+    uint32_t level;          // a view of one level of the texture alone: that level + 1; 0: of every level
     uint64_t sampler;  // a sampler made for the write (VkSampler on the kernel's device, live during the call), 0: none
     NmbDirectSamplerState samplerState;  // that sampler's state
     bool hasSampler;                     // the write takes a sampler (its state; offline, with no VkSampler)

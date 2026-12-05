@@ -898,7 +898,7 @@ TEST(GM20BFacadeCommit, ALongUnsplitCommandBufferKicksInTwoToThreeRanges)
     ASSERT_EQ(earlyStop.status, MTLCommandBufferStatusCompleted);
     EXPECT_EQ(path(earlyStop), "gm20b");
     const uint64_t earlyRanges = rawCount() - beforeEarly;
-    EXPECT_EQ(earlyRanges, 3u);
+    EXPECT_EQ(earlyRanges, 2u);
     NSDictionary *p = pipelined(earlyStop);
     ASSERT_NE(p, nil);
     EXPECT_EQ([p[@"abandons"] intValue], 0);

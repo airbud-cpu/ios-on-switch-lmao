@@ -155,11 +155,11 @@ static std::vector<SwitchMetalDeferredPresent> takeScheduledPresents(SwitchMetal
 }
 
 // Its scheduled handlers, taken: run in its queue's order on the queue's handler queue, it scheduled once they ran
-static void dispatchScheduled(SwitchMetalCommandBuffer *cb, NSArray *handlers,
+static void dispatchScheduled(SwitchMetalCommandBuffer *cb, std::vector<MTLCommandBufferHandler> handlers,
                               std::vector<SwitchMetalDeferredPresent> scheduledPresents = {},
                               bool inlinePresents = false)
 {
-    bool canInlinePresents = inlinePresents && !handlers.count && !scheduledPresents.empty() &&
+    bool canInlinePresents = inlinePresents && handlers.empty() && !scheduledPresents.empty() &&
                              ![NSThread isMainThread] && cb->_queue->_handlerExec.idle() &&
                              (!cb->_before || cb->_before->_scheduledTurn.ran());
     if (canInlinePresents)
@@ -172,7 +172,7 @@ static void dispatchScheduled(SwitchMetalCommandBuffer *cb, NSArray *handlers,
                 gm20bRunDeferredPresent(p);
         scheduledPresents.clear();
     }
-    if (!handlers.count && scheduledPresents.empty()) {
+    if (handlers.empty() && scheduledPresents.empty()) {
 #if SWITCH_FRAME_TIMELINE
         cb->_frame.mark(switch_frame::Scheduled);
 #endif
@@ -188,21 +188,22 @@ static void dispatchScheduled(SwitchMetalCommandBuffer *cb, NSArray *handlers,
     // takes the new owner at the change.
     cb->_submitOwner.setOwner(cb->_queue->_handlerExec.ownerPort());
     gm20bChanged(cb);
-    cb->_queue->_handlerExec.enqueue([cb, handlers, scheduledPresents = std::move(scheduledPresents)] {
-        @autoreleasepool {
-            for (MTLCommandBufferHandler h in handlers)
-                h((id<MTLCommandBuffer>)cb);
-            if (cb->_presents.load(std::memory_order_acquire))
-                for (const SwitchMetalDeferredPresent &p : scheduledPresents)
-                    gm20bRunDeferredPresent(p);
+    cb->_queue->_handlerExec.enqueue(
+        [cb, handlers = std::move(handlers), scheduledPresents = std::move(scheduledPresents)] {
+            @autoreleasepool {
+                for (MTLCommandBufferHandler h : handlers)
+                    h((id<MTLCommandBuffer>)cb);
+                if (cb->_presents.load(std::memory_order_acquire))
+                    for (const SwitchMetalDeferredPresent &p : scheduledPresents)
+                        gm20bRunDeferredPresent(p);
 #if SWITCH_FRAME_TIMELINE
-            cb->_frame.mark(switch_frame::Scheduled);
+                cb->_frame.mark(switch_frame::Scheduled);
 #endif
-            cb->_scheduledDone = true;
-            cb->_submitOwner.clear();
-            gm20bChanged(cb);
-        }
-    });
+                cb->_scheduledDone = true;
+                cb->_submitOwner.clear();
+                gm20bChanged(cb);
+            }
+        });
 }
 
 #if SWITCH_METAL_STATS
@@ -392,10 +393,11 @@ static void completeBuffer(SwitchMetalCommandBuffer *cb)
         presents.clear();
         cur->_scheduledPresents.clear();
         cur->_hasScheduledPresents.store(false, std::memory_order_relaxed);
-        NSArray *handlers = cur->_doneHandlers;
-        cur->_doneHandlers = nil;
-        for (MTLCommandBufferHandler h in handlers)
+        std::vector<MTLCommandBufferHandler> handlers;
+        handlers.swap(cur->_doneHandlers);
+        for (MTLCommandBufferHandler h : handlers)
             h((id<MTLCommandBuffer>)cur);
+        handlers.clear();
         cur->_owners.clear();  // the resources may die now: no submission uses them any more (its capacity is recycled)
         cur->_residencySets = nil;
         cur->_residencySnapshots.clear();
@@ -426,7 +428,7 @@ static void completeBuffer(SwitchMetalCommandBuffer *cb)
             prepareEmptyCompletion(later);
         }
         if (gm20b::inlineCompletion(later->_doneBehindScheduled, later->_queue->_completionQueue != nil,
-                                    later->_doneHandlers.count != 0, !later->_donePresents.empty())) {
+                                    !later->_doneHandlers.empty(), !later->_donePresents.empty())) {
             cur = later;
             continue;
         }
@@ -513,7 +515,7 @@ static void completeOnTarget(void *context)
 static void deliverCompletion(SwitchMetalCommandBuffer *cb)
 {
     dispatch_queue_t q = cb->_queue->_completionQueue;
-    if (gm20b::inlineCompletion(cb->_doneBehindScheduled, q != nil, cb->_doneHandlers.count != 0,
+    if (gm20b::inlineCompletion(cb->_doneBehindScheduled, q != nil, !cb->_doneHandlers.empty(),
                                 !cb->_donePresents.empty())) {
         completeBuffer(cb);
         return;
@@ -597,7 +599,7 @@ static void finished(SwitchMetalCommandBuffer *cb)
     // one that never reached a GPU. Ones scheduled() already queued run first, the completed ones queued behind them on the
     // handler queue.
     const bool sendScheduled = !cb->_scheduledSent.exchange(true);
-    NSArray *scheduledHandlers = nil;
+    std::vector<MTLCommandBufferHandler> scheduledHandlers;
     std::vector<SwitchMetalDeferredPresent> scheduledPresents;
     if (sendScheduled) {
         scheduledHandlers = gm20bTakeHandlers(cb, cb->_scheduledHandlers, cb->_hasScheduledHandlers);
@@ -629,7 +631,8 @@ static void finished(SwitchMetalCommandBuffer *cb)
                                               error ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted);
     }
     cb->_completedSent.store(true, std::memory_order_release);
-    NSArray *handlers = gm20bTakeHandlers(cb, cb->_completedHandlers, cb->_hasCompletedHandlers);
+    std::vector<MTLCommandBufferHandler> handlers =
+        gm20bTakeHandlers(cb, cb->_completedHandlers, cb->_hasCompletedHandlers);
     bool latePresent = false;
     std::vector<SwitchMetalDeferredPresent> presents = takeDeferredPresents(cb, latePresent);
     if (latePresent)
@@ -643,7 +646,7 @@ static void finished(SwitchMetalCommandBuffer *cb)
     const uint64_t heldReturnUs = cb->_heldReturnUs.exchange(0, std::memory_order_acq_rel);
 #endif
     if (sendScheduled) {
-        dispatchScheduled(cb, scheduledHandlers, std::move(scheduledPresents));
+        dispatchScheduled(cb, std::move(scheduledHandlers), std::move(scheduledPresents));
         finishScheduledTurn(cb);
     }
     const bool behindScheduled = cb->_handlersQueued;
@@ -663,7 +666,7 @@ static void finished(SwitchMetalCommandBuffer *cb)
     // A handler may submit and wait for another queue's command buffer, so none runs on a GPU worker. One that waits for a
     // later command buffer of its own queue waits for good, as it does on Metal's serial per-queue completion queue.
     cb->_donePresents = std::move(presents);
-    cb->_doneHandlers = handlers;
+    cb->_doneHandlers = std::move(handlers);
     cb->_doneBehindScheduled = behindScheduled;
     SwitchMetalCommandBuffer *before = cb->_before;
     cb->_before = nil;

@@ -9098,6 +9098,7 @@ vm_page_do_delayed_work(
 {
 	kern_return_t   kr = KERN_SUCCESS;
 	int             j;
+	int             any_mask = 0;
 	vm_page_t       m;
 	vm_page_t       local_free_q = VM_PAGE_NULL;
 
@@ -9142,6 +9143,7 @@ vm_page_do_delayed_work(
 		}
 	}
 	for (j = 0; j < dw_count; j++, dwp++) {
+		any_mask |= dwp->dw_mask;
 		m = dwp->dw_m;
 
 		if (dwp->dw_mask & DW_vm_pageout_throttle_up) {
@@ -9279,7 +9281,14 @@ vm_page_do_delayed_work(
 		vm_page_free_list(local_free_q, TRUE);
 	}
 
-	VM_CHECK_MEMORYSTATUS;
+	if (local_free_q ||
+	    (any_mask & ~(DW_clear_reference | DW_set_reference | DW_clear_busy | DW_PAGE_WAKEUP
+#if HAS_MTE
+	    | DW_vm_page_wakeup_tag_storage
+#endif /* HAS_MTE */
+	    )) != 0) {
+		VM_CHECK_MEMORYSTATUS;
+	}
 
 	return kr;
 }

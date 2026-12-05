@@ -28,10 +28,12 @@ struct SwitchSwapStage {
     {
         KDBG(SWITCH_KDBG_CODE(SWITCH_KDBG_SWAP_STAGE) | DBG_FUNC_START, stage);
     }
+
     ~SwitchSwapStage()
     {
         KDBG(SWITCH_KDBG_CODE(SWITCH_KDBG_SWAP_STAGE) | DBG_FUNC_END, stage);
     }
+
     SwitchSwapStage(const SwitchSwapStage &) = delete;
     SwitchSwapStage &operator=(const SwitchSwapStage &) = delete;
     uint32_t stage;

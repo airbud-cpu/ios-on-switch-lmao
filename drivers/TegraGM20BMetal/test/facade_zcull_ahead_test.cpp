@@ -91,17 +91,17 @@ Moved aheadPair(void (^between)(id<MTLCommandBuffer>, id<MTLTexture>), bool apar
     depthPass(cb, into[0], depth, true);
     if (between)
         between(cb, depth);
-    if (apart)
+    if (apart) {
         for (int p = 0; p < kShape.passes; p++)
             scale_frames::pass(cb, openedWithZcull().state, into, kShape, p, 1);
-    else
+        EXPECT_EQ(scale_frames::waitAhead(cb), 0u);
         depthPass(cb, into[0], depth, false);
-    EXPECT_EQ(scale_frames::waitAhead(cb), 0u);
-    if (apart)
+    } else {
         depthPass(cb, into[0], depth, false);
-    else
         for (int p = 0; p < kShape.passes; p++)
             scale_frames::pass(cb, openedWithZcull().state, into, kShape, p, 1);
+        EXPECT_EQ(scale_frames::waitAhead(cb), 0u);
+    }
     [cb commit];
     [cb waitUntilCompleted];
     NSDictionary *p = ((NSDictionary * (*)(id, SEL)) objc_msgSend)((id)cb, sel_registerName("switchMetalPipelined"));

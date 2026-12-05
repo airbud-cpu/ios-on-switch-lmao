@@ -50,6 +50,15 @@ def off(lines: int, dropped: int = 0, pid: int = 69) -> dict:
     return record('', 0, pid) | {'eventMessage': f'SwitchMetal: ca-passes off: {lines} lines, {dropped} dropped'}
 
 
+def backdrop(rect: tuple[int, int], surface: tuple[int, int], scale: str, group: str = 'glass') -> str:
+    """Return capture_backdrop's line of one capture, as CA_PRINT_BACKDROPS has it written."""
+    return (
+        f'backdrop 0xc27d17c00; update 1; group 0xc2a004000 "{group}" size 1; [0 40; {rect[0]} x {rect[1]}]:\n'
+        f'  copying to surface [0 10; {surface[0]} x {surface[1]}] scale {scale}:\n'
+        '  surface_count 1 captured_detached 0 (blend=NO):\n'
+    )
+
+
 # One glass layer's first frame on the path a GPU without tile shaders takes (plan/test/fixtures.cpp glassFrame0): the
 # framebuffer, a quarter-size capture, the blur pyramid's three levels, the framebuffer again
 GLASS = [
@@ -141,6 +150,69 @@ class Report(unittest.TestCase):
         self.assertIn('frame 7 pid 69: 6 passes (6 lines)', text)
         self.assertIn('compute lines 0; memoryless (inside an open encoder) a frame: median 0', text)
 
+    def test_the_drivers_own_lines_are_tabled_and_are_no_pass(self) -> None:
+        texture = '[switch] texture format 115 levels 4 size 320x180 usage 0x10005'
+        copy = '[switch] dispatch copy_base source format 550 levels 1 into format 115 levels 4'
+        down = '[switch] dispatch downsample source format 115 levels 4 into format 115 levels 4'
+        records = [record(line(7, 'a', 'filter', size=(64, 64)), 1), record(texture, 2), record(texture, 3)]
+        records += [record(copy, 4), record(down, 5), record(down, 6), off(6)]
+        capture = ca_passes.parse(records)
+        self.assertEqual(capture.textures, {(115, 4): 2})
+        self.assertEqual(capture.dispatches, {('copy_base', 550, 1, 115, 4): 1, ('downsample', 115, 4, 115, 4): 2})
+        self.assertEqual((len(capture.frames), len(capture.frames[0].passes), capture.unparsed), (1, 1, []))
+        self.assertEqual(capture.missing, 0)
+        report = ca_passes.report(capture, each=False)
+        self.assertIn('    2  format 115 with 4 levels', report)
+        self.assertIn('    1  copy_base reads format 550 with 1 levels, stores format 115 with 4 levels', report)
+
+    def test_the_fresh_queue_is_reported_by_process(self) -> None:
+        records = [record('[switch] fresh waiting 3 named 0', 1), record('[switch] fresh waiting 2 named 1', 2)]
+        records += [record('[switch] fresh waiting 0 named 2', 3), off(3)]
+        records += [record('[switch] fresh waiting 7 named 0', 4, pid=90), off(1, pid=90)]
+        capture = ca_passes.parse(records)
+        self.assertEqual(capture.fresh, {69: [(3, 0), (2, 1), (0, 2)], 90: [(7, 0)]})
+        self.assertEqual((capture.frames, capture.unparsed, capture.missing), ([], [], 0))
+        text = ca_passes.report(capture, each=False)
+        self.assertIn(
+            'fresh queue, pid 69: 3 submissions; waiting after each: min 0 median 2 max 3; 2 named a waiting object '
+            '(3 objects)',
+            text,
+        )
+        self.assertIn('fresh queue, pid 90: 1 submissions; waiting after each: min 7 median 7 max 7; 0 named', text)
+
+    def test_backdrop_lines_give_each_capture_s_rectangle_surface_and_scale_and_are_no_pass(self) -> None:
+        quarter, half, whole = (
+            backdrop((1280, 496), (320, 124), '0.25'),
+            backdrop((400, 300), (200, 150), '0.5'),
+            backdrop((64, 64), (64, 64), '1', group='lens'),
+        )
+        eighth = backdrop((1280, 720), (160, 90), '0.125')
+        messages = [GLASS[0], quarter, GLASS[1], quarter, half, whole, eighth, '  -> compute capture succeeded\n']
+        capture = ca_passes.parse([record(m, 100 + i) for i, m in enumerate(messages)])
+        self.assertEqual(capture.unparsed, [])
+        self.assertEqual(len(capture.frames[0].passes), 2)
+        self.assertEqual(capture.backdrops[('glass', 1280, 496, 320, 124, 0.25)], 2)
+        self.assertEqual(capture.backdrops[('lens', 64, 64, 64, 64, 1.0)], 1)
+        self.assertEqual(capture.routes, {'compute capture succeeded': 1})
+        text = ca_passes.report(capture, each=False)
+        self.assertIn('    2  [1280 x 496] copied to a surface of [320 x 124] at scale 0.25  "glass"', text)
+        self.assertIn('backdrop captures by scale: 0.5 or more 2, 0.25 to under 0.5 2, under 0.25 1', text)
+        self.assertIn('compute captures: compute capture succeeded 1', text)
+        self.assertNotIn('backdrop-copy passes', text)
+
+    def test_a_scale_s_band_is_what_the_capture_does_at_it(self) -> None:
+        bands = [ca_passes.band(scale) for scale in (1.0, 0.5, 0.499, 0.25, 0.249, 0.0)]
+        self.assertEqual(bands[:2], ['0.5 or more'] * 2)
+        self.assertEqual(bands[2:4], ['0.25 to under 0.5'] * 2)
+        self.assertEqual(bands[4:], ['under 0.25'] * 2)
+
+    def test_without_backdrop_lines_the_captures_are_listed_by_size_and_the_scale_is_said_to_be_missing(self) -> None:
+        text = ca_passes.report(ca_passes.parse([record(m, 100 + i) for i, m in enumerate(GLASS)]), each=False)
+        self.assertIn(
+            'backdrop captures: 1 backdrop-copy passes, by the surface each is drawn into; no rectangle', text
+        )
+        self.assertIn('    1  [320 x 124]', text)
+        self.assertNotIn('by scale', text)
     def test_unmatched_and_lost_lines_are_reported(self) -> None:
         text = ca_passes.report(ca_passes.parse([record('[9][RENDER] odd', 100), off(4, dropped=3)]), each=False)
         self.assertIn('1 lines the pattern does not match', text)

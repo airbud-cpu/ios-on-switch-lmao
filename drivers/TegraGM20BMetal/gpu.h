@@ -86,6 +86,7 @@
 #include "arena_trim.h"
 #include "heap.h"
 #include "heap_members.h"
+#include "heap_texture_pool.h"
 #include "heap_tables.h"
 #include "variants.h"
 #include "device_open.h"
@@ -129,6 +130,9 @@
 #include "command_buffer.h"
 
 namespace gm20b {
+
+using RecycledHeapShell = RecycledHeapShellT<Texture::Chain>;
+using HeapShellPool = HeapShellPoolT<Texture::Chain>;
 
 struct FillStream;
 
@@ -288,6 +292,11 @@ public:
     bool compositorClass() const
     {
         return role_ == Role::RenderServer || criticalPriority_.load(std::memory_order_relaxed);
+    }
+
+    bool anySplitPipeline() const
+    {
+        return anySplitPipeline_.load(std::memory_order_relaxed);
     }
 
     uint64_t bandBudgetNs() const
@@ -490,8 +499,9 @@ public:
                      uint32_t levels = 1, const ArenaAt *at = nullptr, uint32_t compressKind = 0);
     // A mipmapped 2D texture of `levels` levels: level 0 of its block-linear chain (Texture::chain), its header the chain's.
     // False: not one the driver keeps (not a render target format, extended range, no memory).
+    // `storeViews`: a kernel may store it (TextureAsk::storeViews).
     bool createMipTexture(uint32_t width, uint32_t height, uint32_t format, uint32_t levels, Texture &t,
-                          const ArenaAt *at = nullptr, uint32_t compressKind = 0);
+                          const ArenaAt *at = nullptr, uint32_t compressKind = 0, bool storeViews = false);
     // A block-compressed 2D texture (or 2D array, `type`) of `levels` levels and `layers` layers in block-linear memory
     // of its own: NIL's image (fx::blockChainLayout), which the copy engine and the CPU (in its view of kind-0xFE
     // memory) address; a 3D one (fx::kTexThreeD) `depth` planes of blocks (fx::volumeLayout's)
@@ -525,6 +535,15 @@ public:
     // the level fetches its color or depth through it); `codes`: an sRGB chain's level read as its codes, with no sRGB conversion
     // (pack/mip.metal decodes them); a 3D texture's level as a volume; 0: none
     uint32_t levelTic(const Texture &t, uint32_t level, bool codes = false);
+    // The same header of a colour chain's level with word 0 `word0` and sRGB conversion `srgb` (m2v's view of that level
+    // alone at a kernel's slot, in the texture's format or another of its texel size: view.h): levelTic's where the
+    // words are its own, else one made on first use, kept as viewTic's and freed with t's header; 0: none
+    uint32_t levelViewTic(const Texture &t, uint32_t level, uint32_t word0, bool srgb);
+    // lock_ held, as a colour chain of `format` is made: each level's storage view's header (Chain::levelStoreTic), as
+    // many as the header pool has room for, each made of `whole`, the chain's own header as just laid out (a view
+    // differs from it in three fields: laying each out again is what a pyramid new every frame cannot afford on the
+    // thread that records). The caller notes the header writes with its own.
+    void makeStoreViews(Texture::Chain &chain, uint32_t format, const uint32_t whole[8]);
     // The header a fetch from `part` (gm20b::attachmentTarget of level `level`, slice `slice` of `t`, maybe in a format view's
     // format; or one layer of a multisampled texture, its sample grid's header) reads: levelTic's for a 2D chain's level in
     // t's format, else attachmentHeader's, made on first use and freed with t's header. Color parts use the encode view
@@ -595,10 +614,47 @@ public:
     }
 
     void destroyTexture(Texture &t);
+    // Precomputed layout and VA=0 TIC templates for a private heap texture shape (patched with ticAt on creation).
+    struct PreparedHeapTexture {
+        bool ok = false;
+        bool hasChain = false;
+        bool hasStoreViews = false;
+        bool renderable = false;
+        bool blockLinear = false;
+        bool zeta = false;
+        uint8_t bpp = 0;
+        uint8_t blockHeight = 0;
+        uint8_t type = fx::kTexTwoD;
+        uint8_t blockDepth = 0;
+        uint8_t samples = 1;
+        uint32_t width = 0, height = 0, format = 0, pitch = 0;
+        uint32_t depth = 1, layers = 1;
+        uint64_t layerBytes = 0;
+        uint64_t bytes = 0, align = 0;
+        uint32_t compressKind = 0;
+        uint64_t arenaBytes = 0, arenaAlign = 0;
+        uint32_t arenaKind = 0;
+        fx::MipChain chainLayout;
+        uint64_t chainLayoutHash = 0;
+        uint32_t chainFmt2d = 0;
+        uint32_t tic[8] = {};
+        uint32_t storeWord0 = 0;
+        uint32_t storeTic0[8] = {};
+        uint32_t storeTicLater[8] = {};
+    };
+    static bool prepareHeapTexture(const TextureAsk &ask, uint32_t compressKind, PreparedHeapTexture &out);
     // Private render targets on compressed memory (private_comp.h): made when compressed memory of the size is
     // ready
     bool createCompressedTexture(uint32_t width, uint32_t height, uint32_t format, uint32_t kind, Texture &t);
     bool createHeapCompressedTexture(const TextureAsk &ask, uint32_t kind, Texture &t);
+    bool createPreparedHeapCompressed(const PreparedHeapTexture &prepared, Texture &t, uint32_t arena = UINT32_MAX,
+                                      uint64_t usedAfter = 0, uint64_t heapLimit = 0, bool *roomExceeded = nullptr,
+                                      RecycledHeapShell *shell = nullptr, bool alreadyZeroed = false);
+    bool createPreparedHeapArena(uint32_t arena, const PreparedHeapTexture &prepared, Texture &t,
+                                 uint64_t heapUsed = 0, uint64_t heapLimit = 0, RecycledHeapShell *shell = nullptr,
+                                 bool alreadyZeroed = false);
+    bool recycleHeapTexture(Texture &t, RecycledHeapShell &out);
+    void destroyRecycledShell(RecycledHeapShell &shell);
     void compPrearmHeap();
     // createOwnedZeta's zeta of `bytes` on compressed memory of kind `kind` where some of its size is ready, lock_ held
     bool createCompressedZeta(uint64_t bytes, uint32_t kind, Texture &t);
@@ -2014,6 +2070,7 @@ private:
     uint32_t alphaHeld_ = ~0u;       // and SET_ANTI_ALIAS_ALPHA_CONTROL (~0: not known)
     uint32_t sampleMaskHeld_ = ~0u;  // and SET_SAMPLE_MASK_X0_Y0..X1_Y1 (~0: not known)
     bool clampRangeHeld_ = false;
+    bool dsDefaultOff_ = false;
     uint32_t clampRange_[2] = {};
     DepthStencilRegs ds_;  // and its depth/stencil registers
     RasterHeld rasterHeld_;
@@ -2419,6 +2476,15 @@ private:
     std::atomic<uint64_t> commitCount_{0};
     uint64_t begun_ = 0;                    // CommandBuffer::serial's source: Device::begin's, on the submit worker
     std::atomic<uint64_t> closedCount_{0};  // command buffers committed or abandoned
+    bool cbOpen_ = false;
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+    // closedCount_ when cb_ was begun, kNotOpen while none is: a release frees a backing once closedCount_ passes the
+    // stamp an open command buffer put on it (comp.h backingIdle), so only that command buffer's own close may move it
+    static constexpr uint64_t kNotOpen = UINT64_MAX;
+    uint64_t closedAtBegin_ = kNotOpen;
+    void rawOpened();
+    void rawClosing();
+#endif
 
     // A pass's backing texture (Device::backing) is its Backing's first member
     static Backing &backingOf(Texture &t)
@@ -2475,7 +2541,17 @@ private:
     std::array<Killed, 4> killedKept_{};
     uint32_t killedNext_ = 0;
     mutable std::atomic<uint32_t> killedError_{0};
-    uint8_t *alloc(Ring &r, uint32_t bytes, uint32_t align, uint64_t &va);
+    uint8_t *alloc(Ring &r, uint32_t bytes, uint32_t align, uint64_t &va)
+    {
+        const uint64_t at = (r.head + align - 1) & ~uint64_t(align - 1);
+        if (__builtin_expect(!overflowing_ && bytes && at + bytes <= r.clear && at >= r.head, 1)) {
+            r.head = at + bytes;
+            va = r.bo.va + at;
+            return r.bo.cpu + at;
+        }
+        return allocSlow(r, bytes, align, va);
+    }
+    uint8_t *allocSlow(Ring &r, uint32_t bytes, uint32_t align, uint64_t &va);
     void retire(Ring &r, uint32_t seqno);
     bool ownWords(const Ring &r, uint64_t at, uint64_t bytes) const;
     bool outgrow(Ring &r, uint32_t bytes, uint64_t &at);
@@ -2534,7 +2610,10 @@ private:
     // changed since (backingEpoch_); nullptr: ask backing() under lock_. The encoding thread's alone.
     Texture *lastBacking(const Texture &memoryless, uint32_t tag = 0, bool blockLinear = false, bool compression = true,
                          bool copied = false);
-    void trimBackings(DeferredFrees &deferred);
+    // `releasing`: a client's release (memory pressure, the background, going clean) gives back every backing no open
+    // command buffer holds and the GPU finished with, every ready compressed buffer and every idle compressed chunk,
+    // whatever their age; the spare chunks are trim's to park
+    void trimBackings(DeferredFrees &deferred, bool releasing = false);
 
     // Compressed backings (comp.cpp), lock_ held: the compressible kind a backing of this shape takes (0: none or
     // compression off); a backing on compressed memory made off this thread, or nullptr after asking compThread_ for some
@@ -2613,9 +2692,6 @@ private:
     // (compressedFromPlain), lock_ held
     void noteView(const Texture &of, Texture &view);
     void forgetView(const Texture &view);  // lock_ held
-    // private textures on compressed memory and their memory (private_comp.h), privateCompLock_ (leaf lock after lock_)
-    mutable gm20b::UnfairMutex privateCompLock_;
-    std::unordered_map<const Texture *, PrivateComp> privateComp_;
     // Compressed memory of `kind` holding `bytes`, taken from what comp_ made; false (and asked for) where none is
     // ready or a debug probe holds private textures plain, lock_ held
     bool takeCompressed(uint64_t bytes, uint32_t kind, PrivateComp &out, uint64_t align = kCompPoolDefaultAlign,
@@ -2625,7 +2701,7 @@ private:
     void noteCompressed(const TextureAsk &ask, const PrivateComp &comp, uint64_t bytes, Texture &t);
     // written under lock_, read without it by the counters
     std::atomic<uint64_t> privateMade_{0};
-    void releasePrivateCompressed(const Texture &t, DeferredFrees &deferred);  // lock_ held
+    void releasePrivateCompressed(Texture &t, DeferredFrees &deferred);  // lock_ held
     // A closed private texture's compressed memory, lock_ held: kept made for the next of its kind where that holds
     // back no ask refused for a shortage, else given back
     void compRelease(PrivateComp comp, DeferredFrees &deferred);
@@ -2689,7 +2765,16 @@ private:
     // member the frame path reads moves.
     ReleaseEpoch chunkReleases_;
     ReleaseEpoch::Stamp growAsked_ = 0;
+    std::atomic<bool> anySplitPipeline_{false};
 };
+
+inline void CommandBuffer::segment(uint32_t *from, uint32_t *to)
+{
+    if (to == from)
+        return;
+    const uint64_t va = dev_->push_.bo.va + (reinterpret_cast<uint8_t *>(from) - dev_->push_.bo.cpu);
+    segments_.append({va, uint32_t(to - from), 0});
+}
 
 // NV topology for an MTLPrimitiveType (point, line, lineStrip, triangle, triangleStrip)
 uint32_t nvTopology(uint32_t mtlPrimitive);

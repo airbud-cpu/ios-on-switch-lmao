@@ -46,6 +46,7 @@
 #include <kern/sched_clutch.h>
 #include <sys/kdebug.h>
 #include <switch/connectivity_tg.h>
+#include <switch/sched_affinity.h>
 #include <switch/sched_clutch_ageout.h>
 #include <switch/ui_critical_tg.h>
 
@@ -117,7 +118,7 @@ static uint32_t sched_clutch_run_bucket_decr(sched_clutch_t, sched_bucket_t);
 /* Clutch membership management */
 static boolean_t sched_clutch_thread_insert(sched_clutch_root_t, thread_t, integer_t);
 static void sched_clutch_thread_remove(sched_clutch_root_t, thread_t, uint64_t, sched_clutch_bucket_options_t, bool);
-static thread_t sched_clutch_thread_highest_remove(sched_clutch_root_t);
+static thread_t sched_clutch_thread_highest_remove(sched_clutch_root_t, processor_t, bool, uint32_t);
 
 /* Clutch properties updates */
 static uint32_t sched_clutch_root_urgency(sched_clutch_root_t);
@@ -2547,7 +2548,10 @@ sched_clutch_thread_unbound_lookup(
  */
 static thread_t
 sched_clutch_thread_highest_remove(
-	sched_clutch_root_t root_clutch)
+	sched_clutch_root_t root_clutch,
+	processor_t processor,
+	bool has_prev_thread,
+	uint32_t bound_count)
 {
 	sched_clutch_hierarchy_locked_assert(root_clutch);
 	uint64_t current_timestamp = mach_absolute_time();
@@ -2563,6 +2567,31 @@ sched_clutch_thread_highest_remove(
 	} else {
 		highest_thread = sched_clutch_thread_unbound_lookup(root_clutch, root_bucket);
 	}
+#if !__AMP__
+	if (!root_bucket->scrb_bound && processor != PROCESSOR_NULL && highest_thread != THREAD_NULL) {
+		processor_t chosen = highest_thread->chosen_processor;
+		if (chosen != PROCESSOR_NULL && chosen != processor) {
+			processor_set_t pset = root_clutch->scr_pset;
+			const bool chosen_dispatching = (chosen->state == PROCESSOR_DISPATCHING);
+			const bool chosen_running_urgent = (chosen->state == PROCESSOR_RUNNING) &&
+			    bit_test(pset->pending_AST_URGENT_cpu_mask, chosen->cpu_id);
+			const int last_cpu = highest_thread->last_processor != PROCESSOR_NULL ?
+			    highest_thread->last_processor->cpu_id : -1;
+			const bool cand_ui = thread_group_is_switch_ui(highest_thread->thread_group);
+			if (switch_sched_defer_steal(processor->cpu_id, chosen->cpu_id, last_cpu,
+			    chosen_dispatching, chosen_running_urgent, chosen->current_pri,
+			    processor->current_pri, highest_thread->sched_pri, cand_ui, has_prev_thread,
+			    root_clutch->scr_thr_count + bound_count, current_timestamp,
+			    highest_thread->last_made_runnable_time, switch_sched_steal_grace_ticks)) {
+				return THREAD_NULL;
+			}
+		}
+	}
+#else
+	(void)processor;
+	(void)has_prev_thread;
+	(void)bound_count;
+#endif
 	sched_clutch_thread_remove(root_clutch, highest_thread, current_timestamp, SCHED_CLUTCH_BUCKET_OPTIONS_SAMEPRI_RR, true);
 	return highest_thread;
 }
@@ -2973,7 +3002,8 @@ sched_clutch_choose_thread(
 	thread_t thread = THREAD_NULL;
 	if (choose_from_boundq == false) {
 		sched_clutch_root_t pset_clutch_root = sched_clutch_processor_root_clutch(processor);
-		thread = sched_clutch_thread_highest_remove(pset_clutch_root);
+		thread = sched_clutch_thread_highest_remove(pset_clutch_root, processor, priority > MINPRI,
+		    (uint32_t)bound_runq->count);
 	} else {
 		thread = run_queue_dequeue(bound_runq, SCHED_HEADQ);
 	}
@@ -3099,7 +3129,7 @@ sched_clutch_processor_queue_shutdown(processor_t processor)
 
 	queue_init(&tqueue);
 	while (sched_clutch_root_count(pset_clutch_root) > 0) {
-		thread = sched_clutch_thread_highest_remove(pset_clutch_root);
+		thread = sched_clutch_thread_highest_remove(pset_clutch_root, PROCESSOR_NULL, false, 0);
 		enqueue_tail(&tqueue, &thread->runq_links);
 	}
 
@@ -3630,7 +3660,8 @@ sched_edge_choose_thread(
 	thread_t thread = THREAD_NULL;
 	if (choose_from_boundq == false) {
 		sched_clutch_root_t pset_clutch_root = sched_clutch_processor_root_clutch(processor);
-		thread = sched_clutch_thread_highest_remove(pset_clutch_root);
+		thread = sched_clutch_thread_highest_remove(pset_clutch_root, processor, priority > MINPRI,
+		    (uint32_t)bound_runq->count);
 	} else {
 		thread = run_queue_dequeue(bound_runq, SCHED_HEADQ);
 	}
@@ -3764,7 +3795,7 @@ sched_edge_processor_queue_shutdown(processor_t processor)
 
 	queue_init(&tqueue);
 	while (sched_clutch_root_count(pset_clutch_root) > 0) {
-		thread = sched_clutch_thread_highest_remove(pset_clutch_root);
+		thread = sched_clutch_thread_highest_remove(pset_clutch_root, PROCESSOR_NULL, false, 0);
 		enqueue_tail(&tqueue, &thread->runq_links);
 	}
 	pset_unlock(pset);

@@ -381,7 +381,8 @@ uint32_t slotTextureWindow(const Made &made, uint8_t slot)
     EXPECT_EQ(gm20b::decodeKernelEntry(made.entry, made.key, record, refusal), gm20b::RecordCache::Found::Record)
         << refusal;
     for (uint32_t i = 0; i < record.kernel.entries; ++i)
-        if (record.kernel.entry[i].kind == gm20b::KernelTexture && record.kernel.entry[i].slot == slot)
+        if (gm20b::kernelEntryKind(record.kernel.entry[i]) == gm20b::KernelTexture &&
+            record.kernel.entry[i].slot == slot)
             return record.kernel.entry[i].window;
     return 0;
 }

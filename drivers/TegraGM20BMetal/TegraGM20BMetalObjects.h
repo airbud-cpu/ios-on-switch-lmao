@@ -20,6 +20,7 @@
 #include <unordered_set>
 #include "SwitchFrameTimeline.h"
 #include "gpu.h"
+#include "TegraGM20BMetalDescPod.h"
 #include "TegraGM20BMetalPredicates.h"
 #include "finish_state.h"
 #include "handler_order.h"
@@ -34,6 +35,7 @@
 #include "render_variant.h"
 #include "obtained.h"
 #include "pipeline_fields.h"
+#include "compute_key.h"
 
 namespace gm20b {
 template <typename T> class ComputeKernelJob;
@@ -41,8 +43,29 @@ template <typename T> class ComputeKernelSet;
 struct ComputeState;
 }
 
-@class SwitchMetalDevice, SwitchMetalCommandBuffer, SwitchMetalCounterSampleBuffer, SwitchMetalRenderEncoder;
+@class SwitchMetalDevice, SwitchMetalCommandBuffer, SwitchMetalCounterSampleBuffer, SwitchMetalRenderEncoder,
+    SwitchMetalComputeEncoder;
 struct SurfaceWriteCount;
+
+struct SwitchMetalComputeTexMeta {
+    uint64_t pixelFormat = 0;
+    uint64_t plainKernelFormat = 0;
+    uint64_t textureType = 0;
+    uint64_t levels = 0;
+    uint64_t arrayLength = 0;
+    uint32_t tic0 = 0;
+    uint32_t swizzledTic0 = 0;
+    uint8_t swizzle[4] = {};
+    uint8_t addressMap = 0;
+    uint8_t bpp = 0;
+    bool planes = false;
+    bool xrStandIn = false;
+    bool storable = false;
+    bool xrSrgbImage = false;
+    bool blockCompressed = false;
+    bool srgb = false;
+    bool hasFormatInfo = false;
+};
 
 // ---- the common base: the selectors this facade does not answer itself ----
 inline uint64_t gm20bNewIdentity()
@@ -72,6 +95,9 @@ extern Class gSwitchMetalPipelineClass;
 extern Class gSwitchMetalDepthStencilClass;
 extern Class gSwitchMetalHeapClass;
 extern Class gSwitchMetalComputeStateClass;
+extern Class gSwitchMetalCommandBufferClass;
+extern Class gSwitchMetalRenderEncoderClass;
+extern Class gSwitchMetalComputeEncoderClass;
 
 uint32_t gm20bAssignStampSlot(__unsafe_unretained SwitchMetalObject *object);
 void gm20bReleaseStampSlot(uint32_t slot);
@@ -110,7 +136,6 @@ inline uint32_t gm20bPlanSlotOf(void *object)
 
 @interface SwitchMetalDevice : NSObject  // the methods the device class gets (metal_device_open); no state of its own
 - (void)gm20bCommit:(SwitchMetalCommandBuffer *)cb;
-- (id<MTLTexture>)gm20bNewTexture:(MTLTextureDescriptor *)d tiled:(bool)tiled;
 @end
 
 // ---- functions and libraries: the name and constants text the pack keys by ----
@@ -152,19 +177,66 @@ inline uint32_t gm20bPlanSlotOf(void *object)
 @interface SwitchMetalHeap : SwitchMetalObject {
 @public
     MTLHeapDescriptor *_descriptor;
+    uint64_t _size;
+    MTLResourceOptions _resourceOptions;
+    MTLHeapType _type;
+    MTLStorageMode _storageMode;
     std::atomic<uint64_t> _used;  // what its resources made outside its arena hold
     uint32_t _arena;              // its arena + 1; 0: none
     std::atomic<int> _purgeable;  // the MTLPurgeableState asked last (0: never asked)
     // what a command buffer that uses it names (heap_members.h): its arena, and the resources it made outside it
     std::shared_ptr<gm20b::HeapMembers> _members;
+    std::shared_ptr<gm20b::HeapShellPool> _shellPool;
 }
 @end
+
+class SwitchMetalFreshMark;
+// TegraGM20BMetalFresh.mm: the queue's entry of the object that holds `mark`, which is being freed, removed
+void gm20bFreshGone(const SwitchMetalFreshMark *mark);
+
+// Whether a texture or a buffer may wait in the fresh queue for its first contents (TegraGM20BMetalFresh.mm), held by
+// the object and naming its entry there. Raised before the object is queued and lowered only by the thread that took
+// it out, after it did: while it is queued its mark is up, so nothing looks in the queue for an object whose mark is
+// down. A mark that is up may be stale (the object taken out and its mark not yet lowered), which costs a look that
+// finds nothing. Whatever handed a thread the object ordered that thread after the object's creation, which raised
+// the mark. An object freed while it waits takes its entry with it, so the queue holds no entry of a freed object.
+class SwitchMetalFreshMark {
+public:
+    SwitchMetalFreshMark() = default;
+    SwitchMetalFreshMark(const SwitchMetalFreshMark &) = delete;
+    SwitchMetalFreshMark &operator=(const SwitchMetalFreshMark &) = delete;
+
+    ~SwitchMetalFreshMark()
+    {
+        if (marked())
+            gm20bFreshGone(this);
+    }
+
+    void mark()
+    {
+        waits_.store(true, std::memory_order_release);
+    }
+
+    void clear()
+    {
+        waits_.store(false, std::memory_order_release);
+    }
+
+    bool marked() const
+    {
+        return waits_.load(std::memory_order_acquire);
+    }
+
+private:
+    std::atomic<bool> waits_{false};
+};
 
 @interface SwitchMetalBuffer : SwitchMetalObject {
 @public
     gm20b::Buffer _raw;
     MTLResourceOptions _options;
     std::atomic<bool> _gpuDirty;  // the GPU wrote it since the CPU last read it
+    SwitchMetalFreshMark _freshWaits;
     void (^_deallocator)(void *, NSUInteger);
     SwitchMetalHeap *_heap;
     uint64_t _heapBytes;  // what it counts against its heap outside the arena
@@ -200,8 +272,11 @@ enum class SwitchMetalShareable : uint8_t {
     SwitchMetalTextureKind _kind;
     std::atomic<bool> _gpuWrites;   // its surface was declared GPU-written (surfaceGpuWrites)
     std::atomic<bool> _readAsData;  // a blit copied out of it or a kernel took it, as recorded (resolve_rule.h)
+    SwitchMetalFreshMark _freshWaits;
     MTLTextureDescriptor *_descriptor;
+    SwitchMetalTexDesc _props;
     IOSurfaceRef _surface;
+    uint32_t _surfaceId;
     IOSurfaceRef _vicDstSurface;
     uint32_t _vicSrcId;
     uint32_t _vicDstId;
@@ -253,6 +328,8 @@ enum class SwitchMetalShareable : uint8_t {
     MTLPurgeableState _purgeable;
     uint8_t _pred;                      // why the driver does not keep it (SwitchMetalPred; 0: it does)
     std::atomic<uint8_t> _bindSpecial;  // 0: unknown, 1: plain bind fast path, 2: special
+    std::atomic<uint8_t> _passSimple;   // 0: unknown, 1: plain 1-sample 2D renderable target, 2: special
+    std::atomic<uint8_t> _admitSimple;  // 0: unknown, 1: direct compute-admittable texture, 2: special
     SwitchMetalHeap *_heap;
     uint64_t _heapBytes;  // as SwitchMetalBuffer's
     bool _aliasable;
@@ -266,6 +343,8 @@ enum class SwitchMetalShareable : uint8_t {
     uint64_t _movableBytes;
     __weak SwitchMetalTexture *_wanting;  // itself: the worker's look holds it only while it is not being deallocated
     os_unfair_lock _auxLock;
+    std::atomic<bool> _computeMetaReady;
+    SwitchMetalComputeTexMeta _computeMeta;
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
     std::atomic<bool> _freshUnwritten;  // a fresh texture no command wrote yet (TegraGM20BMetalFresh.mm traceFreshUses)
 #endif
@@ -299,12 +378,16 @@ struct SwitchMetalClampedSampler {
 @public
     gm20b::Sampler _raw;
     MTLSamplerDescriptor *_descriptor;
+    bool _plainSampler;  // !_raw.desc.border && !_raw.desc.cubic
     std::atomic<bool> _idNamed;
     gm20b::Sampler _normalized;  // a pixel-coordinate sampler's twin of normalized coordinates, what a heap holds of it
     os_unfair_lock _clampedLock;
     std::array<SwitchMetalClampedSampler, 4> _clampedInline;
     uint8_t _clampedInlineCount;
     std::vector<SwitchMetalClampedSampler> _clampedOverflow;
+    std::atomic<bool> _computeMetaReady;
+    gm20b::BoundSampler _computeMeta;
+    bool _computeXrCodesFetched;
 }
 @end
 
@@ -484,6 +567,8 @@ struct SwitchMetalSegment {
     // The range before it laid predicated loops: it waits for the ranges before it to retire, and where one of their
     // loops would have run past its copies what follows that loop is laid down first (loop_ranges.h continuation)
     bool held = false;
+    // The remainder inserted after an ahead prefix: kept as one committed range rather than sliced into extra jobs.
+    bool afterAhead = false;
 };
 
 // A counter sample a pass descriptor's attachment asks for (TegraGM20BMetalCounterEncode.mm): at the tape position of its encoder's
@@ -699,6 +784,7 @@ private:
     bool _recordingReturned;
     SwitchMetalRenderSlots _renderSlots;
     SwitchMetalRenderEncoder *_recycledRenderEncoder;
+    SwitchMetalComputeEncoder *_recycledComputeEncoder;
     gm20b::GrowList<SwitchMetalPass> _passes;  // OpRender's (Cmd::x)
     uint32_t _recordedPass;                    // the OpRender the draws being recorded belong to
     // a sampler of an opaque border was bound: its headers for the range's textures before the encode
@@ -716,16 +802,17 @@ private:
     std::vector<uint32_t> _ownerStamps;
     uint32_t _ownerEpoch;
     gm20b::PointerMap<bool> _ownerKeys;  // fallback for non-stamped objects, retained until completion
-    NSMutableArray *_scheduledHandlers, *_completedHandlers;
+    std::vector<MTLCommandBufferHandler> _scheduledHandlers, _completedHandlers;
     std::atomic<bool>
         _handlersQueued;  // scheduled handlers went to its queue's _handlerExec: its completed ones go behind them
     SwitchMetalCommandBuffer
         *_before;  // enqueued before it on its queue, until its own completed handlers were handed on
     std::vector<SwitchMetalSubCommand>
-        *_commandLog;           // a sub-encoder's command buffer's log of what it records (null: none)
-    NSArray *_doneHandlers;     // its completed handlers, from finish() until they ran
-    bool _doneBehindScheduled;  // they run behind its scheduled handlers on the queue's handler queue
+        *_commandLog;                                    // a sub-encoder's command buffer's log of what it records (null: none)
+    std::vector<MTLCommandBufferHandler> _doneHandlers;  // its completed handlers, from finish() until they ran
+    bool _doneBehindScheduled;                           // they run behind its scheduled handlers on the queue's handler queue
     bool _emptyPendingCompletion;
+    bool _hasImportedResource;  // retained at least one IOSurface-backed or imported texture/buffer
     std::vector<SwitchMetalDeferredPresent> _deferredPresents, _donePresents, _scheduledPresents;
     std::atomic<bool> _hasDeferredPresents, _hasScheduledPresents;
     bool _latePresent;
@@ -745,7 +832,7 @@ private:
     std::vector<size_t> _eventWaits;
     gm20b::EventDeadline::Time _eventStart;
     std::unordered_set<void *> _variantObserved;
-    std::map<void *, std::shared_ptr<gm20b::ComputeKernelSet<gm20b::ComputeState>>> _computeJobs;
+    std::vector<std::shared_ptr<gm20b::ComputeKernelSet<gm20b::ComputeState>>> _computeJobs;
     size_t _eventArmed;            // operation position + 1; only the current wait installs a listener
     size_t _boundArmed;            // the submit worker's: the wait (_eventArmed) whose bound the kernel holds
     std::atomic<bool> _inHolders;  // in gHolders or gEventWaits (debug builds): unhold() takes their lock only then
@@ -967,6 +1054,7 @@ uint64_t nextTraceId();
     uint8_t _turn;         // its turned attachments' rotation (rotation.h; 0: none)
     uint32_t _passAt;      // its pass's SwitchMetalPass (the command buffer's _passes)
     gm20b::DepthStencilDesc _ds;
+    bool _dsSet;
     bool _hasForms;                                 // non-default variant state was prepared on this encoder
     uint8_t _shadowMode;                            // 0: no pipeline yet, 1: plain, 2: caTransform
     uint8_t _caVertexSlot;                          // cached vertexSlot when _shadowMode == 2 (255: none)
@@ -1005,6 +1093,8 @@ uint64_t nextTraceId();
 // it or the shader compiler's
 id gm20bComputeState(id device, MTLComputePipelineDescriptor *descriptor, MTLPipelineOption options,
                      MTLAutoreleasedComputePipelineReflection *reflection, NSError **error);
+// TegraGM20BMetalCompute.mm: resets a recycled compute encoder before its next open while retaining vector capacities
+void gm20bResetComputeEncoder(__unsafe_unretained SwitchMetalComputeEncoder *e);
 // A compute encoder's commands (the Op*Kernel* ones and OpDispatch), and their raw encode (encodeKernel): false where it
 // refuses one (*why)
 bool isKernelCommand(Op op);
@@ -1065,7 +1155,7 @@ void gm20bRecordDraw(__unsafe_unretained SwitchMetalCommandBuffer *cb, uint8_t p
 void gm20bRecordDrawIndexed(__unsafe_unretained SwitchMetalCommandBuffer *cb, uint8_t primitive, uint32_t count,
                             uint8_t indexType, void *indices, uint64_t indexOffset, uint32_t instances,
                             int32_t baseVertex, uint32_t baseInstance, const gm20b::Pipeline *native,
-                            bool hasResources = true, bool hasBuffers = true);
+                            bool hasResources = true, bool hasBuffers = true, uint32_t indexSlot = 0);
 void gm20bBeginKeptRender(__unsafe_unretained SwitchMetalCommandBuffer *cb, uint32_t passAt);
 void gm20bEndEncoder(__unsafe_unretained SwitchMetalCommandBuffer *cb);
 
@@ -1077,7 +1167,8 @@ static inline void setBinding(__unsafe_unretained SwitchMetalCommandBuffer *cb, 
     Cmd m = cmd(op, uint8_t(stage), uint16_t(index));
     m.obj = (__bridge void *)object;
     m.c = c;
-    if (op == OpBuffer || op == OpBufferOffset || op == OpTexture || op == OpSampler || op == OpDepthStencil)
+    if (op == OpBuffer || op == OpBufferOffset || op == OpTexture || op == OpSampler || op == OpDepthStencil ||
+        (op >= OpKernelState && op <= OpKernelMemory))
         [cb recordBinding:m];
     else
         [cb record:m];

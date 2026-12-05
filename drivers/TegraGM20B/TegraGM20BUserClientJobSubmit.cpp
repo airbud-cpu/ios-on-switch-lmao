@@ -166,12 +166,15 @@ uint32_t AGXDeviceUserClient::collectSiblings(const switch_gpu_resource_set *set
 {
 	static_assert(kMaxChannels == SWITCH_GPU_SET_SLOTS, "a set slot per channel");
 	const uint32_t used = switch_gpu_set_used(set) & ~(1u << slot);
+	if (!used)
+		return 0;
 	uint32_t live = 0, completed[kMaxChannels] = {};
-	for (uint32_t other = 0; other < kMaxChannels; ++other) {
+	for (uint32_t m = used; m; m &= m - 1u) {
+		const uint32_t other = static_cast<uint32_t>(__builtin_ctz(m));
 		if (chans_[other] && !tgm_chan_error(chans_[other])) {
 			live |= 1u << other;
 			completed[other] = tgm_chan_completed(chans_[other]);
-		} else if (!chans_[other] && (used & (1u << other)) &&
+		} else if (!chans_[other] &&
 			   __atomic_load_n(&retiringChans_[other].active, __ATOMIC_ACQUIRE)) {
 			live |= 1u << other;
 			completed[other] = __atomic_load_n(
@@ -552,7 +555,7 @@ IOReturn AGXDeviceUserClient::runJobUses(const SwitchGpuJobRecord &record, JobSc
 		(head.flags & TegraGM20BJobQuiet) && !(head.flags & TegraGM20BJobHasEvents);
 	const bool closesGroup =
 		!(head.flags & TegraGM20BJobAdmission) || (head.flags & TegraGM20BJobAdmissionEnd);
-	switch_gpu_release releases[TegraGM20BMaxJobPromises] = {};
+	switch_gpu_release releases[TegraGM20BMaxJobPromises];
 	const uint32_t keptCount = record.promises ? record.promises->count : 0;
 	// the job's fence releases them: a job with no pushes and no events has none
 	const bool fenced = count || (head.flags & TegraGM20BJobHasEvents);
@@ -579,7 +582,8 @@ refresh:
 				__atomic_load_n(job.surfaces[i].cached, __ATOMIC_ACQUIRE)};
 		error = 0;
 	} else {
-		error = count || admissionBegin
+		leaseCount = 0;
+		error = surfaceCount && (count || admissionBegin)
 				? SwitchGpuSurfaceRefresh::prepare(
 					  job.surfaces, surfaceCount, task_,
 					  job.guards + nativeGuardCount, job.leases, &leaseCount)
@@ -661,7 +665,8 @@ refresh:
 		ownershipFailed = error == -5;
 		if (!error) {
 			wordCount = events->wordCount();
-			memcpy(words, events->words(), wordCount * sizeof(words[0]));
+			if (wordCount)
+				memcpy(words, events->words(), wordCount * sizeof(words[0]));
 			if (packWait > 0)
 				words[wordCount++] = {packPool, packChunks, 0};
 		}
@@ -762,7 +767,8 @@ refresh:
 		}
 	}
 	switch_gpu_chan_submit_leave();
-	SwitchGpuSurfaceRefresh::release(job.surfaces, surfaceCount);
+	if (surfaceCount)
+		SwitchGpuSurfaceRefresh::release(job.surfaces, surfaceCount);
 	if (job.roomRetry) {
 		if (admissionBegin && admission.active() &&
 		    admissionCookies_[slot] == record.admission) {

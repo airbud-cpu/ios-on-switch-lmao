@@ -140,6 +140,11 @@ extern "C" int tegra_gm20b_surface_compressed(uint64_t pa)
     return surfaceCompressedFlag ? 1 : 0;
 }
 
+extern "C" int tegra_gm20b_surface_held_info(const void *, struct tgm_layout *, int *)
+{
+    return -1;
+}
+
 extern "C" struct switch_gpu_backing *switch_gpu_backing_find_pa(uint64_t pa)
 {
     const auto found = findPaBackings.find(pa);
@@ -461,7 +466,7 @@ protected:
         layer.src = {0, 0, 1280, 720};
         layer.dst = {0, 437, 720, 405};
         nextNative = {};
-        nextNative.lease = reinterpret_cast<switch_gpu_cpu_lease *>(1);
+        nextNative.lease.lease = reinterpret_cast<switch_gpu_cpu_lease *>(1);
         nextNative.view.native = reinterpret_cast<switch_gpu_backing *>(1);
         nextNative.view.producer = {73, 1, SWITCH_GPU_ENGINE_NVDEC, 163};
         auto &layout = nextNative.view.layout;

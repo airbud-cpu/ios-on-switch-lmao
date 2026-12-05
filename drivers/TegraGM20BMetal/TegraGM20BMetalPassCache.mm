@@ -209,9 +209,13 @@ bool descriptorHasCounters(const Layout &l, const uint8_t *base, bool &valid)
         valid = false;
         return false;
     }
+    const auto *sbase = static_cast<const uint8_t *>(samples) + l.samplesAt;
+    const uintptr_t any = readPod<uintptr_t>(sbase, 0) | readPod<uintptr_t>(sbase, sizeof(void *)) |
+                          readPod<uintptr_t>(sbase, 2 * sizeof(void *)) | readPod<uintptr_t>(sbase, 3 * sizeof(void *));
+    if (__builtin_expect(any == 0, 1))
+        return false;
     for (size_t i = 0; i < 4; i++) {
-        void *sample =
-            readPod<void *>(static_cast<const uint8_t *>(samples), l.samplesAt + ptrdiff_t(i * sizeof(void *)));
+        void *sample = readPod<void *>(sbase, ptrdiff_t(i * sizeof(void *)));
         if (!sample)
             continue;
         if (object_getClass((__bridge id)sample) != l.sample) {
@@ -272,6 +276,23 @@ bool readAttachmentPod(const Layout &l, const uint8_t *att, size_t kind, SwitchM
     return true;
 }
 
+bool passTextureSimple(__unsafe_unretained SwitchMetalTexture *x)
+{
+    uint8_t state = x->_passSimple.load(std::memory_order_relaxed);
+    if (__builtin_expect(state != 0, 1))
+        return state == 1;
+    const gm20b::Texture &raw = x->_raw;
+    const bool simple = x->_gm20bOk && raw.renderable && !raw.zeta && !raw.planar && !raw.ycbcr && raw.blockW <= 1 &&
+                        raw.blockH <= 1 && raw.format != 263 && !raw.rotation && !raw.memoryless && raw.samples == 1 &&
+                        !raw.sampled && !raw.standIn && !raw.xrPlanes && !raw.texelRows && !raw.planarStandIn &&
+                        raw.nativePlane == ~0u && raw.type != gm20b::fx::kTexOneDBuffer &&
+                        gm20b::xrForm(raw.format) == gm20b::XrForm::None && !x->_movableBytes && !gm20bFormatTarget(x) &&
+                        !gm20b::plainRowsPooled(raw) && !gm20b::xrPlanesOverlap(raw);
+    state = simple ? 1 : 2;
+    x->_passSimple.store(state, std::memory_order_relaxed);
+    return simple;
+}
+
 }  // namespace
 
 bool gm20bPassReadFast(__unsafe_unretained SwitchMetalCommandBuffer *cb, __unsafe_unretained MTLRenderPassDescriptor *d,
@@ -293,6 +314,79 @@ bool gm20bPassReadFast(__unsafe_unretained SwitchMetalCommandBuffer *cb, __unsaf
     void *visPtr = readPod<void *>(base, l.visibilityAt);
     if (visPtr && !gm20bAsBuffer((__bridge id)visPtr))
         return false;
+
+    // Fast path for the common single plain color attachment pass (no other color slots, depth/stencil, or visibility).
+    const auto *att0 = static_cast<const uint8_t *>(readPod<void *>(array, l.slotAt[0]));
+    if (__builtin_expect(att0 != nullptr && visPtr == nullptr, 1)) {
+        const uintptr_t others = reinterpret_cast<uintptr_t>(readPod<void *>(array, l.slotAt[1])) |
+                                 reinterpret_cast<uintptr_t>(readPod<void *>(array, l.slotAt[2])) |
+                                 reinterpret_cast<uintptr_t>(readPod<void *>(array, l.slotAt[3])) |
+                                 reinterpret_cast<uintptr_t>(readPod<void *>(array, l.slotAt[4])) |
+                                 reinterpret_cast<uintptr_t>(readPod<void *>(array, l.slotAt[5])) |
+                                 reinterpret_cast<uintptr_t>(readPod<void *>(array, l.slotAt[6])) |
+                                 reinterpret_cast<uintptr_t>(readPod<void *>(array, l.slotAt[7])) |
+                                 reinterpret_cast<uintptr_t>(readPod<void *>(array, l.slotAt[8])) |
+                                 reinterpret_cast<uintptr_t>(readPod<void *>(array, l.slotAt[9]));
+        if (__builtin_expect(others == 0 && object_getClass((__bridge id)(const void *)att0) == l.attachment[0], 1)) {
+            void *texPtr = readPod<void *>(att0, l.textureAt[0]);
+            __unsafe_unretained SwitchMetalTexture *x = texPtr ? gm20bAsTexture((__bridge id)texPtr) : nil;
+            if (__builtin_expect(x != nil && readPod<void *>(att0, l.resolveTextureAt[0]) == nullptr &&
+                                     (readPod<uint64_t>(att0, l.levelAt[0]) | readPod<uint64_t>(att0, l.sliceAt[0]) |
+                                      readPod<uint64_t>(att0, l.depthPlaneAt[0])) == 0 &&
+                                     passTextureSimple(x),
+                                 1)) {
+                const MTLLoadAction load = MTLLoadAction(readPod<uint64_t>(att0, l.loadActionAt[0]));
+                const MTLStoreAction store = MTLStoreAction(readPod<uint64_t>(att0, l.storeActionAt[0]));
+                facts.color[0] = {(id<MTLTexture>)x, 0, 0, load, store, readPod<MTLClearColor>(att0, l.clearColorAt),
+                                  nil,               0, 0};
+                for (unsigned c = 1; c < 8; c++) {
+                    facts.color[c].texture = nil;
+                    facts.color[c].resolve = nil;
+                }
+                facts.depth = nil;
+                facts.depthSlice = 0;
+                facts.depthLoad = MTLLoadActionClear;
+                facts.stencilLoad = MTLLoadActionClear;
+                facts.zetaAspects = 0;
+                facts.zeta[0].texture = nil;
+                facts.zeta[1].texture = nil;
+                facts.depthResolve = nil;
+                facts.depthFilter = 0;
+                facts.stencilResolve = nil;
+                facts.stencilPick = {};
+                facts.depthResolveLevel = 0;
+                facts.depthResolveSlice = 0;
+                facts.stencilResolveLevel = 0;
+                facts.stencilResolveSlice = 0;
+                facts.clearDepth = 1.0;
+                facts.clearStencil = 0;
+                facts.width = NSUInteger(readPod<uint64_t>(base, l.rtWidthAt));
+                facts.height = NSUInteger(readPod<uint64_t>(base, l.rtHeightAt));
+                facts.layers = 1;
+                facts.positions.count = 0;
+                facts.compressed = 0;
+                facts.colorMask = 1;
+                facts.testsHiddenZeta = false;
+                facts.shaderTestsDepth = false;
+                facts.testsStencil = false;
+                facts.xrPlaneBinds = false;
+                facts.continues = false;
+                gm20bRetainTexture(cb, x);
+                if (x->_surface && !x->_gpuWrites.load(std::memory_order_relaxed))
+                    declareGpuWrites(x);
+                e->_visibility = nil;
+                e->_visibilityAccumulate = false;
+                e->_formats[0] = x->_raw.format;
+                e->_count = 1;
+                e->_zeta = 0;
+                e->_samples = 1;
+                e->_turn = 0;
+                if (directOkOut)
+                    *directOkOut = (store == MTLStoreActionStore || store == MTLStoreActionDontCare);
+                return true;
+            }
+        }
+    }
 
     facts.colorMask = 0;
     facts.compressed = 0;

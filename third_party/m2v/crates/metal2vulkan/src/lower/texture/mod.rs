@@ -122,12 +122,16 @@ pub mod half;
 pub(crate) mod heap_raw;
 pub mod norm_write;
 mod slice;
+pub(crate) mod slice_coop;
+mod slice_coop_eval;
 mod slot;
 mod status;
 
 pub(crate) use absent::absent_arm;
 pub use absent::ABSENT_ARM;
 pub use atomic::TexAtomic;
+pub use slice::CoopSlice;
+pub use slice_coop::LiftedSliceBranch;
 pub(crate) use emit::{
     constant_lanes, constant_lanes_by, dispatch, extended_table, float_class, half_by_class,
     half_class, heap_element, heap_float_class, heap_half_class, heap_raw_form, heap_raw_image,
@@ -988,6 +992,10 @@ pub struct TexturePlan {
     /// `0x7fc00000` because the device stores that as Metal's (`MetalFloatStorageNans`). The
     /// module requires them.
     pub storage_properties: BTreeSet<crate::device::requirements::VkProperty>,
+    /// Single-thread `if (tid == 0) slice` headers promoted to workgroup-cooperative execution.
+    pub lifted_slices: BTreeMap<crate::air::ir::BlockId, LiftedSliceBranch>,
+    /// Arm blocks belonging to [`Self::lifted_slices`].
+    pub lifted_slice_arms: BTreeSet<crate::air::ir::BlockId>,
 }
 
 impl TexturePlan {
@@ -2307,26 +2315,6 @@ pub fn select(
         return select_image(cx, (at, inst), t, &ops, ImageRef::Heap { group, handle }, m);
     }
     let target = crate::lower::access::handle::texture_target(cx, tex, m)?;
-    // A slot bound in an extended-range format is read, written, and sampled (the sampler
-    // family's selection); its imageblock slices are not built yet.
-    if slice {
-        let slots: Vec<u32> = match &target {
-            HandleTarget::One(Candidate::Texture(index)) => vec![*index],
-            HandleTarget::Switch { cands, .. } => cands
-                .iter()
-                .filter_map(|c| match c {
-                    Candidate::Texture(index) => Some(*index),
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        for index in slots {
-            if extended_range(cx, ImageRef::Slot(index))?.is_some() {
-                return Err(Unsupported::not_implemented(Feature::Format).into());
-            }
-        }
-    }
     if slice {
         return match target {
             HandleTarget::One(Candidate::Texture(index)) => {

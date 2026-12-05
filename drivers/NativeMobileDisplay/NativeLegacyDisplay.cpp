@@ -229,6 +229,16 @@ extern "C" __attribute__((weak)) int tegra_gm20b_surface_compressed(uint64_t)
     return 0;
 }
 
+extern "C" __attribute__((weak)) int tegra_gm20b_surface_query(uint64_t, struct tgm_layout *, int *)
+{
+    return -1;
+}
+
+extern "C" __attribute__((weak)) int tegra_gm20b_surface_held_info(const void *, struct tgm_layout *, int *)
+{
+    return -1;
+}
+
 extern "C" __attribute__((weak)) void tegra_gm20b_frame_take(struct SwitchFrameGpu *out)
 {
     *out = {};
@@ -4323,12 +4333,19 @@ public:
         uint32_t width = 0;
         uint32_t height = 0;
         getDisplayDimensions(&width, &height);
-        const uint64_t sourceStride = native_legacy_surface_stride(surface);
-        const uint64_t allocation = native_legacy_surface_allocation(surface);
+        const native_planes::Surface *cachedSurface = cachedPlaneSurface(surface);
+        const uint64_t sourceStride = cachedSurface && cachedSurface->stride[0] != 0xffffffffu
+                                          ? cachedSurface->stride[0]
+                                          : native_legacy_surface_stride(surface);
+        const uint64_t allocation =
+            cachedSurface ? cachedSurface->allocation : native_legacy_surface_allocation(surface);
+        const uint64_t surfWidth = cachedSurface ? cachedSurface->width : native_legacy_surface_width(surface);
+        const uint64_t surfHeight = cachedSurface ? cachedSurface->height : native_legacy_surface_height(surface);
+        const uint32_t surfFormat = cachedSurface ? cachedSurface->format : native_legacy_surface_format(surface);
+        const uint32_t surfPlanes = cachedSurface ? cachedSurface->planes : native_legacy_surface_planes(surface);
         if (!memory || !switch_is_memory_descriptor(memory) ||
             !native_legacy_surface_bounds(width, height, sourceStride, allocation, memory->getLength()) ||
-            native_legacy_surface_width(surface) < width || native_legacy_surface_height(surface) < height ||
-            !nativeBgra(native_legacy_surface_format(surface), native_legacy_surface_planes(surface)) ||
+            surfWidth < width || surfHeight < height || !nativeBgra(surfFormat, surfPlanes) ||
             PE_current_console(&video) || video.v_baseAddr != bootMapping->getPhysicalAddress() ||
             !native_legacy_video_mode(video) || native_legacy_video_width(video) != width ||
             native_legacy_video_height(video) != height ||
@@ -5407,11 +5424,14 @@ public:
     void notifyRelbufInfo(uint32_t swap, uint64_t shownAt)
     {
         const uint64_t released = switch_relbuf_info::releasedAt(shownAt, presentationLeadTicks());
-        const uint64_t calledAt = SWITCH_FRAME_TIMELINE ? mach_absolute_time() : 0;
+#if SWITCH_FRAME_TIMELINE
+        const uint64_t calledAt = mach_absolute_time();
+#endif
         const IOReturn sent = native_legacy_relbuf_notify(this, swap, released, released);
-        if (SWITCH_FRAME_TIMELINE)
-            KDBG(SWITCH_KDBG_CODE(SWITCH_KDBG_RELBUF), swap, released, static_cast<uint32_t>(sent),
-                 mach_absolute_time() - calledAt);
+#if SWITCH_FRAME_TIMELINE
+        KDBG(SWITCH_KDBG_CODE(SWITCH_KDBG_RELBUF), swap, released, static_cast<uint32_t>(sent),
+             mach_absolute_time() - calledAt);
+#endif
         if (SWITCH_DISPLAY_PROBES && !relbufSent) {
             relbufSent = true;
             IOLog("SwitchDisplay: first release-buffer info, swap %u, through the family's type 7 list: %#x\n", swap,
@@ -5473,14 +5493,35 @@ public:
 #include "SwitchHeldHeadDisplay.h"
 #include "SwitchConsoleReleaseDisplay.h"
 
+    const native_planes::Surface *cachedPlaneSurface(OSObject *surface) const
+    {
+        for (unsigned i = 0; i < native_planes::kLayers; ++i) {
+            if (planeLayers[i].surface == surface)
+                return &planeLayers[i].layer.surface;
+        }
+        return nullptr;
+    }
+
+    static bool directCandidateSurface(const native_planes::Surface &s, OSObject *surface)
+    {
+        if (!SWITCH_PORTRAIT_NATIVE || !surface)
+            return false;
+        const uint64_t stride = s.stride[0] == 0xffffffffu ? native_legacy_surface_stride(surface) : s.stride[0];
+        return s.width == kNativeBlockWidth && s.height == kNativeBlockHeight && nativeBgra(s.format, s.planes) &&
+               ((stride % 64) == 0u) && stride >= static_cast<uint64_t>(kNativeBlockWidth) * 4 && stride <= 0xffff &&
+               s.allocation <= kSlotSpan && s.allocation >= stride * kNativeBlockHeight;
+    }
+
     // A swap window A can scan in place: one full-frame BGRA surface (validateSwap's single layer), its rows a multiple of 64
     // bytes, at most one slot. The portrait-native layout only: window A then scans rows unrotated, as hekate's pitch window does.
-    static bool directCandidate(OSObject *surface)
+    bool directCandidate(OSObject *surface) const
     {
         if (!SWITCH_PORTRAIT_NATIVE)
             return false;
         if (!surface || !switch_is_iosurface(surface))
             return false;
+        if (const native_planes::Surface *cached = cachedPlaneSurface(surface))
+            return directCandidateSurface(*cached, surface);
         const uint64_t stride = native_legacy_surface_stride(surface);
         const uint64_t allocation = native_legacy_surface_allocation(surface);
         return native_legacy_surface_width(surface) == kNativeBlockWidth &&

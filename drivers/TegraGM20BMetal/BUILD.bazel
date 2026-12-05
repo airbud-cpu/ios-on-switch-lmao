@@ -46,6 +46,18 @@ filegroup(
     ],
 )
 
+# The plugin's own units and headers, read as text by test/frame_waits_source_test.cpp
+filegroup(
+    name = "plugin_sources",
+    srcs = glob([
+        "*.cpp",
+        "*.mm",
+        "*.h",
+        "plugin/*.h",
+    ]),
+    visibility = ["//drivers/TegraGM20BMetal/test:__pkg__"],
+)
+
 # The plugin's own headers, which the plugin's units, the compiler daemon's and the runtime's include by name
 filegroup(
     name = "plugin_headers",
@@ -460,6 +472,26 @@ py_test(
         "pack/ca/qc-24B119.json",
     ],
     main = "pack/ca/caspec27_test.py",
+    deps = [":pack"],
+)
+
+# pack/ca/cacapture.py: the backdrop capture's kernel in the states a capture asks for, made from layer states' names.
+py_binary(
+    name = "cacapture",
+    srcs = ["pack/ca/cacapture.py"],
+    main = "pack/ca/cacapture.py",
+    deps = [":pack"],
+)
+
+py_test(
+    name = "cacapture_test",
+    srcs = ["pack/ca/cacapture_test.py"],
+    data = [
+        "pack/ca/drawn-24B119.txt",
+        "pack/ca/qc-24B119.json",
+        "precompile/ca-names/24B119.txt",
+    ],
+    main = "pack/ca/cacapture_test.py",
     deps = [":pack"],
 )
 

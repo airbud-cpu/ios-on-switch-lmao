@@ -150,14 +150,16 @@ enum Caller : uint8_t {
 struct KernelCalls {
     std::atomic<pthread_t> recorder{nullptr};
     std::array<std::array<std::atomic<uint64_t>, kMethods>, kCallers> calls{};
-    std::atomic<uint64_t> modelMine{0}, modelOthers{0};
+    // The kernel model's own instructions, on the recording thread and on the submit worker: each thread's span has its
+    // own taken off, never another thread's
+    std::atomic<uint64_t> modelMine{0}, modelWorker{0};
 
     void reset()
     {
         for (auto &caller : calls)
             for (auto &n : caller)
                 n = 0;
-        modelMine = modelOthers = 0;
+        modelMine = modelWorker = 0;
     }
 };
 
@@ -168,6 +170,7 @@ inline KernelCalls &kernelCalls()
 }
 
 inline thread_local uint64_t gArrivedAt = 0;
+inline thread_local Caller gArrivedFrom = CallerOther;
 
 // Per call, not per thread: a dispatch pool's thread runs the release's queue at one time and another queue at another.
 // After the arrival's stamp, so the model's answer takes its cost.
@@ -187,7 +190,8 @@ inline int arrived(uint32_t method, const void *)
 {
     gArrivedAt = instructions();
     KernelCalls &c = kernelCalls();
-    c.calls[caller(c)][std::min<size_t>(method, kMethods - 1)].fetch_add(1, std::memory_order_relaxed);
+    gArrivedFrom = caller(c);
+    c.calls[gArrivedFrom][std::min<size_t>(method, kMethods - 1)].fetch_add(1, std::memory_order_relaxed);
     return KERN_SUCCESS;
 }
 
@@ -195,8 +199,10 @@ inline void returned(uint32_t)
 {
     KernelCalls &c = kernelCalls();
     const uint64_t spent = instructions() - gArrivedAt;
-    (pthread_equal(pthread_self(), c.recorder.load(std::memory_order_relaxed)) ? c.modelMine : c.modelOthers)
-        .fetch_add(spent, std::memory_order_relaxed);
+    if (gArrivedFrom == CallerRecorder)
+        c.modelMine.fetch_add(spent, std::memory_order_relaxed);
+    else if (gArrivedFrom == CallerWorker)
+        c.modelWorker.fetch_add(spent, std::memory_order_relaxed);
 }
 
 inline void watchKernel()

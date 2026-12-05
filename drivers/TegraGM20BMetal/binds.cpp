@@ -129,6 +129,9 @@ void RenderEncoder::setViewport(double x, double y, double w, double h, double z
         setScissor(c[0], c[1], c[2], c[3]);
     }
     viewportDirty_ = true;
+    defaultViewport_ = !reachStep_ && x == 0.0 && y == 0.0 && w == double(areaW_) && h == double(areaH_) &&
+                       znear == 0.0 && zfar == 1.0;
+    defaultViewportWordsReady_ = true;
     views_.viewports = 1;
 }
 
@@ -166,6 +169,7 @@ void RenderEncoder::setBlendColor(const float rgba[4])
     memcpy(v, rgba, sizeof v);
     if (memcmp(v, blendColor_, sizeof v)) {
         memcpy(blendColor_, v, sizeof v);
+        coldDirty_ |= kColdBlend;
         blendColorDirty_ = true;
         spillDirty_ = true;
     }
@@ -177,6 +181,7 @@ void RenderEncoder::setDepthStencil(const DepthStencilState *s)
         return;  // a reach target has no depth or stencil
     dsState_ = s ? s : &DepthStencilState::metalDefault();
     ds_ = dsState_->desc();
+    coldDirty_ |= kColdDs;
     compatible_ = nullptr;
     dsDirty_ = true;
     spillDirty_ = true;
@@ -186,6 +191,7 @@ void RenderEncoder::setStencilReference(uint32_t front, uint32_t back)
 {
     stencilRef_[0] = front;
     stencilRef_[1] = back;
+    coldDirty_ |= kColdDs;
     dsDirty_ = true;
     spillDirty_ = true;
 }
@@ -193,6 +199,7 @@ void RenderEncoder::setStencilReference(uint32_t front, uint32_t back)
 void RenderEncoder::setDepthBias(float constant, float slope, float clamp)
 {
     depthBias_ = depthBiasFactors(constant, slope, clamp);
+    coldDirty_ |= kColdDepthBias;
 }
 
 const Texture *RenderEncoder::resolveNativeTexture(const Texture *texture)

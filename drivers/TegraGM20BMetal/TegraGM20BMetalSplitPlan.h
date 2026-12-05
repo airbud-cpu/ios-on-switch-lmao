@@ -103,6 +103,10 @@ __attribute__((objc_externally_retained)) inline void planSplitPrograms(SwitchMe
         return;
     }
 #endif
+    if (__builtin_expect(!encoder.device()->anySplitPipeline(), 1)) {
+        encoder.setSplitPlanScannedTo(SIZE_MAX);
+        return;
+    }
     const size_t scanned = encoder.splitPlanScannedTo();
     size_t scanEnd = limit;
     if (own) {

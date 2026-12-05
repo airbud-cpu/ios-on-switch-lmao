@@ -152,20 +152,48 @@ uint32_t SwitchMetalCommandPlan::captureRender(bool bindingUses)
     return currentRender_;
 }
 
-uint32_t SwitchMetalCommandPlan::captureKernel()
+uint32_t SwitchMetalCommandPlan::captureKernel(bool bindingUses)
 {
-    if (savedKernel_ == kernelGeneration_)
+    if (savedKernel_ == kernelGeneration_) {
+        if (!bindingUses || savedKernelUses_)
+            return currentKernel_;
+        if (savedResources_[1] != resourceRevision_[1]) {
+            mergeUses_.clear();
+            appendBindings(mergeUses_, buffers[2].current(), kernelTextures.current(),
+                           gm20b::ResourceUse::Read | gm20b::ResourceUse::Write);
+            resourceUses_[1] = saveUses(mergeUses_);
+            savedResources_[1] = resourceRevision_[1];
+        }
+        kernelStates.own(currentKernel_).uses = resourceUses_[1];
+        currentKernelRef_.uses = resourceUses_[1];
+        savedKernelUses_ = true;
         return currentKernel_;
-    if (savedResources_[1] != resourceRevision_[1]) {
+    }
+    gm20b::KernelStateRef &state = currentKernelRef_;
+    state.epoch = stateEpoch_;
+    state.resourceRevision = resourceRevision_[1];
+    if (const uint8_t dirty = kernelDirty_) {
+        if (dirty & uint8_t(kTabBuf2 >> 7))
+            state.buffers = buffers[2].capture();
+        if (dirty & uint8_t(kTabKTex >> 7))
+            state.textures = kernelTextures.capture();
+        if (dirty & uint8_t(kTabSamp2 >> 7))
+            state.samplers = samplers[2].capture();
+        if (dirty & uint8_t(kTabKernel >> 7))
+            state.state = kernel.capture();
+        kernelDirty_ = 0;
+    }
+    if (bindingUses && savedResources_[1] != resourceRevision_[1]) {
         mergeUses_.clear();
         appendBindings(mergeUses_, buffers[2].current(), kernelTextures.current(),
                        gm20b::ResourceUse::Read | gm20b::ResourceUse::Write);
         resourceUses_[1] = saveUses(mergeUses_);
         savedResources_[1] = resourceRevision_[1];
     }
-    currentKernel_ = append(kernelStates, {buffers[2].capture(), kernelTextures.capture(), samplers[2].capture(),
-                                           kernel.capture(), resourceUses_[1], stateEpoch_, resourceRevision_[1]});
+    state.uses = bindingUses ? resourceUses_[1] : 0;
+    currentKernel_ = append(kernelStates, state);
     savedKernel_ = kernelGeneration_;
+    savedKernelUses_ = bindingUses;
     return currentKernel_;
 }
 
@@ -177,6 +205,9 @@ bool SwitchMetalCommandPlan::record(const Cmd &c, const uint64_t *extra, size_t 
         return false;
     SwitchMetalPlanOperation operation;
     operation.op = c.op;
+    if (encoder_ == OpEnd && c.op != OpRender && c.op != OpBlit && c.op != OpCompute && c.op != OpSignalEvent &&
+        c.op != OpWaitEvent)
+        hasOutsideEncoder_ = true;
     switch (c.op) {
     case OpRender:
     case OpBlit:
@@ -189,7 +220,7 @@ bool SwitchMetalCommandPlan::record(const Cmd &c, const uint64_t *extra, size_t 
         ++eligibilityGeneration_;
         ++resourceRevision_[0];
         ++resourceRevision_[1];
-        if (c.op == OpRender)
+        if (c.op == OpRender || c.op == OpCompute)
             nextEncoderUseEpoch();
         resetEncoderTables();
         currentScissor_ = {};
@@ -294,12 +325,13 @@ bool SwitchMetalCommandPlan::record(const Cmd &c, const uint64_t *extra, size_t 
     }
     case OpDispatch: {
         SwitchMetalPlanDispatch dispatch;
-        dispatch.state = captureKernel();
+        dispatch.state = captureKernel(!resolvesUses);
         dispatch.surfaceSlots = c.a;
         dispatch.kernel = c.obj2;
         dispatch.pending = c.obj;
         dispatch.encoderBegin = encoderBegin_;
-        dispatch.perThread = c.index;
+        dispatch.perThread = (c.index & 1u) != 0;
+        dispatch.maskEdge = (c.index & 2u) != 0;
         dispatch.threads = {uint32_t(c.c & 0xffff), uint32_t((c.c >> 16) & 0xffff), uint32_t(c.c >> 32)};
         std::copy_n(extra + c.x, 3, dispatch.grid.begin());
         std::copy_n(extra + c.x + 3, 3, dispatch.groups.begin());
@@ -311,8 +343,21 @@ bool SwitchMetalCommandPlan::record(const Cmd &c, const uint64_t *extra, size_t 
             dispatch.stageInBuffer = reinterpret_cast<void *>(uintptr_t(extra[c.x + 14]));
             dispatch.stageInOffset = extra[c.x + 15];
         }
-        dispatch.regions = gm20b::computeDispatch(dispatch.grid, dispatch.threads, dispatch.perThread);
+        dispatch.regions =
+            gm20b::computeDispatch(dispatch.grid, dispatch.threads, dispatch.perThread, 1024, dispatch.maskEdge);
         operation.uses = kernelStates.own(dispatch.state).uses;
+        if (encoder_ == OpCompute) {
+            SwitchMetalPlanBegin &enc = begins_.own(encoderBeginPayload_);
+            if (dispatch.pending)
+                enc.hasPendingCompute = true;
+            if (dispatch.surfaceSlots)
+                enc.hasSurfaceSlots = true;
+            if (operation.uses) {
+                noteUseSpan(enc, operation.uses);
+                enc.usesContiguous = false;
+                enc.hasUpgradedUse = true;
+            }
+        }
         operation.payload = append(dispatches_, dispatch);
         break;
     }
@@ -360,6 +405,10 @@ bool SwitchMetalCommandPlan::record(const Cmd &c, const uint64_t *extra, size_t 
                 enc.hasWaitFence = true;
             if (c.op != OpBarrier)
                 enc.hasNonDraw = true;
+        } else if (encoder_ == OpCompute) {
+            SwitchMetalPlanBegin &enc = begins_.own(encoderBeginPayload_);
+            enc.hasNonDispatch = true;
+            enc.usesContiguous = false;
         }
         if (c.op == OpUse || c.op == OpKernelUse) {
             const uint32_t usage = c.op == OpUse ? c.a : uint32_t(c.c);
@@ -429,12 +478,22 @@ void SwitchMetalCommandPlan::addUses(size_t at, const gm20b::ResourceUse *uses, 
     operations_.own(at).uses = next;
     if (operations_.own(at).op == OpRender) {
         auto &enc = begins_.own(operations_.own(at).payload);
+        enc.usesContiguous = false;
         if (prev && prev != next)
             enc.multiUseSpan = true;
         else
             noteUseSpan(enc, next);
     } else if (encoder_ == OpRender && at >= encoderBegin_) {
         auto &enc = begins_.own(encoderBeginPayload_);
+        enc.usesContiguous = false;
+        if (prev && prev != next)
+            enc.multiUseSpan = true;
+        else
+            noteUseSpan(enc, next);
+    } else if (encoder_ == OpCompute && at >= encoderBegin_) {
+        auto &enc = begins_.own(encoderBeginPayload_);
+        enc.usesContiguous = false;
+        enc.hasUpgradedUse = true;
         if (prev && prev != next)
             enc.multiUseSpan = true;
         else
@@ -506,6 +565,8 @@ void SwitchMetalCommandPlan::recordDraw(uint8_t primitive, uint32_t first, uint3
             enc.hasZeroDraw = true;
     } else if (encoder_ != OpEnd && recordingError_ == SwitchMetalPlanError::None) {
         recordingError_ = SwitchMetalPlanError::CommandAfterOtherWork;
+    } else if (encoder_ == OpEnd) {
+        hasOutsideEncoder_ = true;
     }
     const uint32_t payload = static_cast<uint32_t>(draws_.size());
     SwitchMetalPlanDraw *draw = draws_.emplaceUninit();
@@ -546,6 +607,8 @@ void SwitchMetalCommandPlan::recordDrawIndexed(uint8_t primitive, uint32_t count
             enc.hasZeroDraw = true;
     } else if (encoder_ != OpEnd && recordingError_ == SwitchMetalPlanError::None) {
         recordingError_ = SwitchMetalPlanError::CommandAfterOtherWork;
+    } else if (encoder_ == OpEnd) {
+        hasOutsideEncoder_ = true;
     }
     const uint32_t payload = static_cast<uint32_t>(draws_.size());
     SwitchMetalPlanDraw *draw = draws_.emplaceUninit();
@@ -569,6 +632,78 @@ void SwitchMetalCommandPlan::recordDrawIndexed(uint8_t primitive, uint32_t count
     if (encoder_ == OpRender)
         noteUseSpan(begins_.own(encoderBeginPayload_), operation.uses);
     operations_.push_back(operation);
+}
+
+void SwitchMetalCommandPlan::recordComputeBegin(uint32_t dispatchType)
+{
+    if (encoder_ != OpEnd && recordingError_ == SwitchMetalPlanError::None)
+        recordingError_ = SwitchMetalPlanError::NestedEncoder;
+    encoder_ = OpCompute;
+    encoderBegin_ = size();
+    ++stateEpoch_;
+    ++eligibilityGeneration_;
+    ++resourceRevision_[0];
+    ++resourceRevision_[1];
+    nextEncoderUseEpoch();
+    resetEncoderTables();
+    currentScissor_ = {};
+    currentScissorMode_ = 0;
+    ++renderGeneration_;
+    ++kernelGeneration_;
+    const uint32_t payload = static_cast<uint32_t>(begins_.size());
+    encoderBeginPayload_ = payload;
+    SwitchMetalPlanBegin *begin = begins_.emplaceUninit();
+    *begin = SwitchMetalPlanBegin{nullptr, 0, dispatchType};
+    begin->rasterBegin = uint32_t(rasterGroups_.size());
+    lastRasterGroup_ = gm20b::kNoSnapshot;
+    operations_.push_back({OpCompute, payload, 0});
+}
+
+void SwitchMetalCommandPlan::recordDispatch(const std::array<uint64_t, 3> &grid, const std::array<uint64_t, 3> &groups,
+                                            const std::array<uint32_t, 3> &threads,
+                                            const std::array<uint32_t, 6> &stageIn, void *arguments,
+                                            uint64_t argumentsOffset, void *stageInBuffer, uint64_t stageInOffset,
+                                            bool perThread, bool maskEdge, const gm20b::ComputeDispatch &regions,
+                                            void *pending, const void *kernel)
+{
+    if (encoder_ == OpEnd)
+        hasOutsideEncoder_ = true;
+    const uint32_t stateIndex = captureKernel(kernel == nullptr);
+    const uint32_t payload = static_cast<uint32_t>(dispatches_.size());
+    SwitchMetalPlanDispatch *d = dispatches_.emplaceUninit();
+    d->state = stateIndex;
+    d->surfaceSlots = 0;
+    d->kernel = kernel;
+    d->pending = pending;
+    d->encoderBegin = encoderBegin_;
+    d->grid = grid;
+    d->groups = groups;
+    d->threads = threads;
+    d->stageIn = stageIn;
+    d->arguments = arguments;
+    d->stageInBuffer = stageInBuffer;
+    d->argumentsOffset = argumentsOffset;
+    d->stageInOffset = stageInOffset;
+    d->perThread = perThread;
+    d->maskEdge = maskEdge;
+    gm20b::copyComputeDispatch(d->regions, regions);
+    const uint32_t opUses = kernel ? 0u : kernelStates.own(stateIndex).uses;
+    operations_.push_back({OpDispatch, payload, opUses});
+    if (__builtin_expect(encoder_ == OpCompute, 1)) {
+        SwitchMetalPlanBegin &enc = begins_.own(encoderBeginPayload_);
+        if (__builtin_expect(pending != nullptr, 0))
+            enc.hasPendingCompute = true;
+        if (__builtin_expect(opUses != 0, 0)) {
+            noteUseSpan(enc, opUses);
+            enc.usesContiguous = false;
+            enc.hasUpgradedUse = true;
+        }
+    }
+    if (__builtin_expect(arguments != nullptr || stageInBuffer != nullptr, 0)) {
+        const gm20b::ResourceUse extraUses[2] = {{arguments, gm20b::ResourceUse::Read},
+                                                 {stageInBuffer, gm20b::ResourceUse::Read}};
+        addUses(size() - 1, extraUses, 2u);
+    }
 }
 
 void SwitchMetalCommandPlan::applyRenderUses(uint32_t state, uint32_t span)
@@ -628,7 +763,7 @@ Cmd SwitchMetalCommandPlan::legacy(size_t at) const
     case OpDispatch: {
         const auto &dispatch = dispatches_[operation.payload];
         c.a = dispatch.surfaceSlots;
-        c.index = dispatch.perThread;
+        c.index = uint16_t((dispatch.perThread ? 1u : 0u) | (dispatch.maskEdge ? 2u : 0u));
         c.obj2 = const_cast<void *>(dispatch.kernel);
         c.x = operation.payload;
         break;
@@ -692,7 +827,7 @@ size_t SwitchMetalCommandPlan::storageBytes() const
            controls_.capacity() * sizeof(SwitchMetalPlanControl) + begins_.capacity() * sizeof(SwitchMetalPlanBegin) +
            events_.capacity() * sizeof(SwitchMetalPlanEvent) + uses_.capacity() * sizeof(gm20b::ResourceUse) +
            useSpans_.capacity() * sizeof(UseSpan) + rasterGroups_.capacity() * sizeof(SwitchMetalPlanRasterGroup) +
-           rangeStorageBytes() + kernelUseSpans_.storageBytes() +
+           rangeStorageBytes() +
            (mergeUses_.capacity() + buildUses_.capacity() + recordUses_.capacity()) * sizeof(gm20b::ResourceUse);
 }
 
@@ -728,14 +863,19 @@ void SwitchMetalCommandPlan::clear()
     savedResources_[0] = savedResources_[1] = UINT64_MAX;
     resourceUses_[0] = resourceUses_[1] = 0;
     forgetRecentRenderUses();
+    forgetRecentKernelUses();
     currentRender_ = currentKernel_ = gm20b::kNoSnapshot;
     currentRenderRef_ = {};
+    currentKernelRef_ = {};
     touchedTables_ = 0;
     renderDirty_ = kRenderAllDirty;
+    kernelDirty_ = kKernelAllDirty;
+    savedKernelUses_ = false;
     currentScissor_ = {};
     currentScissorMode_ = 0;
     encoder_ = OpEnd;
     recordingError_ = SwitchMetalPlanError::None;
+    hasOutsideEncoder_ = false;
     encoderBegin_ = 0;
     encoderBeginPayload_ = 0;
     rangeCount_ = 0;
@@ -749,7 +889,10 @@ void SwitchMetalCommandPlan::clear()
     nextEncoderUseEpoch();
     recentDrawUses_.fill({});
     recentDrawUseAt_ = 0;
-    kernelUseSpans_.clear();
+    admittedKernels_.fill({});
+    admittedKernelAt_ = 0;
+    maxAdmittedTextures_ = 0;
+    hasAdmittedKernel_ = false;
 }
 
 void SwitchMetalCommandPlan::swapClean(SwitchMetalCommandPlan &other) noexcept
@@ -785,7 +928,6 @@ void SwitchMetalCommandPlan::swapClean(SwitchMetalCommandPlan &other) noexcept
     mergedVariants_.swap(other.mergedVariants_);
     mergedComputes_.swap(other.mergedComputes_);
     usePositions_.swap(other.usePositions_);
-    kernelUseSpans_.swap(other.kernelUseSpans_);
     mergeUses_.swap(other.mergeUses_);
     buildUses_.swap(other.buildUses_);
     recordUses_.swap(other.recordUses_);
@@ -808,4 +950,13 @@ void SwitchMetalCommandPlan::forgetRecentRenderUses()
     recentRenderKeys_.fill({UINT64_MAX, 0});
     recentRenderUses_.fill(0);
     recentRenderAt_ = 0;
+}
+
+void SwitchMetalCommandPlan::forgetRecentKernelUses()
+{
+    recentKernelKeys_.fill({UINT64_MAX, 0});
+    recentKernelUses_.fill(0);
+    recentKernelAt_ = 0;
+    maxRecentKernelRev_ = 0;
+    hasRecentKernelUse_ = false;
 }

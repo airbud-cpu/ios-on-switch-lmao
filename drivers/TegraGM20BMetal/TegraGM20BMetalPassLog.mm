@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: MIT
 // DEVELOPMENT: how Core Animation's per-pass log (ca_pass_log.h) is asked for. From the Mac, for the compositor:
 // `idevicenotificationproxy -u <udid> post com.brunostjohn.switch.debug.ca-passes.backboardd`. QuartzCore then writes a
-// line for every pass it prepares for kCAPassLogMs; a log hook keeps those lines and, once the window has closed, they
-// are logged as "SwitchMetal: ca-pass" lines, which tools/devicerun/ca_passes.py reads from the pulled log archive.
+// line for every pass it prepares for kCAPassLogMs, and one for every backdrop it captures; a log hook keeps those lines
+// and, once the window has closed, they are logged as "SwitchMetal: ca-pass" lines, which tools/devicerun/ca_passes.py
+// reads from the pulled log archive.
 // Two things a reader of the capture must know: switching an option makes the render server redraw the whole display
 // once (CA::WindowServer::Server::debug_changed invalidates it), so the first frame is the switch's own; and the hook
 // and the lines cost the render thread time, so a frame's passes and reasons are true and its timings are not.
 // libsystem_trace cannot take a hook out again (os_log_set_hook with no hook is a crash), so after the first ask ours
 // stays for the life of the process: outside a window it passes each message on and does nothing else.
+// Beside it, com.brunostjohn.switch.debug.ca-compute-on.<process> and ...ca-compute-off.<process> switch Core
+// Animation's compute blur chain with Apple's own option (ca_pass_log.h caComputeBlur), to try it on a screen and
+// measure that screen both ways in one boot: the same redraw follows each switch. The kernel's environment holds the
+// chain off (kern_exec.c): no device has seen its kernels store an extended-range surface, and the pack holds no
+// line for one.
 #import "TegraGM20BMetalInternal.h"
 
 #include <atomic>
@@ -20,9 +26,14 @@
 #include <utility>
 #include <vector>
 #include "ca_pass_log.h"
+#include "kernel_texture.h"
 
 #if SWITCH_METAL_DIAGNOSTICS
+std::atomic<bool> gm20bCAPassLogOpen{false};
+
 namespace {
+
+std::atomic<bool> &gOpen = gm20bCAPassLogOpen;
 
 // libsystem_trace's hook (os/log_private.h): every message the process logs at or above a level, with its private
 // arguments, on the thread that logs it
@@ -40,8 +51,8 @@ struct Kept {
     std::vector<std::pair<uint64_t, std::string>> lines;
     size_t dropped = 0;
 };
+
 Kept gKept;
-std::atomic<bool> gOpen{false};
 CopyLogMessage gCopyLogMessage;
 LogHook gBefore;  // the hook that was in place, which ours passes every message on to
 
@@ -53,23 +64,27 @@ uint64_t nowNs()
     return mach_absolute_time() * base.numer / base.denom;
 }
 
+// `line` kept at `at`, where the window is still open: asked under the lock, so a line that arrives as the window
+// closes is not left for the next capture
+void keepLine(uint64_t at, const char *line)
+{
+    os_unfair_lock_lock(&gKept.lock);
+    if (gOpen.load(std::memory_order_relaxed)) {
+        if (gKept.lines.size() < kCAPassLogLines)
+            gKept.lines.emplace_back(at, line);
+        else
+            ++gKept.dropped;
+    }
+    os_unfair_lock_unlock(&gKept.lock);
+}
+
 void keep(LogMessage message)
 {
     char *text = gCopyLogMessage(message);
     if (!text)
         return;
-    if (gm20b::caPassLine(text)) {
-        const uint64_t at = nowNs();
-        os_unfair_lock_lock(&gKept.lock);
-        // asked again under the lock: a line that arrives as the window closes is not left for the next capture
-        if (gOpen.load(std::memory_order_relaxed)) {
-            if (gKept.lines.size() < kCAPassLogLines)
-                gKept.lines.emplace_back(at, text);
-            else
-                ++gKept.dropped;
-        }
-        os_unfair_lock_unlock(&gKept.lock);
-    }
+    if (gm20b::caPassLine(text) || gm20b::caBackdropLine(text))
+        keepLine(nowNs(), text);
     free(text);
 }
 
@@ -86,7 +101,71 @@ void hookOnce(SetLogHook setHook)
     });
 }
 
+// QuartzCore may load after the device is made: looked up at each ask
+gm20b::CADebugOptions debugOptions()
+{
+    return {
+        (const char *(*)(unsigned))dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName"),
+        (void (*)(unsigned, bool))dlsym(RTLD_DEFAULT, "CASetDebugOption"),
+    };
+}
+
+void watchComputePaths(dispatch_queue_t queue)
+{
+    for (const bool on : {false, true}) {
+        char name[192];
+        snprintf(name, sizeof name, "com.brunostjohn.switch.debug.ca-compute-%s.%s", on ? "on" : "off", getprogname());
+        int token;
+        notify_register_dispatch(name, &token, queue, ^(int) {
+            const gm20b::CADebugOptions ca = debugOptions();
+            if (!ca.name || !ca.set || !gm20b::caComputeBlur(ca, on)) {
+                os_log_error(gm20bLog(), "SwitchMetal: ca-compute: this QuartzCore has no switch for its compute blur");
+                return;
+            }
+            os_log(gm20bLog(), "SwitchMetal: ca-compute %{public}s (debug notification)", on ? "on" : "off");
+        });
+    }
+}
+
 }  // namespace
+
+void gm20bCAPassTexture(MTLTextureDescriptor *d)
+{
+    if (d.mipmapLevelCount < 2 || !gm20b::kernelMayStore(d.usage))
+        return;
+    char line[160];
+    gm20b::caPassTextureFact(line, sizeof line, (unsigned long)d.pixelFormat, (unsigned long)d.mipmapLevelCount,
+                             (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.usage);
+    keepLine(nowNs(), line);
+}
+
+void gm20bCAPassDispatch(NSString *kernel, MTLTextureDescriptor *source, MTLTextureDescriptor *pyramid)
+{
+    if (pyramid.mipmapLevelCount < 2)
+        return;
+    char line[256];
+    gm20b::caPassDispatchFact(line, sizeof line, kernel.UTF8String ?: "-", (unsigned long)source.pixelFormat,
+                              (unsigned long)source.mipmapLevelCount, (unsigned long)pyramid.pixelFormat,
+                              (unsigned long)pyramid.mipmapLevelCount);
+    keepLine(nowNs(), line);
+}
+
+std::vector<std::string> gm20bCAPassKept()
+{
+    std::vector<std::string> lines;
+    os_unfair_lock_lock(&gKept.lock);
+    for (const auto &line : gKept.lines)
+        lines.push_back(line.second);
+    os_unfair_lock_unlock(&gKept.lock);
+    return lines;
+}
+
+void gm20bCAPassFresh(size_t waiting, size_t named)
+{
+    char line[96];
+    gm20b::caPassFreshFact(line, sizeof line, waiting, named);
+    keepLine(nowNs(), line);
+}
 
 void watchCompositorPassLog()
 {
@@ -94,12 +173,9 @@ void watchCompositorPassLog()
     snprintf(name, sizeof name, "com.brunostjohn.switch.debug.ca-passes.%s", getprogname());
     int token;
     dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+    watchComputePaths(queue);
     notify_register_dispatch(name, &token, queue, ^(int) {
-        // QuartzCore may load after the device is made: looked up at each ask
-        const gm20b::CADebugOptions ca = {
-            (const char *(*)(unsigned))dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName"),
-            (void (*)(unsigned, bool))dlsym(RTLD_DEFAULT, "CASetDebugOption"),
-        };
+        const gm20b::CADebugOptions ca = debugOptions();
         const SetLogHook setHook = (SetLogHook)dlsym(RTLD_DEFAULT, "os_log_set_hook");
         gCopyLogMessage = (CopyLogMessage)dlsym(RTLD_DEFAULT, "os_log_copy_message_string");
         if (!ca.name || !ca.set || !setHook || !gCopyLogMessage) {

@@ -42,8 +42,6 @@ static void stridedBinding(SwitchMetalCommandBuffer *cb, Op op, int stage, NSUIn
             _bufBound[0] |= 1u << index;
         else
             _bufBound[0] &= ~(1u << index);
-        _eligibility++;
-        _drawReady = false;
     }
     stridedBinding(_cb, OpBuffer, 1, index, b, offset, stride);
 }
@@ -51,10 +49,6 @@ static void stridedBinding(SwitchMetalCommandBuffer *cb, Op op, int stage, NSUIn
 - (void)setVertexBufferOffset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index
 {
     SWITCH_API(ApiBind);
-    if (index < 31 && (_bufBound[0] & (1u << index))) {
-        _eligibility++;
-        _drawReady = false;
-    }
     stridedBinding(_cb, OpBufferOffset, 1, index, nil, offset, stride);
 }
 

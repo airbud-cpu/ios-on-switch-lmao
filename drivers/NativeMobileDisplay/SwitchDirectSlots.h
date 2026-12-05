@@ -16,9 +16,13 @@ int directSlotFor(OSObject *surface, IOMemoryDescriptor *memory, uint64_t stride
         *mapNeeded = false;
     SwitchNativeScanout snapshot = {};
     switch_gpu_backing *held = nullptr;
-    for (unsigned k = 0; k < kSlots && !held; ++k) {
-        if (slots[k].memory == memory && slots[k].surface == surface)
+    int heldSlot = -1;
+    for (unsigned k = 0; k < kSlots; ++k) {
+        if (slots[k].memory == memory && slots[k].surface == surface) {
             held = scanoutHeld[k];
+            heldSlot = static_cast<int>(k);
+            break;
+        }
     }
     int snap = 0;
     if ((!held || switch_native_scanout_pitch_held(surface, held, &snapshot)) &&
@@ -28,7 +32,7 @@ int directSlotFor(OSObject *surface, IOMemoryDescriptor *memory, uint64_t stride
         return kNoBuffer;
     }
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
-    switch_gpu_cpu_lease_look(snapshot.lease, lookOut ? lookOut : &directLook);
+    switch_gpu_cpu_lease_look(snapshot.lease.lease, lookOut ? lookOut : &directLook);
 #endif
     const uint64_t offset = snapshot.pitchOffset;
     const uint32_t pages = static_cast<uint32_t>((allocation + 4095) / 4096);
@@ -37,46 +41,56 @@ int directSlotFor(OSObject *surface, IOMemoryDescriptor *memory, uint64_t stride
         switch_native_scanout_release(&snapshot);
         return kNoBuffer;
     }
+    const auto reuseSlot = [&](unsigned k) -> int {
+        auto &slot = slots[k];
+        bool tookSnapshot = false;
+        if (slot.read && slot.read->lease) {
+            if (slot.read->allocation.content_generation != snapshot.allocation.content_generation ||
+                (snapshot.promiseCount && !switch_native_scanout_same_promises(*slot.read, snapshot))) {
+                if (!directSlotPinned(k)) {
+                    switch_native_scanout_release(slot.read);
+                    *slot.read = snapshot;
+                    tookSnapshot = true;
+                } else {
+                    switch_native_scanout_release(&snapshot);
+                    return kNoBuffer;
+                }
+            } else {
+                switch_native_scanout_release(&snapshot);
+            }
+        } else {
+            *slot.read = snapshot;
+            tookSnapshot = true;
+        }
+        const int entry = kSlot0 + static_cast<int>(k);
+        const bool heldTiled = holdLayout(slot, tiled);
+        const addr64_t firstPa = slot.firstPa ? slot.firstPa : preparedFirstPa(memory);
+        slot.firstPa = firstPa;
+        if (surfaceHeldCompressed(slot.layout, firstPa)) {
+            if (!directSlotPinned(k))
+                dropSlot(k);
+            else if (tookSnapshot && slot.read)
+                switch_native_scanout_release(slot.read);
+            return kNoBuffer;
+        }
+        slot.used = ++slotUses;
+        slot.tiled = heldTiled;
+        return entry;
+    };
+    if (heldSlot >= 0) {
+        const auto &slot = slots[heldSlot];
+        if (slot.memory == memory && slot.stride == stride && slot.pages == pages && slot.sourceOffset == offset &&
+            slot.allocationId == snapshot.allocation.allocation_id &&
+            slot.allocationGeneration == snapshot.allocation.allocation_generation)
+            return reuseSlot(static_cast<unsigned>(heldSlot));
+    }
     int victim = -1;
     for (unsigned k = 0; k < kSlots; ++k) {
         auto &slot = slots[k];
         if (slot.memory == memory && slot.stride == stride && slot.pages == pages && slot.sourceOffset == offset &&
             slot.allocationId == snapshot.allocation.allocation_id &&
-            slot.allocationGeneration == snapshot.allocation.allocation_generation) {
-            bool tookSnapshot = false;
-            if (slot.read && slot.read->lease) {
-                if (slot.read->allocation.content_generation != snapshot.allocation.content_generation ||
-                    (snapshot.promiseCount && !switch_native_scanout_same_promises(*slot.read, snapshot))) {
-                    if (!directSlotPinned(k)) {
-                        switch_native_scanout_release(slot.read);
-                        *slot.read = snapshot;
-                        tookSnapshot = true;
-                    } else {
-                        switch_native_scanout_release(&snapshot);
-                        return kNoBuffer;
-                    }
-                } else {
-                    switch_native_scanout_release(&snapshot);
-                }
-            } else {
-                *slot.read = snapshot;
-                tookSnapshot = true;
-            }
-            const int entry = kSlot0 + static_cast<int>(k);
-            const bool heldTiled = holdLayout(slot, tiled);
-            const addr64_t firstPa = slot.firstPa ? slot.firstPa : preparedFirstPa(memory);
-            slot.firstPa = firstPa;
-            if (surfaceCompressedPa(firstPa)) {
-                if (!directSlotPinned(k))
-                    dropSlot(k);
-                else if (tookSnapshot && slot.read)
-                    switch_native_scanout_release(slot.read);
-                return kNoBuffer;
-            }
-            slot.used = ++slotUses;
-            slot.tiled = heldTiled;
-            return entry;
-        }
+            slot.allocationGeneration == snapshot.allocation.allocation_generation)
+            return reuseSlot(k);
         if (!directSlotPinned(k) && (victim < 0 || slots[k].used < slots[victim].used))
             victim = static_cast<int>(k);
     }
@@ -149,7 +163,7 @@ int directSlotFor(OSObject *surface, IOMemoryDescriptor *memory, uint64_t stride
         cleanDomainFresh();
     unlockDomain();
     releaseEvictedDirectSlot(evicted);
-    if (surfaceCompressedPa(firstPa)) {
+    if (surfaceHeldCompressed(slot.layout, firstPa)) {
         dropSlot(static_cast<unsigned>(victim));
         return kNoBuffer;
     }
@@ -212,6 +226,40 @@ static int surfaceBlockLog2Pa(addr64_t pa)
 static bool surfaceCompressedPa(addr64_t pa)
 {
     return (pa != 0u) && tegra_gm20b_surface_compressed(pa & ~0xfffULL) != 0;
+}
+
+static bool surfaceHeldCompressed(const void *hold, addr64_t pa)
+{
+    if (hold) {
+        int compressed = 0;
+        if (tegra_gm20b_surface_held_info(hold, nullptr, &compressed) >= 0)
+            return compressed != 0;
+    }
+    return surfaceCompressedPa(pa);
+}
+
+static void surfaceInfoPa(addr64_t pa, const void *hold, int &blockLog2, bool &compressed)
+{
+    tgm_layout layout = {};
+    int comp = 0;
+    if (hold) {
+        const int tiled = tegra_gm20b_surface_held_info(hold, &layout, &comp);
+        if (tiled >= 0) {
+            blockLog2 = tiled == 1 ? layout.y_log2 : -1;
+            compressed = comp != 0;
+            return;
+        }
+    }
+    if (pa != 0u) {
+        const int tiled = tegra_gm20b_surface_query(pa & ~0xfffULL, &layout, &comp);
+        if (tiled >= 0) {
+            blockLog2 = tiled == 1 ? layout.y_log2 : -1;
+            compressed = comp != 0;
+            return;
+        }
+    }
+    blockLog2 = surfaceBlockLog2Pa(pa);
+    compressed = blockLog2 >= 0 && surfaceCompressedPa(pa);
 }
 
 static int surfaceBlockLog2(IOMemoryDescriptor *memory)

@@ -200,9 +200,9 @@
         return nil;
     }
     const bool linearArray = linear && d.textureType == MTLTextureType2DArray;
-    SwitchMetalTexture *t = [SwitchMetalTexture new];
+    SwitchMetalTexture *t = gm20bNewTextureObject();
     t->_device = _device;
-    t->_descriptor = [d copy];
+    gm20bInitTextureDesc(t, d);
     t->_kind = SwitchMetalTextureBuffer;
     t->_buffer = self;
     t->_offset = offset;

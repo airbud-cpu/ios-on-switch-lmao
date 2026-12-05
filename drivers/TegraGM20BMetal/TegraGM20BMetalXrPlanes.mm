@@ -104,7 +104,7 @@ uint32_t xrWordsFormat(uint32_t format)
 
 bool xrWordsTexture(SwitchMetalTexture *t)
 {
-    return t->_surface && t->_gm20bOk && gm20b::twoPlaneXr(uint32_t(t->_descriptor.pixelFormat)) && !t->_raw.xrPlanes;
+    return t->_surface && t->_gm20bOk && gm20b::twoPlaneXr(t->_props.shape.format) && !t->_raw.xrPlanes;
 }
 
 void readAlphaZero(gm20b::Texture &standIn)

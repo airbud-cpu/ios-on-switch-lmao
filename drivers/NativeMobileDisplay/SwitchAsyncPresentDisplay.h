@@ -363,9 +363,9 @@ void presentWorkerRun()
         res.blockLog2 = -1;
         if (__atomic_load_n(&asyncPresent->activeGeneration, __ATOMIC_ACQUIRE) == work.generation) {
             res.firstPa = directFirstPa(work.memory);
-            res.blockLog2 = surfaceBlockLog2Pa(res.firstPa);
+            surfaceInfoPa(res.firstPa, nullptr, res.blockLog2, res.compressed);
             const bool tiled = res.blockLog2 >= 0;
-            res.compressed = tiled && surfaceCompressedPa(res.firstPa);
+            res.compressed = tiled && res.compressed;
             res.asScanned = !tiled || res.blockLog2 == static_cast<int>(kScanBlockLog2);
             if (work.directAllowed && res.asScanned && !res.compressed) {
                 int snapError = 0;
@@ -552,9 +552,11 @@ bool tryWarmDirectPresent(const OriginalLegacySwapRequest *request, OSObject *su
     if (!warmDirectSlot(surface, memory, stride, allocation, k))
         return false;
     const addr64_t firstPa = slots[k].firstPa;
-    const int blockLog2 = surfaceBlockLog2Pa(firstPa);
+    int blockLog2 = -1;
+    bool compressed = false;
+    surfaceInfoPa(firstPa, slots[k].layout, blockLog2, compressed);
     const bool tiled = blockLog2 >= 0;
-    if ((tiled && blockLog2 != static_cast<int>(kScanBlockLog2)) || (tiled && surfaceCompressedPa(firstPa)))
+    if ((tiled && blockLog2 != static_cast<int>(kScanBlockLog2)) || (tiled && compressed))
         return false;
     bool mapNeeded = false;
     if (offerDirect(request, surface, memory, stride, allocation, width, height, tiled, kickAt, false, &mapNeeded)) {
@@ -616,15 +618,15 @@ void tryPipelineNextSwap()
     if (roles.ui < 0 || roles.plane >= 0 || roles.second >= 0)
         return;
     OSObject *surface = effective[roles.ui];
-    if (!surface || !switch_is_iosurface(surface) || !directCandidate(surface))
+    const native_planes::Surface &s = layers[roles.ui].surface;
+    if (!surface || !switch_is_iosurface(surface) || !directCandidateSurface(s, surface))
         return;
     IOMemoryDescriptor *memory = native_legacy_surface_descriptor(surface);
-    const uint64_t sourceStride = native_legacy_surface_stride(surface);
-    const uint64_t allocation = native_legacy_surface_allocation(surface);
+    const uint64_t sourceStride = s.stride[0] == 0xffffffffu ? native_legacy_surface_stride(surface) : s.stride[0];
+    const uint64_t allocation = s.allocation;
     if (!memory || !switch_is_memory_descriptor(memory) ||
         !native_legacy_surface_bounds(width, height, sourceStride, allocation, memory->getLength()) ||
-        native_legacy_surface_width(surface) < width || native_legacy_surface_height(surface) < height ||
-        !nativeBgra(native_legacy_surface_format(surface), native_legacy_surface_planes(surface)))
+        s.width < width || s.height < height || !nativeBgra(s.format, s.planes))
         return;
     if (!directSlotsLent()) {
         unsigned warmSlot = 0;

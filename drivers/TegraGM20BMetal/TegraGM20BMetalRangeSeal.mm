@@ -166,7 +166,7 @@ bool SwitchMetalRangeEncode::endEncoders()
 // The open encoders ended, their resolves and stand-ins after them
 bool SwitchMetalRangeEncode::closeEncoders()
 {
-    const bool closing = re_ || be_ || ce_;
+    const bool closing = re_ || be_ || ceActive_;
     passDrew_ = rc_->draws != passDraws_;
     if (re_)
         re_->end();
@@ -176,12 +176,18 @@ bool SwitchMetalRangeEncode::closeEncoders()
         return false;
     if (be_)
         be_->end();
-    if (ce_) {
-        ce_->end();
-        ce_.reset();
-        endKernelShadows();
+    if (ceActive_) {
+        ce_.end();
+        ceActive_ = false;
+        if (__builtin_expect(encoderShadows_, 0)) {
+            endKernelShadows();
+        } else {
+            if (__builtin_expect(!fresh_.empty(), 0))
+                fresh_.clear();
+            encoderTracked_ = false;
+        }
     }
-    if (re_ && !turned_.end(*rc_, why_)) {
+    if (re_ && turned_.active() && !turned_.end(*rc_, why_)) {
         gm20bPassWorkFails(cb_, ahead_, *why_, MTLCommandBufferErrorInternal);
         return fail(PredPassRotated, *why_);
     }
@@ -369,10 +375,14 @@ bool SwitchMetalRangeEncode::seal(size_t to)
                 __unsafe_unretained SwitchMetalTexture *t = (__bridge SwitchMetalTexture *)use.object;
                 __unsafe_unretained SwitchMetalTexture *owner = gm20bStorageOwner(t);
                 owner->_ownerWriteGen++;
-                __atomic_store_n(&t->_shadowCurrent, false, __ATOMIC_RELEASE);
-                __atomic_store_n(&owner->_shadowCurrent, false, __ATOMIC_RELEASE);
-                __atomic_store_n(&t->_standInCurrent, false, __ATOMIC_RELEASE);
-                __atomic_store_n(&owner->_standInCurrent, false, __ATOMIC_RELEASE);
+                if (__builtin_expect(__atomic_load_n(&t->_shadowCurrent, __ATOMIC_RELAXED), 0))
+                    __atomic_store_n(&t->_shadowCurrent, false, __ATOMIC_RELEASE);
+                if (__builtin_expect(__atomic_load_n(&owner->_shadowCurrent, __ATOMIC_RELAXED), 0))
+                    __atomic_store_n(&owner->_shadowCurrent, false, __ATOMIC_RELEASE);
+                if (__builtin_expect(__atomic_load_n(&t->_standInCurrent, __ATOMIC_RELAXED), 0))
+                    __atomic_store_n(&t->_standInCurrent, false, __ATOMIC_RELEASE);
+                if (__builtin_expect(__atomic_load_n(&owner->_standInCurrent, __ATOMIC_RELAXED), 0))
+                    __atomic_store_n(&owner->_standInCurrent, false, __ATOMIC_RELEASE);
                 if (needWrittenTargets) {
                     void *key =
                         owner->_surfaceWrites ? static_cast<void *>(owner->_surfaceWrites) : (__bridge void *)owner;

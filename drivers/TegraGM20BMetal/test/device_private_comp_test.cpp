@@ -80,6 +80,29 @@ TEST_F(DevicePrivateComp, ACompressedTexturesMemoryStaysMadeWhenItGoes)
     dev.destroyTexture(first);
 }
 
+// A client's release (memory pressure, the background, going clean) gives back the compressed memory made for the next
+// texture of a kind, and keeps a live texture's
+TEST_F(DevicePrivateComp, AClientsReleaseGivesBackCompressedMemoryNoTextureHolds)
+{
+    const auto make = [&](gm20b::Texture &x) {
+        return dev.createMipTexture(128, 128, kBGRA8, 3, x, nullptr, gm20b::kCompKindC32);
+    };
+    gm20b::Texture first, live, more;
+    compressedSecond(first, live, make);
+    ASSERT_TRUE(dev.privateCompressed(live));
+    ASSERT_TRUE(make(more));
+    settle();
+    ASSERT_GT(gm20b::DeviceHarness::compReady(dev), 0u) << "no compressed memory was made for the next texture";
+    const size_t freed = kernel_model::model.freed.size();
+    dev.trim();
+    EXPECT_EQ(gm20b::DeviceHarness::compReady(dev), 0u) << "made compressed memory outlives the release";
+    EXPECT_GT(kernel_model::model.freed.size(), freed);
+    EXPECT_TRUE(dev.privateCompressed(live)) << "the release took a live texture's compressed memory";
+    dev.destroyTexture(more);
+    dev.destroyTexture(live);
+    dev.destroyTexture(first);
+}
+
 // Core Animation's zoom window target, made again at each app open and close: the memory a closed one held makes the
 // next one compressed at its creation, with no BoAlloc
 TEST_F(DevicePrivateComp, AClosedTargetsMemoryServesTheNextOfItsKind)
@@ -887,4 +910,117 @@ TEST(DeviceMemorylessElision, TouchedOrLoadedOrStoredOrUntouchedDepthRespectAllI
     dev.destroyTexture(c0);
 }
 
+class DevicePrivateCompServer : public DevicePrivateComp {
+protected:
+    gm20b::Device::Role role() const override
+    {
+        return gm20b::Device::Role::RenderServer;
+    }
+};
+
+// The render server's critical release gives back the compressed chunk it made ahead at its open while no target is in
+// it, and a mild one keeps it (compTrim takes only made buffers no backing took and chunks nothing is placed in)
+TEST_F(DevicePrivateCompServer, ACriticalReleaseGivesBackCompressedMemoryMadeAhead)
+{
+    settle();
+    const uint32_t prearmed = gm20b::DeviceHarness::compPoolChunks(dev);
+    ASSERT_GT(prearmed, 0u) << "the render server made no compressed memory ahead";
+    dev.trim(false);
+    EXPECT_EQ(gm20b::DeviceHarness::compPoolChunks(dev), prearmed) << "a mild release gave back compressed memory";
+    dev.trim(true);
+    EXPECT_EQ(gm20b::DeviceHarness::compPoolChunks(dev), 0u) << "compressed memory made ahead outlives the release";
+}
+
+// What its critical release leaves: a target placed in a compressed chunk keeps the chunk and its compression
+TEST_F(DevicePrivateCompServer, ACriticalReleaseKeepsALiveTargetsCompressedMemory)
+{
+    settle();
+    gm20b::Texture live;
+    ASSERT_TRUE(dev.createMipTexture(128, 128, kBGRA8, 3, live, nullptr, gm20b::kCompKindC32));
+    ASSERT_TRUE(dev.privateCompressed(live)) << "the target took none of the compressed memory made ahead";
+    settle();
+    dev.trim(true);
+    EXPECT_TRUE(dev.privateCompressed(live)) << "the release took a live target's compressed memory";
+    EXPECT_GT(gm20b::DeviceHarness::compPoolChunks(dev), 0u) << "the chunk a live target is placed in went back";
+    dev.destroyTexture(live);
+}
+
+TEST_F(DevicePrivateComp, PreparedHeapTextureHeadersMatchFullLayout)
+{
+    uint32_t arena = 0;
+    ASSERT_TRUE(dev.createArena(16u << 20, true, arena));
+
+    auto makeAsk = [](gm20b::TextureAsk::Kind kind, uint32_t w, uint32_t h, uint32_t fmt, uint32_t levels = 1,
+                      uint32_t layers = 1, uint32_t samples = 1, bool storeViews = false) {
+        gm20b::TextureAsk ask;
+        ask.kind = kind;
+        ask.width = w;
+        ask.height = h;
+        ask.format = fmt;
+        ask.tiled = true;
+        ask.levels = levels;
+        ask.layers = layers;
+        ask.samples = samples;
+        ask.storeViews = storeViews;
+        ask.sampled = true;
+        ask.type = layers > 1 ? gm20b::fx::kTexTwoDArray : gm20b::fx::kTexTwoD;
+        return ask;
+    };
+
+    const gm20b::TextureAsk cases[] = {
+        makeAsk(gm20b::TextureAsk::Plain, 640, 360, kBGRA8),
+        makeAsk(gm20b::TextureAsk::Plain, 320, 180, 81),   // BGRA8Unorm_sRGB
+        makeAsk(gm20b::TextureAsk::Plain, 160, 90, 115),   // RGBA16Float
+        makeAsk(gm20b::TextureAsk::Mips, 96, 64, kBGRA8, 4, 1, 1, true),
+        makeAsk(gm20b::TextureAsk::Mips, 128, 128, 81, 4, 1, 1, true),
+        makeAsk(gm20b::TextureAsk::Array, 64, 64, kBGRA8, 1, 3, 1, false),
+        makeAsk(gm20b::TextureAsk::Multisample, 64, 64, kBGRA8, 1, 1, 4, false),
+        makeAsk(gm20b::TextureAsk::Zeta, 128, 128, 252, 1, 1, 1, false),
+    };
+
+    for (const gm20b::TextureAsk &ask : cases) {
+        gm20b::Device::PreparedHeapTexture prepared;
+        ASSERT_TRUE(gm20b::Device::prepareHeapTexture(ask, 0, prepared))
+            << "kind=" << int(ask.kind) << " fmt=" << ask.format;
+
+        gm20b::Texture full, fast;
+        ASSERT_TRUE(dev.arenaTexture({arena, std::nullopt}, ask, full));
+        ASSERT_TRUE(dev.createPreparedHeapArena(arena, prepared, fast));
+
+        EXPECT_EQ(fast.width, full.width);
+        EXPECT_EQ(fast.height, full.height);
+        EXPECT_EQ(fast.pitch, full.pitch);
+        EXPECT_EQ(fast.blockLinear, full.blockLinear);
+        EXPECT_EQ(fast.blockHeight, full.blockHeight);
+        EXPECT_EQ(fast.layerBytes, full.layerBytes);
+        EXPECT_EQ(fast.type, full.type);
+        EXPECT_EQ(fast.layers, full.layers);
+        EXPECT_EQ(fast.samples, full.samples);
+        EXPECT_EQ(fast.zeta, full.zeta);
+
+        auto fullTic = gm20b::DeviceHarness::header(dev, full.tic);
+        auto fastTic = gm20b::DeviceHarness::header(dev, fast.tic);
+        gm20b::ticAt(fullTic.data(), 0x12345678000ull);
+        gm20b::ticAt(fastTic.data(), 0x12345678000ull);
+        EXPECT_EQ(fastTic, fullTic) << "main TIC mismatch kind=" << int(ask.kind) << " fmt=" << ask.format;
+
+        if (ask.storeViews) {
+            ASSERT_NE(full.chain, nullptr);
+            ASSERT_NE(fast.chain, nullptr);
+            EXPECT_EQ(fast.chain->storeWord0, full.chain->storeWord0);
+            for (uint32_t level = 0; level < ask.levels; ++level) {
+                ASSERT_NE(full.chain->levelStoreTic[level], 0u);
+                ASSERT_NE(fast.chain->levelStoreTic[level], 0u);
+                auto fullStore = gm20b::DeviceHarness::header(dev, full.chain->levelStoreTic[level]);
+                auto fastStore = gm20b::DeviceHarness::header(dev, fast.chain->levelStoreTic[level]);
+                gm20b::ticAt(fullStore.data(), 0x12345678000ull);
+                gm20b::ticAt(fastStore.data(), 0x12345678000ull);
+                EXPECT_EQ(fastStore, fullStore) << "level " << level << " store TIC mismatch";
+            }
+        }
+        dev.destroyTexture(fast);
+        dev.destroyTexture(full);
+    }
+    dev.destroyArena(arena);
+}
 }  // namespace

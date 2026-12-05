@@ -26,10 +26,13 @@ const SwitchMetalCommandPlan::Range *SwitchMetalCommandPlan::findRange(size_t fr
 {
     if (from < to && isEncoderBegin(operations_[from].op)) {
         const SwitchMetalPlanBegin &begin = begins_[operations_[from].payload];
-        if (begin.end == to && begin.range < rangeIndex_.size()) {
-            const Range *own = rangeIndex_[begin.range];
-            if (own->from == from && own->to == to)
-                return own;
+        if (begin.end == to) {
+            if (begin.range < rangeIndex_.size()) {
+                const Range *own = rangeIndex_[begin.range];
+                if (own->from == from && own->to == to)
+                    return own;
+            }
+            return nullptr;
         }
     }
     for (size_t i = 0; i < rangeCount_; ++i)
@@ -51,12 +54,14 @@ void SwitchMetalCommandPlan::classifyRange(Range &range)
     const UseSpan span = ownSpan(range.uses);
     range.resources.clear();
     range.first = {};
+    range.roles = 0;
     uint8_t maxKind = 0;
     bool sorted = true;
     for (uint32_t i = 0; i < span.count; ++i) {
         const auto &use = uses_.own(span.begin + i);
         const SwitchMetalResourceFacts *found = factsOf(use.object, use.slot);
         const SwitchMetalResourceFacts facts = found ? *found : SwitchMetalResourceFacts{};
+        range.roles |= facts.roles;
         const uint8_t kind = uint8_t(facts.kind);
         if (kind < maxKind)
             sorted = false;
@@ -170,6 +175,9 @@ void SwitchMetalCommandPlan::prepareRange(size_t from, size_t to)
                 range.variants.push_back(object);
         };
         const auto &headOp = operations_.own(from);
+        bool contiguousUses = false;
+        bool singleDedupedSpan = false;
+        uint32_t contiguousBegin = 0, contiguousCount = 0;
         if (headOp.op == OpRender && !begins_.own(headOp.payload).hasZeroDraw &&
             !begins_.own(headOp.payload).hasNonDraw) {
             const SwitchMetalPlanBegin &enc = begins_.own(headOp.payload);
@@ -185,6 +193,22 @@ void SwitchMetalCommandPlan::prepareRange(size_t from, size_t to)
             }
             singleSpan = enc.singleUseSpan;
             multiSpan = enc.multiUseSpan;
+            if (enc.usesContiguous && !enc.hasUpgradedUse && !enc.unfinalDraws) {
+                contiguousUses = true;
+                contiguousBegin = enc.usesBegin;
+                contiguousCount = enc.usesCount;
+            }
+        } else if (headOp.op == OpCompute && !begins_.own(headOp.payload).hasPendingCompute &&
+                   !begins_.own(headOp.payload).hasNonDispatch) {
+            const SwitchMetalPlanBegin &enc = begins_.own(headOp.payload);
+            singleSpan = enc.singleUseSpan;
+            multiSpan = enc.multiUseSpan;
+            singleDedupedSpan = !multiSpan;
+            if (enc.usesContiguous && !enc.hasUpgradedUse) {
+                contiguousUses = true;
+                contiguousBegin = enc.usesBegin;
+                contiguousCount = enc.usesCount;
+            }
         } else {
             for (size_t at = from; at < end; ++at) {
                 const auto &operation = operations_.own(at);
@@ -207,10 +231,21 @@ void SwitchMetalCommandPlan::prepareRange(size_t from, size_t to)
                 }
             }
         }
-        const bool reuseSingle = !multiSpan && (!singleSpan || singleSpan == operations_.own(from).uses ||
-                                                useSpans_.own(singleSpan).count <= 1);
+        const bool reuseSingle =
+            !multiSpan && (!singleSpan || singleDedupedSpan || singleSpan == operations_.own(from).uses ||
+                           useSpans_.own(singleSpan).count <= 1);
         if (reuseSingle) {
             range.uses = singleSpan;
+        } else if (contiguousUses) {
+            if (!contiguousCount) {
+                range.uses = 0;
+            } else {
+                if (useSpans_.empty())
+                    useSpans_.push_back({});
+                const uint32_t uses = static_cast<uint32_t>(useSpans_.size());
+                useSpans_.push_back({contiguousBegin, contiguousCount});
+                range.uses = uses;
+            }
         } else {
             if (spanMarks_.size() < useSpans_.size())
                 spanMarks_.resize(useSpans_.size(), 0);
@@ -336,11 +371,14 @@ void SwitchMetalCommandPlan::prepareRange(size_t from, size_t to)
 void SwitchMetalCommandPlan::joinEnded(size_t begin, size_t to)
 {
     SwitchMetalPlanBegin &encoder = begins_.own(operations_.own(begin).payload);
+    encoder.usesContiguous = false;
     const size_t end = encoder.end;
     std::rotate(operations_.ownData() + end - 1, operations_.ownData() + end, operations_.ownData() + to);
     encoder.end = to;
-    if (operations_.own(begin).op != OpRender)
+    if (operations_.own(begin).op != OpRender) {
+        encoder.hasNonDispatch = true;
         return;
+    }
     const uint32_t own = encoder.rasterBegin;
     encoder.rasterBegin = uint32_t(rasterGroups_.size());
     for (uint32_t i = 0; i < encoder.rasterCount; ++i) {

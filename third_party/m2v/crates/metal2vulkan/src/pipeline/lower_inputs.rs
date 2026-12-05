@@ -613,6 +613,13 @@ pub struct LoweringInputs {
     /// projection). Empty for any other function.
     #[cfg_attr(feature = "serde", serde(default))]
     pub instanced_attributes: BTreeSet<u32>,
+    /// The kernel runs non-uniform `dispatchThreads:` grids in whole nominal threadgroups and masks
+    /// out-of-grid threads against `DispatchRegion`'s `threads_per_grid` (`VariantKey::mask_grid`):
+    /// returning early at entry when there are no workgroup barriers or compute derivatives, and
+    /// otherwise keeping out-of-grid threads alive while guarding side effects and non-uniform
+    /// global/constant loads. Only `KernelFacts::edge_maskable` kernels accept this input.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub mask_grid: bool,
 }
 
 /// The draws a vertex function's capture form (`LoweringInputs::captured_positions`) runs
