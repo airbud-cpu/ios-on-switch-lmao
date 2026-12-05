@@ -3,11 +3,13 @@
 #include "lock.h"
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 #include "compute_key.h"
@@ -66,13 +68,223 @@ struct ComputeBindingText {
     std::string memory, textures, samplers, imageblock;
 };
 
+template <typename T, size_t InlineN> class SmallBindings {
+    static_assert(std::is_trivially_destructible_v<T>);
+    T inline_[InlineN];
+    uint32_t count_ = 0;
+    bool spilled_ = false;
+    std::vector<T> heap_;
+
+    void spill()
+    {
+        if (!spilled_) {
+            heap_.assign(inline_, inline_ + count_);
+            spilled_ = true;
+            count_ = 0;
+        }
+    }
+
+public:
+    using value_type = T;
+    using iterator = T *;
+    using const_iterator = const T *;
+
+    SmallBindings() = default;
+
+    SmallBindings(const SmallBindings &other)
+        : count_(other.count_), spilled_(other.spilled_), heap_(other.spilled_ ? other.heap_ : std::vector<T>{})
+    {
+        if (!spilled_ && count_)
+            std::copy(other.inline_, other.inline_ + count_, inline_);
+    }
+
+    SmallBindings &operator=(const SmallBindings &other)
+    {
+        if (this == &other)
+            return *this;
+        spilled_ = other.spilled_;
+        count_ = other.count_;
+        if (spilled_) {
+            heap_ = other.heap_;
+        } else {
+            if (!heap_.empty())
+                heap_.clear();
+            if (count_)
+                std::copy(other.inline_, other.inline_ + count_, inline_);
+        }
+        return *this;
+    }
+
+    SmallBindings(SmallBindings &&other) noexcept
+        : count_(other.count_), spilled_(other.spilled_), heap_(std::move(other.heap_))
+    {
+        if (!spilled_ && count_)
+            std::copy(other.inline_, other.inline_ + count_, inline_);
+        other.count_ = 0;
+        other.spilled_ = false;
+    }
+
+    SmallBindings &operator=(SmallBindings &&other) noexcept
+    {
+        if (this == &other)
+            return *this;
+        spilled_ = other.spilled_;
+        count_ = other.count_;
+        if (spilled_) {
+            heap_ = std::move(other.heap_);
+        } else {
+            if (!heap_.empty())
+                heap_.clear();
+            if (count_)
+                std::copy(other.inline_, other.inline_ + count_, inline_);
+        }
+        other.count_ = 0;
+        other.spilled_ = false;
+        return *this;
+    }
+
+    T *data()
+    {
+        return spilled_ ? heap_.data() : inline_;
+    }
+
+    const T *data() const
+    {
+        return spilled_ ? heap_.data() : inline_;
+    }
+
+    size_t size() const
+    {
+        return spilled_ ? heap_.size() : count_;
+    }
+
+    bool empty() const
+    {
+        return size() == 0;
+    }
+
+    T *begin()
+    {
+        return data();
+    }
+
+    const T *begin() const
+    {
+        return data();
+    }
+
+    T *end()
+    {
+        return data() + size();
+    }
+
+    const T *end() const
+    {
+        return data() + size();
+    }
+
+    T &operator[](size_t i)
+    {
+        return data()[i];
+    }
+
+    const T &operator[](size_t i) const
+    {
+        return data()[i];
+    }
+
+    T &back()
+    {
+        return data()[size() - 1];
+    }
+
+    const T &back() const
+    {
+        return data()[size() - 1];
+    }
+
+    void clear()
+    {
+        count_ = 0;
+        if (__builtin_expect(spilled_, 0)) {
+            heap_.clear();
+            spilled_ = false;
+        }
+    }
+
+    template <typename It> void assign(It first, It last)
+    {
+        clear();
+        for (; first != last; ++first)
+            push_back(*first);
+    }
+
+    void push_back(const T &v)
+    {
+        if (__builtin_expect(!spilled_ && count_ < InlineN, 1)) {
+            inline_[count_++] = v;
+            return;
+        }
+        spill();
+        heap_.push_back(v);
+    }
+
+    template <typename... Args> T &emplace_back(Args &&...args)
+    {
+        if (__builtin_expect(!spilled_ && count_ < InlineN, 1)) {
+            inline_[count_] = T(std::forward<Args>(args)...);
+            return inline_[count_++];
+        }
+        spill();
+        return heap_.emplace_back(std::forward<Args>(args)...);
+    }
+
+    T *insert(const T *pos, const T &v)
+    {
+        const size_t idx = size_t(pos - data());
+        if (__builtin_expect(!spilled_ && count_ < InlineN, 1)) {
+            if (idx < count_)
+                std::copy_backward(inline_ + idx, inline_ + count_, inline_ + count_ + 1);
+            inline_[idx] = v;
+            ++count_;
+            return inline_ + idx;
+        }
+        spill();
+        const auto it = heap_.insert(heap_.begin() + ptrdiff_t(idx), v);
+        return heap_.data() + (it - heap_.begin());
+    }
+
+    T *erase(const T *pos)
+    {
+        const size_t idx = size_t(pos - data());
+        if (__builtin_expect(!spilled_, 1)) {
+            if (idx + 1 < count_)
+                std::copy(inline_ + idx + 1, inline_ + count_, inline_ + idx);
+            --count_;
+            return inline_ + idx;
+        }
+        const auto it = heap_.erase(heap_.begin() + ptrdiff_t(idx));
+        return heap_.data() + (it - heap_.begin());
+    }
+
+    bool operator==(const SmallBindings &o) const
+    {
+        return size() == o.size() && std::equal(begin(), end(), o.begin());
+    }
+
+    bool operator<(const SmallBindings &o) const
+    {
+        return std::lexicographical_compare(begin(), end(), o.begin(), o.end());
+    }
+};
+
 struct ComputeSpecialization {
     std::array<uint32_t, 3> threads = {};
     uint8_t regionMode = kComputeRegionNone;
     std::array<uint32_t, 2> imageblock = {};  // setImageblockWidth:height:
-    std::vector<std::pair<uint32_t, uint32_t>> memory;
-    std::vector<BoundTexture> textures;
-    std::vector<BoundSampler> samplers;
+    SmallBindings<std::pair<uint32_t, uint32_t>, 2> memory;
+    SmallBindings<BoundTexture, 8> textures;
+    SmallBindings<BoundSampler, 4> samplers;
 
     void clear()
     {
@@ -210,7 +422,7 @@ struct ComputeSpecialization {
     }
 
 private:
-    template <typename T> static bool bind(std::vector<T> &values, uint32_t slot, const T *value)
+    template <typename Container, typename T> static bool bind(Container &values, uint32_t slot, const T *value)
     {
         const size_t n = values.size();
         if (__builtin_expect(slot < n && values[slot].slot == slot, 1)) {

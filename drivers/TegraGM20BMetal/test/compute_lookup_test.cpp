@@ -807,3 +807,42 @@ TEST(GM20BComputeLookup, RequestSingleReusesSetAndReplacesRetryableEntries)
     EXPECT_EQ(retried->jobs[0]->value(), &c);
     EXPECT_EQ(launches, 4u);
 }
+
+TEST(GM20BComputeLookup, SmallBindingsSpillInsertEraseCopyMoveAndClear)
+{
+    gm20b::ComputeSpecialization spec;
+    for (uint32_t slot = 12; slot > 0; --slot) {
+        auto t = texture(slot);
+        EXPECT_TRUE(spec.bindTexture(slot, &t));
+    }
+    ASSERT_EQ(spec.textures.size(), 12u);
+    for (uint32_t i = 0; i < 12; ++i)
+        EXPECT_EQ(spec.textures[i].slot, i + 1);
+
+    for (uint32_t slot = 0; slot < 6; ++slot) {
+        gm20b::BoundSampler s{};
+        s.slot = slot;
+        EXPECT_TRUE(spec.bindSampler(slot, &s));
+    }
+    EXPECT_EQ(spec.samplers.size(), 6u);
+
+    for (uint32_t slot = 0; slot < 4; ++slot)
+        EXPECT_TRUE(spec.bindMemory(slot, (slot + 1) * 16));
+    EXPECT_EQ(spec.memory.size(), 4u);
+
+    gm20b::ComputeSpecialization copied = spec;
+    EXPECT_EQ(copied, spec);
+    EXPECT_EQ(copied.hash(), spec.hash());
+
+    EXPECT_TRUE(copied.bindTexture(6, nullptr));
+    EXPECT_EQ(copied.textures.size(), 11u);
+    EXPECT_FALSE(copied == spec);
+
+    gm20b::ComputeSpecialization moved = std::move(copied);
+    EXPECT_EQ(moved.textures.size(), 11u);
+    moved.clear();
+    EXPECT_TRUE(moved.textures.empty());
+    auto t0 = texture(0);
+    EXPECT_TRUE(moved.bindTexture(0, &t0));
+    EXPECT_EQ(moved.textures.size(), 1u);
+}

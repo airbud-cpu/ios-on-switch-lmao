@@ -10,7 +10,7 @@ namespace {
 // skip the worker handoff so the calling thread can encode directly at commit without a cross-thread hop. After the
 // first hand-off the worker reads every published encoder while awake; kReHandOff batches re-wakes if it slept.
 constexpr uint32_t kHandOff = 24;
-constexpr uint32_t kReHandOff = 72;
+constexpr uint32_t kReHandOff = 48;
 constexpr uint64_t kHandOffDelayNs = 250000;
 
 uint64_t handOffDelayTicks()

@@ -136,7 +136,6 @@ inline uint32_t gm20bPlanSlotOf(void *object)
 
 @interface SwitchMetalDevice : NSObject  // the methods the device class gets (metal_device_open); no state of its own
 - (void)gm20bCommit:(SwitchMetalCommandBuffer *)cb;
-- (id<MTLTexture>)gm20bNewTexture:(MTLTextureDescriptor *)d tiled:(bool)tiled;
 @end
 
 // ---- functions and libraries: the name and constants text the pack keys by ----

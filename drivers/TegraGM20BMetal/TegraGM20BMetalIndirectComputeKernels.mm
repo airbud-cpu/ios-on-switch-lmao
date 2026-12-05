@@ -110,7 +110,7 @@ std::shared_ptr<SwitchMetalKernelSet> gm20bCommandKernels(SwitchMetalComputeStat
         specialization.regionMode = shape.masked  ? gm20b::kComputeRegionMasked
                                     : shape.multi ? gm20b::kComputeRegionSplit
                                                   : gm20b::kComputeRegionNone;
-        specialization.memory = c.memory;
+        specialization.memory.assign(c.memory.begin(), c.memory.end());
         kernels->jobs[region] = requestKernel(pipeline, specialization);
         waitFor(*kernels->jobs[region]);
     }

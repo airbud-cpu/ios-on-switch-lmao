@@ -21,12 +21,28 @@ struct MemorylessRecipe {
     bool made = false;
 };
 
-constexpr size_t kMemorylessRecipes = 16;
+constexpr size_t kMemorylessSets = 16;
+constexpr size_t kMemorylessWays = 4;
+
+struct MemorylessSet {
+    MemorylessRecipe ways[kMemorylessWays];
+    uint8_t order[kMemorylessWays] = {0, 1, 2, 3};
+};
 
 struct MemorylessRecipes {
-    MemorylessRecipe kept[kMemorylessRecipes];
-    size_t next = 0;
+    MemorylessSet sets[kMemorylessSets];
 };
+
+size_t memorylessSetIndex(const gm20b::shapes::TextureShape &s)
+{
+    uint64_t h = s.width ^ (s.height * 0x9e3779b97f4a7c15ull);
+    h ^= (uint64_t(s.format) << 32) | (uint64_t(s.type) << 16) | (uint64_t(s.samples) << 8) | s.storage;
+    h ^= s.usage * 0xbf58476d1ce4e5b9ull;
+    h ^= (s.array << 24) ^ (s.levels << 8) ^ s.depth;
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdull;
+    return size_t((h >> 33) & (kMemorylessSets - 1));
+}
 
 bool sameMemorylessShape(const gm20b::shapes::TextureShape &a, const gm20b::shapes::TextureShape &b)
 {
@@ -39,7 +55,7 @@ id<MTLTexture> makeFastMemoryless(SwitchMetalDevice *device, MTLTextureDescripto
 {
     gm20b::shapes::TextureShape s = desc.shape;
     s.ownMemory = true;
-    if (s.rotation || s.samples > 1 || s.format == uint32_t(MTLPixelFormatX32_Stencil8) ||
+    if (s.rotation || s.format == uint32_t(MTLPixelFormatX32_Stencil8) ||
         s.type == uint32_t(MTLTextureTypeTextureBuffer))
         return nil;
     if (!identitySwizzle(desc.swizzle))
@@ -48,9 +64,17 @@ id<MTLTexture> makeFastMemoryless(SwitchMetalDevice *device, MTLTextureDescripto
     const bool allowOpt = desc.allowGPUOptimizedContents;
     const MTLTextureCompressionType compType = desc.compressionType;
     static thread_local MemorylessRecipes recipes;
-    for (const MemorylessRecipe &r : recipes.kept) {
+    MemorylessSet &set = recipes.sets[memorylessSetIndex(s)];
+    for (size_t k = 0; k < kMemorylessWays; ++k) {
+        const uint8_t way = set.order[k];
+        const MemorylessRecipe &r = set.ways[way];
         if (r.made && r.resourceOptions == opts && r.allowOptimized == allowOpt && r.compressionType == compType &&
             sameMemorylessShape(r.shape, s)) {
+            if (k != 0) {
+                for (size_t j = k; j > 0; --j)
+                    set.order[j] = set.order[j - 1];
+                set.order[0] = way;
+            }
             if (!r.descriptor)
                 return nil;
             SwitchMetalTexture *t = gm20bNewTextureObject();
@@ -66,12 +90,17 @@ id<MTLTexture> makeFastMemoryless(SwitchMetalDevice *device, MTLTextureDescripto
     if (gm20b::shapes::metalRefusal(s) || gm20b::shapes::identityRefusal(s, gm20b::answers::kThisKind) ||
         gm20b::shapes::hardwareRefusal(s))
         return nil;
-    if (gm20b::shapes::route(s) != gm20b::shapes::Route::Memoryless || gm20b::decodedFormat(s.format))
+    if (gm20b::shapes::route(s) != gm20b::shapes::Route::Memoryless || gm20b::decodedFormat(s.format) ||
+        gm20b::xrForm(s.format) == gm20b::XrForm::Planes)
         return nil;
     gm20b::Texture raw{};
     if (!gm20b::shapes::create(*gRM->raw, s, gm20b::shapes::Route::Memoryless, false, 0, raw))
         return nil;
-    MemorylessRecipe &r = recipes.kept[recipes.next++ % kMemorylessRecipes];
+    const uint8_t way = set.order[kMemorylessWays - 1];
+    for (size_t j = kMemorylessWays - 1; j > 0; --j)
+        set.order[j] = set.order[j - 1];
+    set.order[0] = way;
+    MemorylessRecipe &r = set.ways[way];
     r = {};
     r.shape = s;
     r.resourceOptions = opts;
@@ -521,11 +550,10 @@ id<MTLTexture> makeFastMemoryless(SwitchMetalDevice *device, MTLTextureDescripto
     if (storage == MTLStorageModeMemoryless) {
         if (id<MTLTexture> fast = makeFastMemoryless(self, d, desc))
             return fast;
-        return swizzled([self gm20bNewTexture:d tiled:false], desc.swizzle);
+        return swizzled([self gm20bNewTexture:d desc:desc tiled:false], desc.swizzle);
     }
-    id<MTLTexture> made = swizzled(
-        [self gm20bNewTexture:d tiled:storage == MTLStorageModePrivate || storage == MTLStorageModeShared],
-        desc.swizzle);
+    const bool tiled = storage == MTLStorageModePrivate || storage == MTLStorageModeShared;
+    id<MTLTexture> made = swizzled([self gm20bNewTexture:d desc:desc tiled:tiled], desc.swizzle);
     gm20bWantCompressed(made);
     return made;
 }
@@ -567,30 +595,32 @@ static bool refusedTexture(const gm20b::shapes::TextureShape &s)
     return false;
 }
 
-- (id<MTLTexture>)gm20bNewTexture:(MTLTextureDescriptor *)d tiled:(bool)tiled
+- (id<MTLTexture>)gm20bNewTexture:(MTLTextureDescriptor *)d desc:(const SwitchMetalTexDesc &)desc tiled:(bool)tiled
 {
-    if (refuseTurnedOffSurface(d))
+    if (desc.shape.rotation && refuseTurnedOffSurface(d))
         return nil;
     using Route = gm20b::shapes::Route;
-    gm20b::shapes::TextureShape s = textureShape(d);
+    gm20b::shapes::TextureShape s = desc.shape;
     s.ownMemory = true;
     if (refusedTexture(s))
         return nil;
     // X32_Stencil8: Depth32Float_Stencil8's memory read through its stencil alone (NIL's X32_S8X24_UINT: the combined
     // format's header, its stencil in green), a view of a texture of the combined format it keeps
-    if (d.pixelFormat == MTLPixelFormatX32_Stencil8) {
+    if (s.format == uint32_t(MTLPixelFormatX32_Stencil8)) {
         MTLTextureDescriptor *combined = [d copy];
         combined.pixelFormat = MTLPixelFormatDepth32Float_Stencil8;
-        SwitchMetalTexture *memory = (SwitchMetalTexture *)[self gm20bNewTexture:combined tiled:tiled];
-        return memory ? [(id<MTLTexture>)memory newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8] : nil;
+        SwitchMetalTexDesc combinedDesc = desc;
+        combinedDesc.shape.format = uint32_t(MTLPixelFormatDepth32Float_Stencil8);
+        id<MTLTexture> memory = [self gm20bNewTexture:combined desc:combinedDesc tiled:tiled];
+        return memory ? [memory newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8] : nil;
     }
     // a texture buffer of the device's: its texels in a buffer of its own, under a one-dimensional buffer header (TIC
     // ONE_D_BUFFER, at most 2^27 texels: Device::createTexelBuffer)
-    if (const gm20b::FormatInfo *f = gm20b::formatInfo(uint32_t(d.pixelFormat));
-        f && d.textureType == MTLTextureTypeTextureBuffer) {
-        const uint64_t bytes = gm20b::texelBufferBytes(uint32_t(d.pixelFormat), d.width, f->bpp);
-        id<MTLBuffer> memory = [self newBufferWithLength:NSUInteger(bytes) options:d.resourceOptions];
-        return memory ? [memory newTextureWithDescriptor:d offset:0 bytesPerRow:d.width * f->bpp] : nil;
+    if (const gm20b::FormatInfo *f = gm20b::formatInfo(s.format);
+        f && s.type == uint32_t(MTLTextureTypeTextureBuffer)) {
+        const uint64_t bytes = gm20b::texelBufferBytes(s.format, s.width, f->bpp);
+        id<MTLBuffer> memory = [self newBufferWithLength:NSUInteger(bytes) options:desc.resourceOptions];
+        return memory ? [memory newTextureWithDescriptor:d offset:0 bytesPerRow:NSUInteger(s.width) * f->bpp] : nil;
     }
     // every shape Metal, the identity and GM20B make has a creator (texture_routes_test walks them all): none is the
     // driver's gap, never the client's
@@ -598,21 +628,22 @@ static bool refusedTexture(const gm20b::shapes::TextureShape &s)
     if (route == Route::None) {
         os_log_fault(gm20bLog(),
                      "SwitchMetal: %{public}s: no creator for a %lux%lu texture of format %lu, type %lu: nil",
-                     getprogname(), (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.pixelFormat,
-                     (unsigned long)d.textureType);
+                     getprogname(), (unsigned long)s.width, (unsigned long)s.height, (unsigned long)s.format,
+                     (unsigned long)s.type);
         return nil;
     }
     SwitchMetalTexture *t = gm20bNewTextureObject();
     t->_device = self;
-    gm20bInitTextureDesc(t, d);
+    t->_props = desc;
+    t->_descriptor = [d copy];
     t->_kind = route == Route::Memoryless ? SwitchMetalTextureMemoryless : SwitchMetalTexturePool;
     const uint32_t kind = route != Route::Memoryless && (tiled || route != Route::Plain) ? privateCompressedKind(d) : 0;
     t->_gm20bOk = gm20b::shapes::create(*gRM->raw, s, route, tiled, kind, t->_raw);
     if (!t->_gm20bOk && route == Route::StoredZeta)
-        SWITCH_REFUSE_DETAIL("gm20b", "zeta.owned", d.pixelFormat,
+        SWITCH_REFUSE_DETAIL("gm20b", "zeta.owned", s.format,
                              "a stored %lux%lu depth/stencil texture of format %lu: no zeta memory or texture header "
                              "for it",
-                             (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.pixelFormat);
+                             (unsigned long)s.width, (unsigned long)s.height, (unsigned long)s.format);
     if (t->_gm20bOk && route != Route::Memoryless && !keepExtendedRange(d, t->_raw, false)) {
         gRM->raw->destroyTexture(t->_raw);
         t->_gm20bOk = false;
@@ -620,8 +651,7 @@ static bool refusedTexture(const gm20b::shapes::TextureShape &s)
     if (!t->_gm20bOk) {
         os_log_error(gm20bLog(), "SwitchMetal: %{public}s: no %{public}s for a %lux%lux%lu format %lu texture: nil",
                      getprogname(), gRM->raw->headersLeft() ? "memory" : "texture header (every one is held)",
-                     (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.depth,
-                     (unsigned long)d.pixelFormat);
+                     (unsigned long)s.width, (unsigned long)s.height, (unsigned long)s.depth, (unsigned long)s.format);
         return nil;
     }
     if (route != Route::Block && route != Route::Memoryless)
@@ -629,7 +659,7 @@ static bool refusedTexture(const gm20b::shapes::TextureShape &s)
     if (!gm20bKeepDecodedBlocks(t)) {
         os_log_error(gm20bLog(),
                      "SwitchMetal: %{public}s: no memory for the blocks a %lux%lu format %lu texture keeps: nil",
-                     getprogname(), (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.pixelFormat);
+                     getprogname(), (unsigned long)s.width, (unsigned long)s.height, (unsigned long)s.format);
         return nil;
     }
     if (kind && !t->_raw.comptags && !t->_raw.chain)

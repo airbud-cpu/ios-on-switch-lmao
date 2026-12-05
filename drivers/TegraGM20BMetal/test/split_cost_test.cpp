@@ -140,4 +140,18 @@ TEST(SplitCost, IncrementalFinishAccumulatesMonotonicallyAcrossPasses)
     EXPECT_TRUE(plan.accepts(&split, split, 10000));
 }
 
+TEST(SplitCost, ManyOwnersSpillAndNonPowerOfTwoBatchThreadsMatchExactCost)
+{
+    auto split = fixture();
+    split.batchThreads = 96;
+    split.cost.drainCycles = 20000;
+    std::array<int, 24> owners{};
+    gm20b::SplitPassPlan plan;
+    for (size_t i = 0; i < owners.size(); ++i)
+        plan.add(&owners[i], split, 2, 16000, &owners[i]);
+    plan.finish();
+    for (size_t i = 0; i < owners.size(); ++i)
+        EXPECT_TRUE(plan.accepts(&owners[i], split, 16000));
+}
+
 }  // namespace
