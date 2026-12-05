@@ -3123,11 +3123,11 @@ thread_invoke(
 			}
 			thread->last_processor = processor;
 			thread->c_switch++;
-			ast_context(thread);
-			switch_sched_on_core(thread, ctime);
 			if (switch_thread_is_ui_critical(thread) && thread->sched_pri >= BASEPRI_FOREGROUND) {
 				os_atomic_store(&processor->switch_ui_warm_stamp, ctime, relaxed);
 			}
+			ast_context(thread);
+			switch_sched_on_core(thread, ctime);
 
 			thread_unlock(thread);
 
@@ -3273,11 +3273,11 @@ need_stack:
 	}
 	thread->last_processor = processor;
 	thread->c_switch++;
-	ast_context(thread);
-	switch_sched_on_core(thread, ctime);
 	if (switch_thread_is_ui_critical(thread) && thread->sched_pri >= BASEPRI_FOREGROUND) {
 		os_atomic_store(&processor->switch_ui_warm_stamp, ctime, relaxed);
 	}
+	ast_context(thread);
+	switch_sched_on_core(thread, ctime);
 
 	thread_unlock(thread);
 
