@@ -905,6 +905,52 @@ extern "C" int tegra_gm20b_surface_compressed(uint64_t pa)
 	return static_cast<int>(kind != 0u && kind != TGM_LAYOUT_KIND);
 }
 
+static int readCohInfo(const tgm_coh *c, struct tgm_layout *layout, int *compressed)
+{
+	if (compressed)
+		*compressed = 0;
+	if (!c)
+		return 0;
+	const tgm_tiled *t = __atomic_load_n(&c->tiled, __ATOMIC_ACQUIRE);
+	const bool isTiled = t != nullptr && __atomic_load_n(&t->tiled, __ATOMIC_ACQUIRE) != 0;
+	if (isTiled) {
+		if (layout)
+			*layout = t->layout;
+		if (compressed) {
+			const uint32_t kind = t->kind ? t->kind : TGM_LAYOUT_KIND;
+			*compressed = (kind != 0u && kind != TGM_LAYOUT_KIND) ? 1 : 0;
+		}
+		return 1;
+	}
+	if (compressed) {
+		const uint32_t kind = __atomic_load_n(&c->pendingKind, __ATOMIC_SEQ_CST);
+		*compressed = (kind != 0u && kind != TGM_LAYOUT_KIND) ? 1 : 0;
+	}
+	return 0;
+}
+
+extern "C" int tegra_gm20b_surface_query(uint64_t pa, struct tgm_layout *layout, int *compressed)
+{
+	if (compressed)
+		*compressed = 0;
+	if (!__atomic_load_n(&gRegistryReady, __ATOMIC_ACQUIRE))
+		return 0;
+	IOLock *lock = pageLock(pa);
+	IOLockLock(lock);
+	const int tiled = readCohInfo(*pageSlot(pa), layout, compressed);
+	IOLockUnlock(lock);
+	return tiled;
+}
+
+// The display's hold pins the tgm_coh entry and prevents untile/retile, so its tiled layout and kind can be read lock-free.
+extern "C" int tegra_gm20b_surface_held_info(const void *hold, struct tgm_layout *layout,
+					     int *compressed)
+{
+	if (!hold)
+		return -1;
+	return readCohInfo(static_cast<const tgm_coh *>(hold), layout, compressed);
+}
+
 extern "C" void *tegra_gm20b_surface_hold_info(uint64_t pa, int *tiled, struct tgm_layout *layout,
 					       int *compressed)
 {

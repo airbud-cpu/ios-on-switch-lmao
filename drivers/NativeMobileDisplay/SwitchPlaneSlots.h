@@ -165,7 +165,7 @@ int planeSlotFor(IOMemoryDescriptor *memory, uint64_t low, uint64_t high, bool c
                     return -1;
                 }
             }
-            if (first && tegra_gm20b_surface_compressed(first & ~0xfffULL) != 0) {
+            if (first && planeSlotCompressed(planeSlots[k].layout, first)) {
                 if (!planeSlotBusy(int(k)))
                     planeDropSlot(k);
                 return -1;
@@ -246,7 +246,7 @@ int planeSlotFor(IOMemoryDescriptor *memory, uint64_t low, uint64_t high, bool c
         }
     }
     slot.layout = first ? tegra_gm20b_surface_hold(first & ~0xfffULL, &held) : nullptr;
-    const bool compressed = first && tegra_gm20b_surface_compressed(first & ~0xfffULL) != 0;
+    const bool compressed = first && planeSlotCompressed(slot.layout, first);
     if ((slot.layout && (held != 0) != tiled) || compressed) {
         planeDropSlot(static_cast<unsigned>(k));
         return -1;
@@ -254,6 +254,16 @@ int planeSlotFor(IOMemoryDescriptor *memory, uint64_t low, uint64_t high, bool c
     if (stats)
         ++stPlaneMaps;
     return k;
+}
+
+static bool planeSlotCompressed(const void *hold, addr64_t first)
+{
+    if (hold) {
+        int compressed = 0;
+        if (tegra_gm20b_surface_held_info(hold, nullptr, &compressed) >= 0)
+            return compressed != 0;
+    }
+    return tegra_gm20b_surface_compressed(first & ~0xfffULL) != 0;
 }
 
 void planeDropSlot(unsigned k)

@@ -78,7 +78,7 @@ extern "C" int switch_gpu_backing_cpu_release_owned(switch_gpu_cpu_lease **owned
 		return result;
 	switch_gpu_backing_release(backing);
 	if (lease->producer.engine)
-		switch_gpu_backing_drop_token(lease->producer);
+		switch_gpu_backing_drop_held(lease->producer, lease->producer_handle);
 	*owned = nullptr;
 	IODelete(lease, switch_gpu_cpu_lease, 1);
 	return 0;
@@ -100,9 +100,11 @@ extern "C" int switch_gpu_backing_snapshot_release(switch_gpu_snapshot_lease *he
 		result = switch_gpu_backing_cpu_release_locked(backing, lease->offset, lease->bytes,
 							       lease->access);
 	switch_gpu_backing_token producer = {};
+	const void *producer_handle = nullptr;
 	if (!result) {
 		*at = lease->next;
 		producer = lease->producer;
+		producer_handle = lease->producer_handle;
 	}
 	switch_gpu_backing_leave(backing, claimed);
 	if (result)
@@ -111,7 +113,7 @@ extern "C" int switch_gpu_backing_snapshot_release(switch_gpu_snapshot_lease *he
 	give_lease(backing, lease);
 	switch_gpu_backing_release(backing);
 	if (producer.engine)
-		switch_gpu_backing_drop_token(producer);
+		switch_gpu_backing_drop_held(producer, producer_handle);
 	return 0;
 }
 
@@ -192,7 +194,7 @@ static int snapshot_read(switch_gpu_backing *backing, switch_gpu_backing_token *
 		if (!(access.access & SWITCH_GPU_BACKING_WRITE) ||
 		    access.content != backing->content)
 			continue;
-		const int status = switch_gpu_backing_token_status(&access.token);
+		const int status = switch_gpu_backing_access_status(access);
 		if (status >= 0) {
 			writer = &access;
 			continue;
@@ -210,9 +212,19 @@ static int snapshot_read(switch_gpu_backing *backing, switch_gpu_backing_token *
 		result = SWITCH_GPU_BACKING_WRITE_REFUSED;
 	if (!result && !writer && !failed_writer && !allow_cpu)
 		result = SWITCH_GPU_BACKING_STALE;
-	if (!result && writer)
-		result = switch_gpu_backing_engine_ops(writer->token.engine)
-				 ->retain_token(&writer->token);
+	const void *writer_handle = nullptr;
+	if (!result && writer) {
+		if (writer->handle)
+			if (const auto *timeline =
+				    switch_gpu_backing_timeline_ops(writer->token.engine);
+			    timeline && timeline->retain_handle) {
+				timeline->retain_handle(writer->handle, 1u);
+				writer_handle = writer->handle;
+			}
+		if (!writer_handle)
+			result = switch_gpu_backing_engine_ops(writer->token.engine)
+					 ->retain_token(&writer->token);
+	}
 	if (!result) {
 		if (!writer && (backing->dirty & SWITCH_GPU_BACKING_CPU_DIRTY)) {
 			switch_gpu_backing_cache(backing->pages->addresses, backing->pages->count,
@@ -231,6 +243,7 @@ static int snapshot_read(switch_gpu_backing *backing, switch_gpu_backing_token *
 			  SWITCH_GPU_BACKING_READ | SWITCH_GPU_BACKING_CPU_NO_CACHE |
 				  (pending > 0 ? uint32_t(SWITCH_GPU_BACKING_PROMISED) : 0u),
 			  writer ? writer->token : switch_gpu_backing_token{}};
+		lease->producer_handle = writer_handle;
 #if DEVELOPMENT || DEBUG
 		look.allocation = backing->id;
 		look.content = backing->content + uint64_t(pending);

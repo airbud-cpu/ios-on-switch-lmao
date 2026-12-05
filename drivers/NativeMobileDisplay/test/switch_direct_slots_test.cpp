@@ -102,6 +102,16 @@ extern "C" int tegra_gm20b_surface_compressed(uint64_t)
     return surfaceIsCompressed ? 1 : 0;
 }
 
+extern "C" int tegra_gm20b_surface_query(uint64_t, tgm_layout *, int *)
+{
+    return -1;
+}
+
+extern "C" int tegra_gm20b_surface_held_info(const void *, tgm_layout *, int *)
+{
+    return -1;
+}
+
 namespace {
 SwitchNativeScanout next;
 uint64_t freshContent;  // nonzero: each snapshot finds the surface written again since the last

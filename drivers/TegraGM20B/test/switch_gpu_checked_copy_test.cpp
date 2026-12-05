@@ -540,24 +540,26 @@ void SwitchGpuEventChannel::reset()
 int SwitchGpuEventJob::prepareKernel(const switch_gpu_event_submission *p)
 {
 	clear();
+	dirty_ = true;
+	kernelPrepared_ = true;
 	borrowedSignals_ = p ? p->signals : nullptr;
 	signalCount_ = p ? p->signal_count : 0;
 	return 0;
 }
 
-int SwitchGpuEventJob::sequence(SwitchGpuEventChannel &)
+int SwitchGpuEventJob::sequenceSlow(SwitchGpuEventChannel &)
 {
 	EXPECT_FALSE(locked);
 	++adoptions;
 	return 0;
 }
 
-int SwitchGpuEventJob::append(switch_gpu_backing_token *, uint32_t, uint32_t *) const
+int SwitchGpuEventJob::appendSlow(switch_gpu_backing_token *, uint32_t, uint32_t *) const
 {
 	return 0;
 }
 
-int SwitchGpuEventJob::captureDependencies(switch_gpu_backing_token *deps, uint32_t count)
+int SwitchGpuEventJob::captureDependenciesSlow(switch_gpu_backing_token *deps, uint32_t count)
 {
 	capturedDeps.assign(deps, deps + count);
 	return capture && !covered ? 1 : 0;
@@ -570,14 +572,14 @@ int SwitchGpuEventJob::inheritDependencies()
 	return 0;
 }
 
-int SwitchGpuEventJob::bind(const switch_gpu_backing_token *)
+int SwitchGpuEventJob::bindSlow(const switch_gpu_backing_token *)
 {
 	EXPECT_TRUE(locked);
 	++binds;
 	return 0;
 }
 
-void SwitchGpuEventJob::commit()
+void SwitchGpuEventJob::commitSlow()
 {
 	for (uint32_t i = 0; i < signalCount_; ++i)
 		borrowedSignals_[i] = nullptr;
@@ -587,10 +589,13 @@ void SwitchGpuEventChannel::destroy()
 {
 }
 
-void SwitchGpuEventJob::clear()
+void SwitchGpuEventJob::clearSlow()
 {
 	borrowedSignals_ = nullptr;
 	signalCount_ = 0;
+	kernelPrepared_ = false;
+	dirty_ = false;
+	channel_ = nullptr;
 }
 
 namespace

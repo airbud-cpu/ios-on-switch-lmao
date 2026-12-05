@@ -172,6 +172,8 @@ struct switch_gpu_backing_timeline_refs {
 	int (*retain)(const struct switch_gpu_backing_token *, uint32_t count, const void **handle);
 	void (*release)(const struct switch_gpu_backing_token *, uint32_t count);
 	int (*status)(const void *handle, const struct switch_gpu_backing_token *);
+	void (*retain_handle)(const void *handle, uint32_t count);
+	void (*release_handle)(const void *handle, uint32_t count);
 };
 
 int switch_gpu_backing_register_timeline_refs(

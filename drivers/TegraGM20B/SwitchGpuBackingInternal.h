@@ -105,6 +105,7 @@ struct switch_gpu_cpu_lease {
 	// A snapshot lease's (snapshot_read), under the backing's lock: the backing's next lease_generation when linked.
 	uint64_t generation = 0;
 	bool snapshot = false;
+	const void *producer_handle = nullptr;
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
 	// a snapshot's (snapshot_read); initialized here so the leases' positional brace inits need not name it
 	switch_gpu_scanout_look look = {};
@@ -155,6 +156,7 @@ void switch_gpu_backing_prune_locked(switch_gpu_backing *backing);
 void switch_gpu_backing_note_failure_locked(const switch_gpu_backing *backing,
 					    switch_gpu_backing_access &access, int status);
 void switch_gpu_backing_drop_token(const switch_gpu_backing_token &token);
+void switch_gpu_backing_drop_held(const switch_gpu_backing_token &token, const void *handle);
 extern "C" void switch_gpu_backing_cache(const uint64_t *pages, uint32_t count, uint64_t offset,
 					 uint64_t bytes, int operation);
 extern "C" int switch_gpu_backing_prepare_retirement(void);

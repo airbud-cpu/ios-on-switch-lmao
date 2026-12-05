@@ -564,10 +564,13 @@ static int backing_waits(struct tgm_chan *chan, const struct switch_gpu_backing_
 int tgm_backing_dependencies(struct tgm_chan *chan, const struct switch_gpu_backing_token *tokens,
 			     u32 count)
 {
-	u32 unsettled[(TegraGM20BMaxJobDependencies + 31) / 32] = {0};
+	u32 unsettled[(TegraGM20BMaxJobDependencies + 31) / 32];
 
+	if (!count)
+		return 0;
 	if (count > TegraGM20BMaxJobDependencies)
 		return -E2BIG;
+	memset(unsettled, 0, ((count + 31u) / 32u) * sizeof(unsettled[0]));
 	const u32 promises = backing_unsettled(tokens, count, unsettled);
 	const int ret = backing_waits(chan, tokens, count, unsettled);
 	if (!ret && promises)
@@ -720,7 +723,7 @@ chan_exec_body(struct tgm_chan *chan, const struct tgm_push *pushes, uint32_t co
 	int tlb = 0;
 	int l2_flush_inval = 0;
 	int l2_inval = 0;
-	u32 unsettled[(TegraGM20BMaxJobDependencies + 31) / 32] = {0};
+	u32 unsettled[(TegraGM20BMaxJobDependencies + 31) / 32];
 	u32 promises = 0;
 	u32 ring_cur;
 	int ring_free;
@@ -813,12 +816,17 @@ chan_exec_body(struct tgm_chan *chan, const struct tgm_push *pushes, uint32_t co
 	}
 	if (ret)
 		goto rollback;
-	promises = backing_unsettled(dependencies, dependency_count, unsettled);
-	ret = backing_waits(chan, dependencies, dependency_count, unsettled);
-	if (ret)
-		goto rollback;
-	chan_sibling_waits(chan, siblings, sibling_count);
-	chan_word_waits(chan, word_waits, word_wait_count);
+	if (dependency_count) {
+		memset(unsettled, 0, ((dependency_count + 31u) / 32u) * sizeof(unsettled[0]));
+		promises = backing_unsettled(dependencies, dependency_count, unsettled);
+		ret = backing_waits(chan, dependencies, dependency_count, unsettled);
+		if (ret)
+			goto rollback;
+	}
+	if (sibling_count)
+		chan_sibling_waits(chan, siblings, sibling_count);
+	if (word_wait_count)
+		chan_word_waits(chan, word_waits, word_wait_count);
 	/* a VA rebound over work still queued: nothing after the bind runs before retirement switched its PTEs; the TLB
 	 * invalidate below runs after this acquire */
 	bind = !chan->kernel && bind_pending(chan->vm, &bind_target, &bind_va);
