@@ -55,6 +55,7 @@
 #include <kern/sched_prim.h>
 #include <kern/sched_rt.h>
 #include <switch/connectivity_tg.h>
+#include <switch/sched_affinity.h>
 #include <switch/sched_clutch_ageout.h>
 #include <switch/ui_critical_tg.h>
 
@@ -3040,6 +3041,30 @@ sched_clutch_hierarchy_thread_highest(
 		highest_thread = sched_clutch_thread_unbound_lookup(root_clutch, root_bucket, processor, prev_thread);
 	}
 
+#if !__AMP__ && !SCHED_TEST_HARNESS
+	if (!root_bucket->scrb_bound && highest_thread != NULL && highest_thread != processor->active_thread) {
+		processor_t chosen = highest_thread->chosen_processor;
+		if (chosen != PROCESSOR_NULL && chosen != processor) {
+			processor_set_t pset = root_clutch->scr_pset;
+			const bool chosen_dispatching = (chosen->state == PROCESSOR_DISPATCHING);
+			const bool chosen_running_urgent = (chosen->state == PROCESSOR_RUNNING) &&
+			    bit_test(pset->pending_AST_URGENT_cpu_mask, chosen->cpu_id);
+			const bool has_prev = (mode != SCHED_CLUTCH_TRAVERSE_REMOVE_HIERARCHY_ONLY);
+			const int last_cpu = highest_thread->last_processor != PROCESSOR_NULL ?
+			    highest_thread->last_processor->cpu_id : -1;
+			const bool cand_ui = thread_group_is_switch_ui(highest_thread->thread_group);
+			if (switch_sched_defer_steal(processor->cpu_id, chosen->cpu_id, last_cpu,
+			    chosen_dispatching, chosen_running_urgent, chosen->current_pri,
+			    processor->current_pri, highest_thread->sched_pri, cand_ui, has_prev,
+			    root_clutch->scr_thr_count + (uint32_t)processor->runq.count,
+			    current_timestamp, highest_thread->last_made_runnable_time,
+			    switch_sched_steal_grace_ticks)) {
+				return has_prev ? processor->active_thread : THREAD_NULL;
+			}
+		}
+	}
+#endif
+
 	if (mode == SCHED_CLUTCH_TRAVERSE_REMOVE_HIERARCHY_ONLY ||
 	    (mode == SCHED_CLUTCH_TRAVERSE_REMOVE_CONSIDER_CURRENT && highest_thread != processor->active_thread)) {
 		assert(mode != SCHED_CLUTCH_TRAVERSE_REMOVE_HIERARCHY_ONLY || highest_thread != processor->active_thread);
@@ -3477,6 +3502,9 @@ sched_clutch_processor_highest_thread(
 			goto found_thread;
 		}
 		next_thread = sched_clutch_hierarchy_thread_highest(root_clutch, processor, prev_thread_is_not_processor_bound ? prev_thread : NULL, mode);
+		if (next_thread == THREAD_NULL && !has_prev_thread) {
+			return THREAD_NULL;
+		}
 	} else {
 		if (bound_runq->count == 0 ||
 		    (prev_thread_is_processor_bound && sched_clutch_pri_greater_than_tiebreak(prev_thread->sched_pri, bound_runq->highq, processor->first_timeslice))) {

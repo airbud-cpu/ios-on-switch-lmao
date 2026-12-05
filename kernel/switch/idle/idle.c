@@ -59,6 +59,7 @@ static struct idle_gpu_state idle_gpu;
 static const struct switch_idle_platform *idle_platform;
 static bool idle_c7;
 static bool idle_c7_paused;
+static bool idle_interactive;
 static uint64_t idle_frame_at;
 static uint32_t idle_frame_cpu = SWITCH_SMP_CORE_COUNT - 1u;
 static void (*idle_frames_started)(void);
@@ -162,7 +163,8 @@ void switch_idle_wfi(struct cpu_data *cdp)
         c7 = os_atomic_load(&idle_c7, acquire);
         core->c7_seen = c7;
     }
-    const bool c7_allowed = c7 && !os_atomic_load(&idle_c7_paused, acquire);
+    const bool c7_allowed =
+        c7 && !os_atomic_load(&idle_c7_paused, acquire) && !os_atomic_load(&idle_interactive, relaxed);
     const bool is_frame_core = cpu == os_atomic_load(&idle_frame_cpu, relaxed);
     core->state = c7_allowed
                       ? switch_idle_choose_core(core->predicted, now, deadline, os_atomic_load(&idle_frame_at, relaxed),
@@ -256,6 +258,11 @@ void switch_idle_start(const struct switch_idle_platform *platform)
 void switch_idle_set_c7_paused(bool paused)
 {
     os_atomic_store(&idle_c7_paused, paused, release);
+}
+
+void switch_idle_set_interactive(bool active)
+{
+    os_atomic_store(&idle_interactive, active, relaxed);
 }
 
 static void idle_wake_frame_core(void)

@@ -2904,3 +2904,26 @@ host_test(
     ],
     includes = ["."],
 )
+
+copy_file(
+    name = "switch_sched_affinity",
+    src = "//kernel/switch:include/switch/sched_affinity.h",
+    out = "switch/sched_affinity.h",
+)
+
+host_test(
+    name = "switch_sched_affinity_test",
+    srcs = [
+        "switch/sched_affinity.h",
+        "switch_sched_affinity_test.cpp",
+    ],
+    data = [
+        "//kernel/xnu-10063.141.1/osfmk:kern/sched_clutch.c",
+        "//kernel/xnu-10063.141.1/osfmk:kern/sched_prim.c",
+        "//kernel/xnu-10063.141.1/osfmk:kern/sfi.c",
+        "//kernel/xnu-12377.121.6/osfmk:kern/sched_clutch.c",
+        "//kernel/xnu-12377.121.6/osfmk:kern/sched_prim.c",
+        "//kernel/xnu-12377.121.6/osfmk:kern/sfi.c",
+    ],
+    includes = ["."],
+)

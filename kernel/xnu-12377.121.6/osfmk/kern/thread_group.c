@@ -350,6 +350,12 @@ thread_group_set_name(__unused struct thread_group *tg, __unused const char *nam
 	thread_group_release(tg);
 }
 
+bool
+thread_group_is_switch_ui(struct thread_group *tg)
+{
+	return tg != NULL && os_atomic_load(&tg->tg_switch_ui, relaxed);
+}
+
 void
 thread_group_mark_ui_critical(struct thread_group *tg)
 {

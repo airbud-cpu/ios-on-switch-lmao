@@ -53,6 +53,7 @@
 #include <sys/kdebug.h>
 
 #include <kern/thread_group.h>
+#include <switch/idle.h>
 #include <switch/sfi_overlay.h>
 
 #if CONFIG_SCHED_SFI
@@ -596,6 +597,7 @@ switch_sfi_set_windows(uint32_t windows)
 	}
 	simple_unlock(&sfi_lock);
 	splx(s);
+	switch_idle_set_interactive((windows & (SWITCH_WAIT_TOUCH | SWITCH_WAIT_LAUNCH)) != 0);
 
 	if (wakeup_mask != 0) {
 		sfi_wakeup_classes_unlocked(wakeup_mask);
