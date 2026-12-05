@@ -260,12 +260,10 @@ private enum SurfaceChurnRunner {
         private func drawInto(texture: MTLTexture, shape: SurfaceShape, seed: Int) -> Bool {
             guard let commands = gpu.queue.makeCommandBuffer() else { return false }
             let pass = MTLRenderPassDescriptor()
-            let hue = Double(seed % 60) / 60.0
+            let hue = Float(seed % 60) / 60.0
             pass.colorAttachments[0].texture = texture
             pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(
-                red: 0.15 + hue * 0.5, green: 0.3, blue: 0.75 - hue * 0.4, alpha: 1
-            )
+            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
             pass.colorAttachments[0].storeAction = .store
             let depth: MTLTexture? = shape.withDepth
                 ? try? gpu.texture(
@@ -284,7 +282,7 @@ private enum SurfaceChurnRunner {
                 encoder.setRenderPipelineState(pipeline)
                 let x0 = Float((seed % 20) - 10) / 20.0
                 let quad = GPU.quad(x0: x0 - 0.35, y0: -0.45, x1: x0 + 0.35, y1: 0.45, z: 0.5)
-                GPU.draw(encoder, corners: quad, color: SIMD4(0.95, 0.7, 0.25, 1))
+                GPU.draw(encoder, corners: quad, color: SIMD4(0.15 + hue * 0.5, 0.3, 0.75 - hue * 0.4, 1))
             }
             encoder.endEncoding()
             paths.watch(commands)
