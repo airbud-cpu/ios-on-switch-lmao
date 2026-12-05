@@ -16,6 +16,14 @@
 
 namespace gm20b {
 
+inline bool operator==(const BoundTexture &a, const BoundTexture &b)
+{
+    return a.slot == b.slot && a.pixelFormat == b.pixelFormat && a.textureType == b.textureType &&
+           a.levels == b.levels && a.arrayLength == b.arrayLength && a.swizzle[0] == b.swizzle[0] &&
+           a.swizzle[1] == b.swizzle[1] && a.swizzle[2] == b.swizzle[2] && a.swizzle[3] == b.swizzle[3] &&
+           a.planes == b.planes && a.addressMap == b.addressMap;
+}
+
 inline bool operator<(const BoundTexture &a, const BoundTexture &b)
 {
     return std::tie(a.slot, a.pixelFormat, a.textureType, a.levels, a.arrayLength, a.swizzle[0], a.swizzle[1],
@@ -29,6 +37,16 @@ inline uint32_t computeLodBits(float value)
     uint32_t bits;
     memcpy(&bits, &value, sizeof bits);
     return bits;
+}
+
+inline bool operator==(const BoundSampler &a, const BoundSampler &b)
+{
+    return a.slot == b.slot && a.minFilter == b.minFilter && a.magFilter == b.magFilter && a.mipFilter == b.mipFilter &&
+           a.sAddress == b.sAddress && a.tAddress == b.tAddress && a.rAddress == b.rAddress &&
+           a.maxAnisotropy == b.maxAnisotropy && a.compare == b.compare && a.border == b.border &&
+           computeLodBits(a.lodMin) == computeLodBits(b.lodMin) &&
+           computeLodBits(a.lodMax) == computeLodBits(b.lodMax) && a.normalized == b.normalized &&
+           a.lodAverage == b.lodAverage;
 }
 
 inline bool operator<(const BoundSampler &a, const BoundSampler &b)
@@ -53,6 +71,16 @@ struct ComputeSpecialization {
     std::vector<BoundTexture> textures;
     std::vector<BoundSampler> samplers;
 
+    void clear()
+    {
+        threads = {};
+        regionMode = kComputeRegionNone;
+        imageblock = {};
+        memory.clear();
+        textures.clear();
+        samplers.clear();
+    }
+
     bool operator<(const ComputeSpecialization &b) const
     {
         return std::tie(threads, regionMode, imageblock, memory, textures, samplers) <
@@ -61,7 +89,52 @@ struct ComputeSpecialization {
 
     bool operator==(const ComputeSpecialization &b) const
     {
-        return !(*this < b) && !(b < *this);
+        return threads == b.threads && regionMode == b.regionMode && imageblock == b.imageblock && memory == b.memory &&
+               textures == b.textures && samplers == b.samplers;
+    }
+
+    bool equalsWith(const ComputeSpecialization &base, const std::array<uint32_t, 3> &t, uint8_t rm) const
+    {
+        return threads == t && regionMode == rm && imageblock == base.imageblock && memory == base.memory &&
+               textures == base.textures && samplers == base.samplers;
+    }
+
+    uint64_t hashWith(const std::array<uint32_t, 3> &t, uint8_t rm) const
+    {
+        uint64_t h = 0xcbf29ce484222325ull;
+        const auto mix = [&](uint64_t v) {
+            h ^= v;
+            h *= 0x100000001b3ull;
+        };
+        mix(uint64_t(t[0]) | uint64_t(t[1]) << 32);
+        mix(uint64_t(t[2]) | uint64_t(rm) << 32);
+        mix(uint64_t(imageblock[0]) | uint64_t(imageblock[1]) << 32);
+        mix(memory.size());
+        for (const auto &[slot, bytes] : memory)
+            mix(uint64_t(slot) | uint64_t(bytes) << 32);
+        mix(textures.size());
+        for (const BoundTexture &x : textures) {
+            mix(uint64_t(x.slot) | uint64_t(x.textureType) << 32);
+            mix(x.pixelFormat);
+            mix(x.levels ^ (x.arrayLength << 16));
+            mix(uint64_t(x.swizzle[0]) | uint64_t(x.swizzle[1]) << 8 | uint64_t(x.swizzle[2]) << 16 |
+                uint64_t(x.swizzle[3]) << 24 | uint64_t(x.planes ? 1u : 0u) << 32 | uint64_t(x.addressMap) << 40);
+        }
+        mix(samplers.size());
+        for (const BoundSampler &s : samplers) {
+            mix(uint64_t(s.slot) | uint64_t(s.minFilter) << 16 | uint64_t(s.magFilter) << 24 |
+                uint64_t(s.mipFilter) << 32);
+            mix(uint64_t(s.sAddress) | uint64_t(s.tAddress) << 8 | uint64_t(s.rAddress) << 16 |
+                uint64_t(s.maxAnisotropy) << 24 | uint64_t(s.compare) << 40 | uint64_t(s.border) << 48);
+            mix(uint64_t(computeLodBits(s.lodMin)) | uint64_t(computeLodBits(s.lodMax)) << 32);
+            mix(uint64_t(s.normalized ? 1u : 0u) | uint64_t(s.lodAverage ? 2u : 0u));
+        }
+        return h;
+    }
+
+    uint64_t hash() const
+    {
+        return hashWith(threads, regionMode);
     }
 
     bool bindTexture(uint32_t slot, const BoundTexture *value)
@@ -123,10 +196,10 @@ private:
         if (at != values.end() && at->slot == slot) {
             if (!value)
                 values.erase(at);
-            else if (*at < *value || *value < *at)
-                *at = *value;
-            else
+            else if (*at == *value)
                 return false;
+            else
+                *at = *value;
         } else {
             if (!value)
                 return false;
@@ -273,43 +346,6 @@ private:
     std::atomic_flag claimed_ = ATOMIC_FLAG_INIT;
 };
 
-template <typename T> class ComputeKernelCache {
-public:
-    using Job = ComputeKernelJob<T>;
-
-    template <typename Start> std::shared_ptr<Job> request(const ComputeSpecialization &key, Start &&start)
-    {
-        std::shared_ptr<Job> job;
-        {
-            std::lock_guard<gm20b::UnfairMutex> hold(lock_);
-            const auto at = entries_.find(key);
-            if (at != entries_.end() && !at->second->retryable())
-                return at->second;
-            job = std::make_shared<Job>();
-            entries_[key] = job;
-        }
-
-        struct Launch {
-            std::shared_ptr<Job> job;
-            bool started = false;
-
-            ~Launch()
-            {
-                if (!started)
-                    job->publish({nullptr, true});
-            }
-        } launch{job};
-
-        start(job);
-        launch.started = true;
-        return job;
-    }
-
-private:
-    gm20b::UnfairMutex lock_;
-    std::map<ComputeSpecialization, std::shared_ptr<Job>> entries_;
-};
-
 template <typename T> class ComputeKernelSet {
 public:
     using Job = ComputeKernelJob<T>;
@@ -360,6 +396,122 @@ public:
                 return true;
         return false;
     }
+};
+
+template <typename T> class ComputeKernelCache {
+public:
+    using Job = ComputeKernelJob<T>;
+    using Set = ComputeKernelSet<T>;
+
+    template <typename Start> std::shared_ptr<Job> request(const ComputeSpecialization &key, Start &&start)
+    {
+        const uint64_t h = key.hash();
+        std::shared_ptr<Job> job;
+        {
+            std::lock_guard<gm20b::UnfairMutex> hold(lock_);
+            for (size_t i = 0; i < hashes_.size(); ++i) {
+                if (hashes_[i] == h && entries_[i].key == key) {
+                    if (!entries_[i].job->retryable())
+                        return entries_[i].job;
+                    job = std::make_shared<Job>();
+                    entries_[i].job = job;
+                    entries_[i].singleSet.reset();
+                    goto launch_job;
+                }
+            }
+            job = std::make_shared<Job>();
+            hashes_.push_back(h);
+            entries_.push_back({key, job, nullptr});
+        }
+
+    launch_job:
+
+        struct Launch {
+            std::shared_ptr<Job> job;
+            bool started = false;
+
+            ~Launch()
+            {
+                if (!started)
+                    job->publish({nullptr, true});
+            }
+        } launch{job};
+
+        start(job);
+        launch.started = true;
+        return job;
+    }
+
+    template <typename Start>
+    std::shared_ptr<Set> requestSingle(const ComputeSpecialization &base, const std::array<uint32_t, 3> &threads,
+                                       uint8_t regionMode, Start &&start)
+    {
+        const uint64_t h = base.hashWith(threads, regionMode);
+        std::shared_ptr<Job> job;
+        std::shared_ptr<Set> set;
+        ComputeSpecialization key;
+        {
+            std::lock_guard<gm20b::UnfairMutex> hold(lock_);
+            for (size_t i = 0; i < hashes_.size(); ++i) {
+                if (hashes_[i] == h && entries_[i].key.equalsWith(base, threads, regionMode)) {
+                    if (!entries_[i].job->retryable()) {
+                        if (!entries_[i].singleSet) {
+                            auto made = std::make_shared<Set>();
+                            made->count = 1;
+                            made->jobs[0] = entries_[i].job;
+                            entries_[i].singleSet = std::move(made);
+                        }
+                        return entries_[i].singleSet;
+                    }
+                    key = entries_[i].key;
+                    job = std::make_shared<Job>();
+                    set = std::make_shared<Set>();
+                    set->count = 1;
+                    set->jobs[0] = job;
+                    entries_[i].job = job;
+                    entries_[i].singleSet = set;
+                    goto launch_single;
+                }
+            }
+            key = base;
+            key.threads = threads;
+            key.regionMode = regionMode;
+            job = std::make_shared<Job>();
+            set = std::make_shared<Set>();
+            set->count = 1;
+            set->jobs[0] = job;
+            hashes_.push_back(h);
+            entries_.push_back({key, job, set});
+        }
+
+    launch_single:
+
+        struct Launch {
+            std::shared_ptr<Job> job;
+            bool started = false;
+
+            ~Launch()
+            {
+                if (!started)
+                    job->publish({nullptr, true});
+            }
+        } launch{job};
+
+        start(key, job);
+        launch.started = true;
+        return set;
+    }
+
+private:
+    struct Entry {
+        ComputeSpecialization key;
+        std::shared_ptr<Job> job;
+        std::shared_ptr<Set> singleSet;
+    };
+
+    gm20b::UnfairMutex lock_;
+    std::vector<uint64_t> hashes_;
+    std::vector<Entry> entries_;
 };
 
 }  // namespace gm20b

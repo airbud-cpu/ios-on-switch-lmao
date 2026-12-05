@@ -751,3 +751,59 @@ TEST(GM20BComputeLookup, LateRunOwnerWakesWaitObserverForOwnedWait)
     EXPECT_TRUE(ownedWaitReturnedTrue.load(std::memory_order_acquire));
     EXPECT_EQ(job->value(), &value);
 }
+
+TEST(GM20BComputeLookup, RequestSingleReusesSetAndReplacesRetryableEntries)
+{
+    gm20b::ComputeKernelCache<int> cache;
+    gm20b::ComputeSpecialization base;
+    auto t = texture(1);
+    base.bindTexture(1, &t);
+    int a = 1, b = 2, c = 3;
+    unsigned launches = 0;
+
+    auto first = cache.requestSingle(base, {16, 16, 1}, gm20b::kComputeRegionNone,
+                                     [&](const gm20b::ComputeSpecialization &spec, auto job) {
+                                         ++launches;
+                                         EXPECT_EQ(spec.threads, (std::array<uint32_t, 3>{16, 16, 1}));
+                                         EXPECT_EQ(spec.regionMode, gm20b::kComputeRegionNone);
+                                         job->publish({&a, false});
+                                     });
+    ASSERT_NE(first, nullptr);
+    EXPECT_EQ(first->count, 1u);
+    EXPECT_EQ(first->jobs[0]->value(), &a);
+    EXPECT_EQ(launches, 1u);
+
+    auto hit = cache.requestSingle(base, {16, 16, 1}, gm20b::kComputeRegionNone,
+                                   [&](const gm20b::ComputeSpecialization &, auto) {
+                                       ++launches;
+                                   });
+    EXPECT_EQ(hit, first);
+    EXPECT_EQ(launches, 1u);
+
+    auto masked = cache.requestSingle(base, {16, 16, 1}, gm20b::kComputeRegionMasked,
+                                      [&](const gm20b::ComputeSpecialization &spec, auto job) {
+                                          ++launches;
+                                          EXPECT_EQ(spec.regionMode, gm20b::kComputeRegionMasked);
+                                          job->publish({&b, false});
+                                      });
+    EXPECT_NE(masked, first);
+    EXPECT_EQ(masked->jobs[0]->value(), &b);
+    EXPECT_EQ(launches, 2u);
+
+    auto failed = cache.requestSingle(base, {8, 8, 1}, gm20b::kComputeRegionNone,
+                                      [&](const gm20b::ComputeSpecialization &, auto job) {
+                                          ++launches;
+                                          job->publish({nullptr, true});
+                                      });
+    EXPECT_TRUE(failed->retryable());
+    EXPECT_EQ(launches, 3u);
+
+    auto retried = cache.requestSingle(base, {8, 8, 1}, gm20b::kComputeRegionNone,
+                                       [&](const gm20b::ComputeSpecialization &, auto job) {
+                                           ++launches;
+                                           job->publish({&c, false});
+                                       });
+    EXPECT_NE(retried, failed);
+    EXPECT_EQ(retried->jobs[0]->value(), &c);
+    EXPECT_EQ(launches, 4u);
+}

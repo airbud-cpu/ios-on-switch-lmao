@@ -354,13 +354,33 @@ static void resetRenderEncoder(__unsafe_unretained SwitchMetalRenderEncoder *e)
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)type
 {
     _directIneligible = true;
-    SwitchMetalComputeEncoder *e =
-        (__bridge_transfer SwitchMetalComputeEncoder *)gm20bPoolNew([SwitchMetalComputeEncoder class]);
+    __unsafe_unretained SwitchMetalComputeEncoder *recycled = !_commandLog ? _recycledComputeEncoder : nil;
+    SwitchMetalComputeEncoder *e = nil;
+    if (recycled && recycled->_ended && !recycled->_label && !recycled->_traceId && recycled->_counterPending.empty()) {
+        if (!gRetainCountIMP) {
+            gRetainCountSel = sel_registerName("retainCount");
+            gRetainCountIMP = (NSUInteger (*)(id, SEL))class_getMethodImplementation([NSObject class], gRetainCountSel);
+        }
+        if (gRetainCountIMP(recycled, gRetainCountSel) == 1) {
+            gm20bResetComputeEncoder(recycled);
+            e = recycled;
+        }
+    }
+    if (!e) {
+        e = (__bridge_transfer SwitchMetalComputeEncoder *)gm20bPoolNew([SwitchMetalComputeEncoder class]);
+        if (!_commandLog)
+            _recycledComputeEncoder = e;
+    }
     e->_type = type;
     beginEncoder(self, e);
-    Cmd m = cmd(OpCompute);
-    m.a = uint32_t(type);
-    [self record:m];
+    if (__builtin_expect(!_commandLog, 1)) {
+        _predicates.computeEncoder(type);
+        _plan.recordComputeBegin(uint32_t(type));
+    } else {
+        Cmd m = cmd(OpCompute);
+        m.a = uint32_t(type);
+        [self record:m];
+    }
     return (id<MTLComputeCommandEncoder>)e;
 }
 

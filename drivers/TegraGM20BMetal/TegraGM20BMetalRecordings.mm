@@ -310,6 +310,7 @@ void gm20bRecordingDone(SwitchMetalCommandBuffer *b)
         return;
     b->_recordingReturned = true;
     b->_recycledRenderEncoder = nil;
+    b->_recycledComputeEncoder = nil;
     constexpr size_t kMaxKeptStampSlots = 2048;
     b->_plan.trimStampStorage(kMaxKeptStampSlots);
     if (b->_ownerStamps.capacity() > kMaxKeptStampSlots) {

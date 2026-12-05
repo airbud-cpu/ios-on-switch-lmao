@@ -718,7 +718,7 @@ void queuePriorityRemove(SwitchMetalQueue *queue);
 // TegraGM20BMetalSubmit.mm
 void commitBuffer(SwitchMetalCommandBuffer *cb);
 void submitLoop();
-bool admitComputeDispatch(SwitchMetalCommandBuffer *cb, size_t at,
+bool admitComputeDispatch(__unsafe_unretained SwitchMetalCommandBuffer *cb, size_t at,
                           const gm20b::ComputeKernelSet<gm20b::ComputeState> *kernels, const char **why);
 // 1 ready, 0 still being made, -1 refused (`why`), -2 failed to compile
 int computeReadiness(SwitchMetalCommandBuffer *cb, const SwitchMetalSegment &range, const char **why,

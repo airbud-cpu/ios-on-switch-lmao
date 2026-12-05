@@ -152,20 +152,48 @@ uint32_t SwitchMetalCommandPlan::captureRender(bool bindingUses)
     return currentRender_;
 }
 
-uint32_t SwitchMetalCommandPlan::captureKernel()
+uint32_t SwitchMetalCommandPlan::captureKernel(bool bindingUses)
 {
-    if (savedKernel_ == kernelGeneration_)
+    if (savedKernel_ == kernelGeneration_) {
+        if (!bindingUses || savedKernelUses_)
+            return currentKernel_;
+        if (savedResources_[1] != resourceRevision_[1]) {
+            mergeUses_.clear();
+            appendBindings(mergeUses_, buffers[2].current(), kernelTextures.current(),
+                           gm20b::ResourceUse::Read | gm20b::ResourceUse::Write);
+            resourceUses_[1] = saveUses(mergeUses_);
+            savedResources_[1] = resourceRevision_[1];
+        }
+        kernelStates.own(currentKernel_).uses = resourceUses_[1];
+        currentKernelRef_.uses = resourceUses_[1];
+        savedKernelUses_ = true;
         return currentKernel_;
-    if (savedResources_[1] != resourceRevision_[1]) {
+    }
+    gm20b::KernelStateRef &state = currentKernelRef_;
+    state.epoch = stateEpoch_;
+    state.resourceRevision = resourceRevision_[1];
+    if (const uint8_t dirty = kernelDirty_) {
+        if (dirty & uint8_t(kTabBuf2 >> 7))
+            state.buffers = buffers[2].capture();
+        if (dirty & uint8_t(kTabKTex >> 7))
+            state.textures = kernelTextures.capture();
+        if (dirty & uint8_t(kTabSamp2 >> 7))
+            state.samplers = samplers[2].capture();
+        if (dirty & uint8_t(kTabKernel >> 7))
+            state.state = kernel.capture();
+        kernelDirty_ = 0;
+    }
+    if (bindingUses && savedResources_[1] != resourceRevision_[1]) {
         mergeUses_.clear();
         appendBindings(mergeUses_, buffers[2].current(), kernelTextures.current(),
                        gm20b::ResourceUse::Read | gm20b::ResourceUse::Write);
         resourceUses_[1] = saveUses(mergeUses_);
         savedResources_[1] = resourceRevision_[1];
     }
-    currentKernel_ = append(kernelStates, {buffers[2].capture(), kernelTextures.capture(), samplers[2].capture(),
-                                           kernel.capture(), resourceUses_[1], stateEpoch_, resourceRevision_[1]});
+    state.uses = bindingUses ? resourceUses_[1] : 0;
+    currentKernel_ = append(kernelStates, state);
     savedKernel_ = kernelGeneration_;
+    savedKernelUses_ = bindingUses;
     return currentKernel_;
 }
 
@@ -294,7 +322,7 @@ bool SwitchMetalCommandPlan::record(const Cmd &c, const uint64_t *extra, size_t 
     }
     case OpDispatch: {
         SwitchMetalPlanDispatch dispatch;
-        dispatch.state = captureKernel();
+        dispatch.state = captureKernel(!resolvesUses);
         dispatch.surfaceSlots = c.a;
         dispatch.kernel = c.obj2;
         dispatch.pending = c.obj;
@@ -573,6 +601,64 @@ void SwitchMetalCommandPlan::recordDrawIndexed(uint8_t primitive, uint32_t count
     operations_.push_back(operation);
 }
 
+void SwitchMetalCommandPlan::recordComputeBegin(uint32_t dispatchType)
+{
+    if (encoder_ != OpEnd && recordingError_ == SwitchMetalPlanError::None)
+        recordingError_ = SwitchMetalPlanError::NestedEncoder;
+    encoder_ = OpCompute;
+    encoderBegin_ = size();
+    ++stateEpoch_;
+    ++eligibilityGeneration_;
+    ++resourceRevision_[0];
+    ++resourceRevision_[1];
+    resetEncoderTables();
+    currentScissor_ = {};
+    currentScissorMode_ = 0;
+    ++renderGeneration_;
+    ++kernelGeneration_;
+    const uint32_t payload = static_cast<uint32_t>(begins_.size());
+    encoderBeginPayload_ = payload;
+    SwitchMetalPlanBegin *begin = begins_.emplaceUninit();
+    *begin = SwitchMetalPlanBegin{nullptr, 0, dispatchType};
+    begin->rasterBegin = uint32_t(rasterGroups_.size());
+    lastRasterGroup_ = gm20b::kNoSnapshot;
+    operations_.push_back({OpCompute, payload, 0});
+}
+
+void SwitchMetalCommandPlan::recordDispatch(const std::array<uint64_t, 3> &grid, const std::array<uint64_t, 3> &groups,
+                                            const std::array<uint32_t, 3> &threads,
+                                            const std::array<uint32_t, 6> &stageIn, void *arguments,
+                                            uint64_t argumentsOffset, void *stageInBuffer, uint64_t stageInOffset,
+                                            bool perThread, bool maskEdge, const gm20b::ComputeDispatch &regions,
+                                            void *pending, const void *kernel)
+{
+    const uint32_t stateIndex = captureKernel(kernel == nullptr);
+    const uint32_t payload = static_cast<uint32_t>(dispatches_.size());
+    SwitchMetalPlanDispatch *d = dispatches_.emplaceUninit();
+    d->state = stateIndex;
+    d->surfaceSlots = 0;
+    d->kernel = kernel;
+    d->pending = pending;
+    d->encoderBegin = encoderBegin_;
+    d->grid = grid;
+    d->groups = groups;
+    d->threads = threads;
+    d->stageIn = stageIn;
+    d->arguments = arguments;
+    d->stageInBuffer = stageInBuffer;
+    d->argumentsOffset = argumentsOffset;
+    d->stageInOffset = stageInOffset;
+    d->perThread = perThread;
+    d->maskEdge = maskEdge;
+    d->regions = regions;
+    operations_.push_back({OpDispatch, payload, kernel ? 0u : kernelStates.own(stateIndex).uses});
+    if (__builtin_expect(arguments != nullptr || stageInBuffer != nullptr, 0)) {
+        const gm20b::ResourceUse extraUses[2] = {{arguments, gm20b::ResourceUse::Read},
+                                                 {stageInBuffer, gm20b::ResourceUse::Read}};
+        addUses(size() - 1, extraUses, 2u);
+    }
+}
+
 void SwitchMetalCommandPlan::applyRenderUses(uint32_t state, uint32_t span)
 {
     auto &ref = renderStates.own(state);
@@ -694,7 +780,7 @@ size_t SwitchMetalCommandPlan::storageBytes() const
            controls_.capacity() * sizeof(SwitchMetalPlanControl) + begins_.capacity() * sizeof(SwitchMetalPlanBegin) +
            events_.capacity() * sizeof(SwitchMetalPlanEvent) + uses_.capacity() * sizeof(gm20b::ResourceUse) +
            useSpans_.capacity() * sizeof(UseSpan) + rasterGroups_.capacity() * sizeof(SwitchMetalPlanRasterGroup) +
-           rangeStorageBytes() + kernelUseSpans_.storageBytes() +
+           rangeStorageBytes() +
            (mergeUses_.capacity() + buildUses_.capacity() + recordUses_.capacity()) * sizeof(gm20b::ResourceUse);
 }
 
@@ -730,10 +816,14 @@ void SwitchMetalCommandPlan::clear()
     savedResources_[0] = savedResources_[1] = UINT64_MAX;
     resourceUses_[0] = resourceUses_[1] = 0;
     forgetRecentRenderUses();
+    forgetRecentKernelUses();
     currentRender_ = currentKernel_ = gm20b::kNoSnapshot;
     currentRenderRef_ = {};
+    currentKernelRef_ = {};
     touchedTables_ = 0;
     renderDirty_ = kRenderAllDirty;
+    kernelDirty_ = kKernelAllDirty;
+    savedKernelUses_ = false;
     currentScissor_ = {};
     currentScissorMode_ = 0;
     encoder_ = OpEnd;
@@ -751,7 +841,8 @@ void SwitchMetalCommandPlan::clear()
     nextEncoderUseEpoch();
     recentDrawUses_.fill({});
     recentDrawUseAt_ = 0;
-    kernelUseSpans_.clear();
+    admittedKernels_.fill({});
+    admittedKernelAt_ = 0;
 }
 
 void SwitchMetalCommandPlan::swapClean(SwitchMetalCommandPlan &other) noexcept
@@ -787,7 +878,6 @@ void SwitchMetalCommandPlan::swapClean(SwitchMetalCommandPlan &other) noexcept
     mergedVariants_.swap(other.mergedVariants_);
     mergedComputes_.swap(other.mergedComputes_);
     usePositions_.swap(other.usePositions_);
-    kernelUseSpans_.swap(other.kernelUseSpans_);
     mergeUses_.swap(other.mergeUses_);
     buildUses_.swap(other.buildUses_);
     recordUses_.swap(other.recordUses_);
@@ -810,4 +900,11 @@ void SwitchMetalCommandPlan::forgetRecentRenderUses()
     recentRenderKeys_.fill({UINT64_MAX, 0});
     recentRenderUses_.fill(0);
     recentRenderAt_ = 0;
+}
+
+void SwitchMetalCommandPlan::forgetRecentKernelUses()
+{
+    recentKernelKeys_.fill({UINT64_MAX, 0});
+    recentKernelUses_.fill(0);
+    recentKernelAt_ = 0;
 }

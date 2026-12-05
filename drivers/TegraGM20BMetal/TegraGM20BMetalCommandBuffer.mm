@@ -115,6 +115,7 @@ static void commandBufferDropped(void *object)
         e->_cb = nil;
     b->_active = nil;
     b->_recycledRenderEncoder = nil;
+    b->_recycledComputeEncoder = nil;
     if (b->_uncommittedCounted.exchange(false, std::memory_order_acq_rel))
         gRM->uncommittedCBs.fetch_sub(1, std::memory_order_acq_rel);
     if (b->_queuedCounted.exchange(false, std::memory_order_acq_rel) && b->_queue)
@@ -446,7 +447,8 @@ void gm20bEndEncoder(__unsafe_unretained SwitchMetalCommandBuffer *cb)
         _predicates.otherWork();
     const bool draws = isPlanDraw(cmd.op), captures = draws && _plan.capturesRender();
     const gm20b::Pipeline *native = captures ? recordedPipeline(_plan.raster.current()) : nullptr;
-    if (_plan.record(cmd, _extra.ownData(), _extra.size(), native && native->rec)) {
+    if (_plan.record(cmd, _extra.ownData(), _extra.size(),
+                     (native && native->rec) || (cmd.op == OpDispatch && cmd.obj2))) {
         std::vector<gm20b::ResourceUse> &uses = _plan.recordUses();
         if (draws) {
             resolveDrawUses(self, native, captures);
@@ -805,6 +807,7 @@ static void presentDrawableWithKind(SwitchMetalCommandBuffer *cb, id<MTLDrawable
     if (_active)
         [(SwitchMetalEncoder *)_active endEncoding];
     _recycledRenderEncoder = nil;
+    _recycledComputeEncoder = nil;
     gm20bSnapshotResidencySets(self);
     [(SwitchMetalDevice *)_device gm20bCommit:self];
 #if SWITCH_FRAME_TIMELINE

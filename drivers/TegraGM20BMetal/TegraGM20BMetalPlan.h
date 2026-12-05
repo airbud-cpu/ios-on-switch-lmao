@@ -180,11 +180,15 @@ class SwitchMetalCommandPlan {
     };
 
     static constexpr uint8_t kRenderAllDirty = 0x7Fu;
+    static constexpr uint8_t kKernelAllDirty = 0x0Fu;
 
     uint32_t currentRender_ = gm20b::kNoSnapshot, currentKernel_ = gm20b::kNoSnapshot;
     gm20b::RenderStateRef currentRenderRef_{};
+    gm20b::KernelStateRef currentKernelRef_{};
     uint16_t touchedTables_ = 0;
     uint8_t renderDirty_ = kRenderAllDirty;
+    uint8_t kernelDirty_ = kKernelAllDirty;
+    bool savedKernelUses_ = false;
     std::array<uint16_t, 4> currentScissor_{};
     uint8_t currentScissorMode_ = 0;
     Op encoder_ = OpEnd;
@@ -275,7 +279,22 @@ class SwitchMetalCommandPlan {
     std::array<DrawUseKey, kRecentDrawUses> recentDrawUses_{};
     uint32_t recentDrawUseAt_ = 0;
     using ResourceKey = std::pair<uint64_t, uintptr_t>;
-    gm20b::StampMap<ResourceKey, uint32_t, gm20b::WordsHash> kernelUseSpans_;
+    static constexpr uint32_t kRecentKernelUses = 4;
+    std::array<ResourceKey, kRecentKernelUses> recentKernelKeys_{
+        {{UINT64_MAX, 0}, {UINT64_MAX, 0}, {UINT64_MAX, 0}, {UINT64_MAX, 0}}};
+    std::array<uint32_t, kRecentKernelUses> recentKernelUses_{};
+    uint32_t recentKernelAt_ = 0;
+
+    struct AdmittedKernel {
+        const void *kernels = nullptr;
+        uint32_t textures = gm20b::kNoSnapshot;
+        uint32_t samplers = gm20b::kNoSnapshot;
+        uint32_t shadowSlots = 0;
+    };
+
+    static constexpr uint32_t kRecentAdmittedKernels = 4;
+    std::array<AdmittedKernel, kRecentAdmittedKernels> admittedKernels_{};
+    uint32_t admittedKernelAt_ = 0;
     // the use lists merged or built before saveUses takes them, and the recording's own (recordUses), kept from one
     // command buffer to the next
     std::vector<gm20b::ResourceUse> mergeUses_, buildUses_, recordUses_;
@@ -289,7 +308,8 @@ class SwitchMetalCommandPlan {
     uint32_t drawUses(uint32_t base, void *indices, void *arguments);
     uint32_t captureRender(bool bindingUses = true);
     void forgetRecentRenderUses();
-    uint32_t captureKernel();
+    void forgetRecentKernelUses();
+    uint32_t captureKernel(bool bindingUses = true);
     uint32_t saveUses(const gm20b::ResourceUse *uses, size_t count);
     uint32_t saveUses(const std::vector<gm20b::ResourceUse> &uses);
     void applyRenderUses(uint32_t state, uint32_t span);
@@ -339,6 +359,7 @@ class SwitchMetalCommandPlan {
         if (touched & kTabKernel)
             kernel.resetCurrent();
         renderDirty_ |= uint8_t(touched & kRenderAllDirty);
+        kernelDirty_ |= uint8_t((touched >> 7) & kKernelAllDirty);
         touchedTables_ = 0;
     }
 
@@ -366,6 +387,11 @@ public:
                     bool resolvesUses, bool emptyUses = false);
     void recordDrawIndexed(uint8_t primitive, uint32_t count, uint8_t indexType, void *indices, uint64_t indexOffset,
                            uint32_t instances, int32_t baseVertex, uint32_t baseInstance, bool resolvesUses);
+    void recordComputeBegin(uint32_t dispatchType);
+    void recordDispatch(const std::array<uint64_t, 3> &grid, const std::array<uint64_t, 3> &groups,
+                        const std::array<uint32_t, 3> &threads, const std::array<uint32_t, 6> &stageIn, void *arguments,
+                        uint64_t argumentsOffset, void *stageInBuffer, uint64_t stageInOffset, bool perThread,
+                        bool maskEdge, const gm20b::ComputeDispatch &regions, void *pending, const void *kernel);
 
     // A binding or raster command (record's setters, one that takes no operation), as record takes it
     void bind(const Cmd &c, const uint64_t *extra)
@@ -617,19 +643,106 @@ public:
         }
     }
 
+    void bindKernelState(void *state)
+    {
+        if (kernel.update([&](gm20b::KernelState &s) {
+                if (s.pipelineSet && s.pipeline == state)
+                    return false;
+                s.pipelineSet = true;
+                s.pipeline = state;
+                return true;
+            })) {
+            touchedTables_ |= kTabKernel;
+            kernelDirty_ |= uint8_t(kTabKernel >> 7);
+            ++kernelGeneration_;
+        }
+    }
+
+    void bindKernelBuffer(uint32_t slot, void *object, uint64_t offset)
+    {
+        if (slot >= 31)
+            return;
+        bool resourcesChanged = false;
+        const bool changed = buffers[2].update(slot, [&](auto &bindings) {
+            gm20b::BufferBinding value;
+            value.source = gm20b::BufferBinding::Source::Buffer;
+            value.object = object;
+            value.offset = offset;
+            value.length = 0;
+            value.stride = gm20b::kStaticStride;
+            void *prev =
+                bindings[slot].source == gm20b::BufferBinding::Source::Buffer ? bindings[slot].object : nullptr;
+            resourcesChanged = prev != object;
+            return gm20b::assignState(bindings[slot], value);
+        });
+        if (changed) {
+            touchedTables_ |= kTabBuf2;
+            kernelDirty_ |= uint8_t(kTabBuf2 >> 7);
+            if (resourcesChanged)
+                ++resourceRevision_[1];
+            ++kernelGeneration_;
+        }
+    }
+
+    void bindKernelTexture(uint32_t slot, void *object)
+    {
+        if (kernelTextures.bind(slot, object)) {
+            touchedTables_ |= kTabKTex;
+            kernelDirty_ |= uint8_t(kTabKTex >> 7);
+            ++resourceRevision_[1];
+            ++kernelGeneration_;
+        }
+    }
+
+    void bindKernelSampler(uint32_t slot, void *object)
+    {
+        if (samplers[2].bind(slot, object)) {
+            touchedTables_ |= kTabSamp2;
+            kernelDirty_ |= uint8_t(kTabSamp2 >> 7);
+            ++resourceRevision_[1];
+            ++kernelGeneration_;
+        }
+    }
+
+    bool lookupAdmittedKernel(const void *kernels, uint32_t textures, uint32_t samplers, uint32_t &shadowSlots) const
+    {
+        for (uint32_t i = 0, at = admittedKernelAt_; i < kRecentAdmittedKernels;
+             ++i, at = (at + kRecentAdmittedKernels - 1) % kRecentAdmittedKernels) {
+            const AdmittedKernel &e = admittedKernels_[at];
+            if (e.kernels == kernels && e.textures == textures && e.samplers == samplers) {
+                shadowSlots = e.shadowSlots;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void rememberAdmittedKernel(const void *kernels, uint32_t textures, uint32_t samplers, uint32_t shadowSlots)
+    {
+        admittedKernelAt_ = (admittedKernelAt_ + 1) % kRecentAdmittedKernels;
+        admittedKernels_[admittedKernelAt_] = {kernels, textures, samplers, shadowSlots};
+    }
+
     // `build` fills the list it is handed with the dispatch's uses, where the kernel and resource revision are new
     template <typename Build> void setKernelUses(size_t at, const void *nativeKernel, Build build)
     {
         auto &operation = operations_.own(at);
         const auto &state = kernelStates.own(dispatches_.own(operation.payload).state);
-        const auto key = std::make_pair(state.resourceRevision, reinterpret_cast<uintptr_t>(nativeKernel));
-        auto [found, inserted] = kernelUseSpans_.insert(key, 0);
-        if (inserted) {
-            buildUses_.clear();
-            build(buildUses_);
-            *found = saveUses(buildUses_);
+        const ResourceKey key{state.resourceRevision, reinterpret_cast<uintptr_t>(nativeKernel)};
+        for (uint32_t i = 0, slot = recentKernelAt_; i < kRecentKernelUses;
+             ++i, slot = (slot + kRecentKernelUses - 1) % kRecentKernelUses) {
+            if (recentKernelKeys_[slot] == key) {
+                operation.uses = recentKernelUses_[slot];
+                return;
+            }
         }
-        operation.uses = *found;
+        buildUses_.clear();
+        build(buildUses_);
+        const uint32_t span = saveUses(buildUses_);
+        recentKernelAt_ = (recentKernelAt_ + 1) % kRecentKernelUses;
+        recentKernelKeys_[recentKernelAt_] = key;
+        recentKernelUses_[recentKernelAt_] = span;
+        operation.uses = span;
     }
 
     // O(1) encoder-scoped draw use stamping: skips resources already recorded in this render encoder with superset
@@ -893,9 +1006,14 @@ public:
         return dispatches_[operations_[at].payload];
     }
 
+    const SwitchMetalPlanDispatch &ownDispatch(size_t at) const
+    {
+        return dispatches_.own(operations_.own(at).payload);
+    }
+
     void resolveDispatch(size_t at, const void *kernel, uint32_t surfaceSlots)
     {
-        auto &dispatch = dispatches_[operations_[at].payload];
+        auto &dispatch = dispatches_.own(operations_.own(at).payload);
         dispatch.kernel = kernel;
         dispatch.surfaceSlots = surfaceSlots;
         dispatch.pending = nullptr;
@@ -1004,6 +1122,30 @@ public:
         const UseSpan span = ownSpan(operations_.own(at).uses);
         for (uint32_t i = 0; i < span.count; ++i)
             visit(uses_.own(span.begin + i));
+    }
+
+    template <typename F> void forEachOperationUseSlot(size_t from, size_t to, F visit) const
+    {
+        if (const Range *found = findRange(from, to)) {
+            const UseSpan span = useSpan(found->uses);
+            for (uint32_t i = 0; i < span.count; ++i) {
+                const auto &use = uses_[span.begin + i];
+                visit(use.object, use.access, use.slot);
+            }
+            return;
+        }
+        const size_t limit = std::min(to, size());
+        for (size_t at = from; at < limit; ++at) {
+            const uint32_t idx = operations_[at].uses;
+            if (!idx)
+                continue;
+            const UseSpan span = useSpans_[idx];
+            for (uint32_t i = 0; i < span.count; ++i) {
+                const auto &use = uses_[span.begin + i];
+                if (use.object)
+                    visit(use.object, use.access, use.slot);
+            }
+        }
     }
 
     template <typename F> void forEachOperationUse(size_t from, size_t to, F visit) const

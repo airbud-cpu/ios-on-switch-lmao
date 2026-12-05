@@ -49,14 +49,14 @@ struct Budget {
 };
 
 constexpr Budget kBudget[kSteps] = {
-    {"set the compute state", 0.5, {715, 715, 715}},
-    {"set a kernel texture", 0.3, {2350, 2350, 2350}},
+    {"set the compute state", 0.5, {330, 330, 330}},
+    {"set a kernel texture", 0.3, {500, 500, 500}},
     {"set the imageblock size", 0.2, {55, 55, 55}},
-    {"set a kernel buffer", 0.3, {540, 540, 540}},
-    {"dispatch, its kernel looked up", 0.5, {9750, 9550, 9570}},
-    {"dispatch, the kernel before", 0.5, {4580, 4580, 4580}},
-    {"begin a compute encoder", 1, {1360, 1360, 1360}},
-    {"end a compute encoder", 1, {2450, 2400, 2400}},
+    {"set a kernel buffer", 0.3, {250, 250, 250}},
+    {"dispatch, its kernel looked up", 0.5, {3600, 3550, 3550}},
+    {"dispatch, the kernel before", 0.5, {1400, 1400, 1400}},
+    {"begin a compute encoder", 1, {1000, 1000, 1000}},
+    {"end a compute encoder", 1, {1600, 1580, 1580}},
     {"new heap pyramid", 2, {5200, 5100, 5100}},
     {"hand a heap pyramid back", 1, {740, 710, 710}},
 };

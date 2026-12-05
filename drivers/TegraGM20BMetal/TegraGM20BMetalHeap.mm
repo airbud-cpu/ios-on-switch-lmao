@@ -63,6 +63,7 @@ static inline bool heapTake(SwitchMetalHeap *h, uint64_t bytes)
 static inline void applyDirectSwizzle(SwitchMetalTexture *t, MTLTextureSwizzleChannels s)
 {
     t->_descriptor.swizzle = s;
+    t->_computeMetaReady.store(false, std::memory_order_relaxed);
     const uint8_t channels[4] = {uint8_t(s.red), uint8_t(s.green), uint8_t(s.blue), uint8_t(s.alpha)};
     if (t->_gm20bOk)
         gRM->raw->swizzle(t->_raw, channels);
@@ -309,6 +310,7 @@ struct HeapRecipe {
     gm20b::TextureAsk ask;
     gm20b::Device::PreparedHeapTexture prepared;
     MTLTextureDescriptor *descriptor = nil;  // immutable identity-swizzle copy, retained on hit
+    SwitchMetalComputeTexMeta computeMeta;
     uint64_t bytes = 0;
     uint64_t shapeHash = 0;
     uint32_t kind = 0;  // its compressed kind; 0: not a texture the heap makes compressed
@@ -384,6 +386,24 @@ const HeapRecipe &heapRecipe(const gm20b::shapes::TextureShape &shape, MTLTextur
             MTLTextureDescriptor *copy = [d copy];
             copy.swizzle = MTLTextureSwizzleChannelsDefault;
             r.descriptor = copy;
+            r.computeMeta.pixelFormat = shape.format;
+            r.computeMeta.plainKernelFormat = shape.format;
+            r.computeMeta.textureType = shape.type;
+            r.computeMeta.levels = shape.levels;
+            r.computeMeta.arrayLength = shape.array;
+            r.computeMeta.swizzle[0] = MTLTextureSwizzleRed;
+            r.computeMeta.swizzle[1] = MTLTextureSwizzleGreen;
+            r.computeMeta.swizzle[2] = MTLTextureSwizzleBlue;
+            r.computeMeta.swizzle[3] = MTLTextureSwizzleAlpha;
+            r.computeMeta.storable = gm20b::kernelMayStore(shape.usage);
+            if (const gm20b::FormatInfo *f = gm20b::formatInfo(r.prepared.format)) {
+                r.computeMeta.tic0 = f->tic0;
+                r.computeMeta.swizzledTic0 = f->tic0;
+                r.computeMeta.bpp = uint8_t(f->bpp);
+                r.computeMeta.blockCompressed = gm20b::blockCompressed(f);
+                r.computeMeta.srgb = f->srgb;
+                r.computeMeta.hasFormatInfo = true;
+            }
             r.bindSpecial = gm20b::rawSrgbVariantFormat(r.prepared.format) ? 2 : 1;
             uint64_t h = 0xcbf29ce484222325ull;
             const auto mix = [&](uint64_t v) {
@@ -720,6 +740,10 @@ bool gm20bRecycleHeapTexture(SwitchMetalTexture *t)
                         t->_heap = self;
                         t->_heapBytes = r.bytes;
                         t->_bindSpecial.store(r.bindSpecial, std::memory_order_relaxed);
+                        if (idSwiz) {
+                            t->_computeMeta = r.computeMeta;
+                            t->_computeMetaReady.store(true, std::memory_order_relaxed);
+                        }
                         if (shell.stampSlot) {
                             t->_stampSlot.store(shell.stampSlot, std::memory_order_release);
                             shell.stampSlot = 0;
@@ -727,9 +751,8 @@ bool gm20bRecycleHeapTexture(SwitchMetalTexture *t)
                         if (!shell.empty())
                             destroyRecycledShell(shell);
                         const gm20b::Texture::StorageRange storage = t->_raw.storageRange();
-                        gm20bHeapHold(
-                            self,
-                            {storage.bytes ? storage.va : t->_raw.va, storage.bytes ? storage.bytes : 1, false, false});
+                        gm20bHeapHold(self, {storage.bytes ? storage.va : t->_raw.va, storage.bytes ? storage.bytes : 1,
+                                             false, false});
                         if (!idSwiz)
                             applyDirectSwizzle(t, swiz);
                         return (id<MTLTexture>)t;
@@ -754,6 +777,10 @@ bool gm20bRecycleHeapTexture(SwitchMetalTexture *t)
                 t->_gm20bOk = true;
                 t->_heap = self;
                 t->_bindSpecial.store(r.bindSpecial, std::memory_order_relaxed);
+                if (idSwiz) {
+                    t->_computeMeta = r.computeMeta;
+                    t->_computeMetaReady.store(true, std::memory_order_relaxed);
+                }
                 if (shell.stampSlot) {
                     t->_stampSlot.store(shell.stampSlot, std::memory_order_release);
                     shell.stampSlot = 0;

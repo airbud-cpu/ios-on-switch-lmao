@@ -34,6 +34,7 @@
 #include "render_variant.h"
 #include "obtained.h"
 #include "pipeline_fields.h"
+#include "compute_key.h"
 
 namespace gm20b {
 template <typename T> class ComputeKernelJob;
@@ -41,8 +42,29 @@ template <typename T> class ComputeKernelSet;
 struct ComputeState;
 }
 
-@class SwitchMetalDevice, SwitchMetalCommandBuffer, SwitchMetalCounterSampleBuffer, SwitchMetalRenderEncoder;
+@class SwitchMetalDevice, SwitchMetalCommandBuffer, SwitchMetalCounterSampleBuffer, SwitchMetalRenderEncoder,
+    SwitchMetalComputeEncoder;
 struct SurfaceWriteCount;
+
+struct SwitchMetalComputeTexMeta {
+    uint64_t pixelFormat = 0;
+    uint64_t plainKernelFormat = 0;
+    uint64_t textureType = 0;
+    uint64_t levels = 0;
+    uint64_t arrayLength = 0;
+    uint32_t tic0 = 0;
+    uint32_t swizzledTic0 = 0;
+    uint8_t swizzle[4] = {};
+    uint8_t addressMap = 0;
+    uint8_t bpp = 0;
+    bool planes = false;
+    bool xrStandIn = false;
+    bool storable = false;
+    bool xrSrgbImage = false;
+    bool blockCompressed = false;
+    bool srgb = false;
+    bool hasFormatInfo = false;
+};
 
 // ---- the common base: the selectors this facade does not answer itself ----
 inline uint64_t gm20bNewIdentity()
@@ -314,6 +336,8 @@ enum class SwitchMetalShareable : uint8_t {
     uint64_t _movableBytes;
     __weak SwitchMetalTexture *_wanting;  // itself: the worker's look holds it only while it is not being deallocated
     os_unfair_lock _auxLock;
+    std::atomic<bool> _computeMetaReady;
+    SwitchMetalComputeTexMeta _computeMeta;
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
     std::atomic<bool> _freshUnwritten;  // a fresh texture no command wrote yet (TegraGM20BMetalFresh.mm traceFreshUses)
 #endif
@@ -353,6 +377,9 @@ struct SwitchMetalClampedSampler {
     std::array<SwitchMetalClampedSampler, 4> _clampedInline;
     uint8_t _clampedInlineCount;
     std::vector<SwitchMetalClampedSampler> _clampedOverflow;
+    std::atomic<bool> _computeMetaReady;
+    gm20b::BoundSampler _computeMeta;
+    bool _computeXrCodesFetched;
 }
 @end
 
@@ -749,6 +776,7 @@ private:
     bool _recordingReturned;
     SwitchMetalRenderSlots _renderSlots;
     SwitchMetalRenderEncoder *_recycledRenderEncoder;
+    SwitchMetalComputeEncoder *_recycledComputeEncoder;
     gm20b::GrowList<SwitchMetalPass> _passes;  // OpRender's (Cmd::x)
     uint32_t _recordedPass;                    // the OpRender the draws being recorded belong to
     // a sampler of an opaque border was bound: its headers for the range's textures before the encode
@@ -795,7 +823,7 @@ private:
     std::vector<size_t> _eventWaits;
     gm20b::EventDeadline::Time _eventStart;
     std::unordered_set<void *> _variantObserved;
-    std::map<void *, std::shared_ptr<gm20b::ComputeKernelSet<gm20b::ComputeState>>> _computeJobs;
+    std::vector<std::shared_ptr<gm20b::ComputeKernelSet<gm20b::ComputeState>>> _computeJobs;
     size_t _eventArmed;            // operation position + 1; only the current wait installs a listener
     size_t _boundArmed;            // the submit worker's: the wait (_eventArmed) whose bound the kernel holds
     std::atomic<bool> _inHolders;  // in gHolders or gEventWaits (debug builds): unhold() takes their lock only then
@@ -1055,6 +1083,8 @@ uint64_t nextTraceId();
 // it or the shader compiler's
 id gm20bComputeState(id device, MTLComputePipelineDescriptor *descriptor, MTLPipelineOption options,
                      MTLAutoreleasedComputePipelineReflection *reflection, NSError **error);
+// TegraGM20BMetalCompute.mm: resets a recycled compute encoder before its next open while retaining vector capacities
+void gm20bResetComputeEncoder(__unsafe_unretained SwitchMetalComputeEncoder *e);
 // A compute encoder's commands (the Op*Kernel* ones and OpDispatch), and their raw encode (encodeKernel): false where it
 // refuses one (*why)
 bool isKernelCommand(Op op);
@@ -1127,7 +1157,8 @@ static inline void setBinding(__unsafe_unretained SwitchMetalCommandBuffer *cb, 
     Cmd m = cmd(op, uint8_t(stage), uint16_t(index));
     m.obj = (__bridge void *)object;
     m.c = c;
-    if (op == OpBuffer || op == OpBufferOffset || op == OpTexture || op == OpSampler || op == OpDepthStencil)
+    if (op == OpBuffer || op == OpBufferOffset || op == OpTexture || op == OpSampler || op == OpDepthStencil ||
+        (op >= OpKernelState && op <= OpKernelMemory))
         [cb recordBinding:m];
     else
         [cb record:m];

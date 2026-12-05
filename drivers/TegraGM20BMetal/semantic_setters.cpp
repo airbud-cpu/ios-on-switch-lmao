@@ -44,6 +44,8 @@ bool SwitchMetalCommandPlan::setter(const Cmd &c, const uint64_t *extra)
                 touchedTables_ |= bit;
                 if (stage < 2)
                     renderDirty_ |= uint8_t(bit);
+                else
+                    kernelDirty_ |= uint8_t(bit >> 7);
             }
         }
         break;
@@ -63,6 +65,8 @@ bool SwitchMetalCommandPlan::setter(const Cmd &c, const uint64_t *extra)
                 touchedTables_ |= bit;
                 if (stage < 2)
                     renderDirty_ |= uint8_t(bit);
+                else
+                    kernelDirty_ |= uint8_t(bit >> 7);
             }
         }
         break;
@@ -83,6 +87,8 @@ bool SwitchMetalCommandPlan::setter(const Cmd &c, const uint64_t *extra)
                 touchedTables_ |= bit;
                 if (stage < 2)
                     renderDirty_ |= uint8_t(bit);
+                else
+                    kernelDirty_ |= uint8_t(bit >> 7);
             }
         }
         break;
@@ -97,6 +103,8 @@ bool SwitchMetalCommandPlan::setter(const Cmd &c, const uint64_t *extra)
             touchedTables_ |= bit;
             if (stage < 2)
                 renderDirty_ |= uint8_t(bit);
+            else
+                kernelDirty_ |= uint8_t(bit >> 7);
         }
         resourcesChanged = changed;
         break;
@@ -109,6 +117,8 @@ bool SwitchMetalCommandPlan::setter(const Cmd &c, const uint64_t *extra)
             touchedTables_ |= bit;
             if (stage < 2)
                 renderDirty_ |= uint8_t(bit);
+            else
+                kernelDirty_ |= uint8_t(bit >> 7);
         }
         resourcesChanged = changed;
         break;
@@ -120,8 +130,10 @@ bool SwitchMetalCommandPlan::setter(const Cmd &c, const uint64_t *extra)
             state.pipeline = c.obj;
             return true;
         });
-        if (changed)
+        if (changed) {
             touchedTables_ |= kTabKernel;
+            kernelDirty_ |= uint8_t(kTabKernel >> 7);
+        }
         break;
     case OpKernelMemory:
         if (c.index < 31) {
@@ -133,8 +145,10 @@ bool SwitchMetalCommandPlan::setter(const Cmd &c, const uint64_t *extra)
                 state.memory[c.index] = c.a;
                 return true;
             });
-            if (changed)
+            if (changed) {
                 touchedTables_ |= kTabKernel;
+                kernelDirty_ |= uint8_t(kTabKernel >> 7);
+            }
         }
         break;
     case OpScissor: {

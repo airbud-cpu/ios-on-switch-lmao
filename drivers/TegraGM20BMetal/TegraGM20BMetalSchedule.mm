@@ -325,8 +325,8 @@ static bool tryCommitDirect(SwitchMetalCommandBuffer *cb)
         cb->_queue->_queuedOnSubmit.load(std::memory_order_acquire) != 0 ||
         (cb->_before &&
          (!cb->_before->_submittedAll.load(std::memory_order_acquire) || !cb->_before->_scheduledTurn.ran())) ||
-        r.raw->role() == gm20b::Device::Role::RenderServer || !r.raw->canCommitDirect() ||
-        r.raw->purgedArenas() || r.raw->privateMoveDue())
+        r.raw->role() == gm20b::Device::Role::RenderServer || !r.raw->canCommitDirect() || r.raw->purgedArenas() ||
+        r.raw->privateMoveDue())
         return false;
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
     if (!cb->_probeOps.empty() || cb->_forceWholePrograms.load(std::memory_order_relaxed) ||
@@ -578,9 +578,10 @@ static void earlyWrittenSurfaces(SwitchMetalCommandBuffer *cb, std::vector<uint6
 {
     handles.clear();
     const SwitchMetalCommandPlan &plan = cb->_plan;
-    plan.forEachOperationUse(0, plan.size(), [&](void *object, uint8_t access) {
+    plan.forEachOperationUseSlot(0, plan.size(), [&](void *object, uint8_t access, uint32_t slot) {
         if (access & gm20b::ResourceUse::Write)
-            appendSurfaceHandles(object, plan.factsOf(object, gm20bStampSlot((__bridge id)object)), handles);
+            appendSurfaceHandles(object, plan.factsOf(object, slot ? slot : gm20bStampSlot((__bridge id)object)),
+                                 handles);
     });
 }
 
@@ -674,7 +675,7 @@ static bool scheduleAppEarly(SwitchMetalCommandBuffer *cb, bool atCommit)
     // a pipeline still being made keeps it: its waitUntilScheduled lends the compile its priority (CompileWait)
     if (cb->_pipelineVeto.load(std::memory_order_acquire) & VetoVariant)
         return false;
-    for (const auto &[set, kernels] : cb->_computeJobs)
+    for (const auto &kernels : cb->_computeJobs)
         if (kernels->state() != gm20b::ComputeKernelSet<gm20b::ComputeState>::State::Ready)
             return false;
     const bool ordered = atCommit || cb->_enqueueState.load(std::memory_order_acquire) == 1;
@@ -735,7 +736,7 @@ static bool tryEarlySchedule(GM20BState &r, SwitchMetalCommandBuffer *cb, bool q
     const bool variantPending = (cb->_pipelineVeto.load(std::memory_order_acquire) & VetoVariant) != 0;
     bool computePending = false;
     if (!allChecked)
-        for (const auto &[set, kernels] : cb->_computeJobs)
+        for (const auto &kernels : cb->_computeJobs)
             if (kernels->state() != gm20b::ComputeKernelSet<gm20b::ComputeState>::State::Ready) {
                 computePending = true;
                 break;
