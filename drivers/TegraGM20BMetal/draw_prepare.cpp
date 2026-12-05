@@ -243,7 +243,7 @@ __attribute__((always_inline)) inline bool RenderEncoder::writeSetEntry(Pipeline
         const Texture *t = boundTexture(e);
         if (__builtin_expect(t != nullptr && t->tic != 0 && !pl->xrSlots && !pl->writtenSlots && !entryArrayView(e) &&
                                  !entryRawUnorm(e) && !t->xrPlanes && !t->standIn && !t->sampled && !t->addressMap &&
-                                 !t->levelZero && !t->ycbcr && !t->planar,
+                                 !t->levelZero && !t->ycbcr && !t->planar && drawsBound(*t),
                              1)) {
             cb_->use(*t, false);
             if (__builtin_expect(t->storage.gpuVolatile, 0))

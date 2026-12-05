@@ -19,10 +19,12 @@ namespace gm20b {
 
 inline bool operator==(const BoundTexture &a, const BoundTexture &b)
 {
-    return a.slot == b.slot && a.pixelFormat == b.pixelFormat && a.textureType == b.textureType &&
-           a.levels == b.levels && a.arrayLength == b.arrayLength && a.swizzle[0] == b.swizzle[0] &&
-           a.swizzle[1] == b.swizzle[1] && a.swizzle[2] == b.swizzle[2] && a.swizzle[3] == b.swizzle[3] &&
-           a.planes == b.planes && a.addressMap == b.addressMap;
+    uint32_t swA, swB;
+    memcpy(&swA, a.swizzle, sizeof swA);
+    memcpy(&swB, b.swizzle, sizeof swB);
+    return a.slot == b.slot && a.pixelFormat == b.pixelFormat && a.levels == b.levels &&
+           a.textureType == b.textureType && a.arrayLength == b.arrayLength && swA == swB && a.planes == b.planes &&
+           a.addressMap == b.addressMap;
 }
 
 inline bool operator<(const BoundTexture &a, const BoundTexture &b)
@@ -96,41 +98,60 @@ struct ComputeSpecialization {
 
     bool equalsWith(const ComputeSpecialization &base, const std::array<uint32_t, 3> &t, uint8_t rm) const
     {
-        return threads == t && regionMode == rm && imageblock == base.imageblock && memory == base.memory &&
-               textures == base.textures && samplers == base.samplers;
+        return threads == t && regionMode == rm && imageblock == base.imageblock &&
+               textures.size() == base.textures.size() && samplers.size() == base.samplers.size() &&
+               memory.size() == base.memory.size() && textures == base.textures &&
+               (samplers.empty() || samplers == base.samplers) && (memory.empty() || memory == base.memory);
     }
 
-    uint64_t hashWith(const std::array<uint32_t, 3> &t, uint8_t rm) const
+    uint64_t baseHash() const
     {
         uint64_t h = 0xcbf29ce484222325ull;
         const auto mix = [&](uint64_t v) {
             h ^= v;
             h *= 0x100000001b3ull;
         };
-        mix(uint64_t(t[0]) | uint64_t(t[1]) << 32);
-        mix(uint64_t(t[2]) | uint64_t(rm) << 32);
         mix(uint64_t(imageblock[0]) | uint64_t(imageblock[1]) << 32);
         mix(memory.size());
-        for (const auto &[slot, bytes] : memory)
-            mix(uint64_t(slot) | uint64_t(bytes) << 32);
+        if (__builtin_expect(!memory.empty(), 0)) {
+            for (const auto &[slot, bytes] : memory)
+                mix(uint64_t(slot) | uint64_t(bytes) << 32);
+        }
         mix(textures.size());
         for (const BoundTexture &x : textures) {
+            uint32_t sw;
+            memcpy(&sw, x.swizzle, sizeof sw);
             mix(uint64_t(x.slot) | uint64_t(x.textureType) << 32);
             mix(x.pixelFormat);
             mix(x.levels ^ (x.arrayLength << 16));
-            mix(uint64_t(x.swizzle[0]) | uint64_t(x.swizzle[1]) << 8 | uint64_t(x.swizzle[2]) << 16 |
-                uint64_t(x.swizzle[3]) << 24 | uint64_t(x.planes ? 1u : 0u) << 32 | uint64_t(x.addressMap) << 40);
+            mix(uint64_t(sw) | uint64_t(x.planes ? 1u : 0u) << 32 | uint64_t(x.addressMap) << 40);
         }
         mix(samplers.size());
-        for (const BoundSampler &s : samplers) {
-            mix(uint64_t(s.slot) | uint64_t(s.minFilter) << 16 | uint64_t(s.magFilter) << 24 |
-                uint64_t(s.mipFilter) << 32);
-            mix(uint64_t(s.sAddress) | uint64_t(s.tAddress) << 8 | uint64_t(s.rAddress) << 16 |
-                uint64_t(s.maxAnisotropy) << 24 | uint64_t(s.compare) << 40 | uint64_t(s.border) << 48);
-            mix(uint64_t(computeLodBits(s.lodMin)) | uint64_t(computeLodBits(s.lodMax)) << 32);
-            mix(uint64_t(s.normalized ? 1u : 0u) | uint64_t(s.lodAverage ? 2u : 0u));
+        if (__builtin_expect(!samplers.empty(), 0)) {
+            for (const BoundSampler &s : samplers) {
+                mix(uint64_t(s.slot) | uint64_t(s.minFilter) << 16 | uint64_t(s.magFilter) << 24 |
+                    uint64_t(s.mipFilter) << 32);
+                mix(uint64_t(s.sAddress) | uint64_t(s.tAddress) << 8 | uint64_t(s.rAddress) << 16 |
+                    uint64_t(s.maxAnisotropy) << 24 | uint64_t(s.compare) << 40 | uint64_t(s.border) << 48);
+                mix(uint64_t(computeLodBits(s.lodMin)) | uint64_t(computeLodBits(s.lodMax)) << 32);
+                mix(uint64_t(s.normalized ? 1u : 0u) | uint64_t(s.lodAverage ? 2u : 0u));
+            }
         }
         return h;
+    }
+
+    static uint64_t combineHash(uint64_t base, const std::array<uint32_t, 3> &t, uint8_t rm)
+    {
+        uint64_t h = base ^ (uint64_t(t[0]) | uint64_t(t[1]) << 32);
+        h *= 0x100000001b3ull;
+        h ^= uint64_t(t[2]) | uint64_t(rm) << 32;
+        h *= 0x100000001b3ull;
+        return h;
+    }
+
+    uint64_t hashWith(const std::array<uint32_t, 3> &t, uint8_t rm) const
+    {
+        return combineHash(baseHash(), t, rm);
     }
 
     uint64_t hash() const
@@ -191,6 +212,23 @@ struct ComputeSpecialization {
 private:
     template <typename T> static bool bind(std::vector<T> &values, uint32_t slot, const T *value)
     {
+        const size_t n = values.size();
+        if (__builtin_expect(slot < n && values[slot].slot == slot, 1)) {
+            if (!value) {
+                values.erase(values.begin() + ptrdiff_t(slot));
+                return true;
+            }
+            if (values[slot] == *value)
+                return false;
+            values[slot] = *value;
+            return true;
+        }
+        if (__builtin_expect(n == 0 || slot > values.back().slot, 1)) {
+            if (!value)
+                return false;
+            values.push_back(*value);
+            return true;
+        }
         const auto at = std::lower_bound(values.begin(), values.end(), slot, [](const T &v, uint32_t i) {
             return v.slot < i;
         });
@@ -446,9 +484,10 @@ public:
     template <typename Start>
     std::shared_ptr<Set> requestSingle(const ComputeSpecialization &base, const std::array<uint32_t, 3> &threads,
                                        uint8_t regionMode, Start &&start,
-                                       const ComputeSpecialization **keyOut = nullptr)
+                                       const ComputeSpecialization **keyOut = nullptr,
+                                       uint64_t precomputedHash = 0, bool hasHash = false)
     {
-        const uint64_t h = base.hashWith(threads, regionMode);
+        const uint64_t h = hasHash ? precomputedHash : base.hashWith(threads, regionMode);
         std::shared_ptr<Job> job;
         std::shared_ptr<Set> set;
         const ComputeSpecialization *entryKey = nullptr;

@@ -75,6 +75,8 @@ void Device::shrinkIdleRings()
     };
     shrink(push_, sizes_.push, TegraGM20BSurfaceRead);
     shrink(upload_, sizes_.upload, TegraGM20BSurfaceWrite);
+    if (!cbOpen_)
+        cb_.scratch_.reset();
 }
 
 void Device::reapAtBegin()
@@ -141,7 +143,10 @@ CommandBuffer *Device::begin()
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
     rawOpened();
 #endif
+    cbOpen_ = true;
     CommandBuffer &cb = cb_;
+    if (__builtin_expect(!cb.scratch_, 0))
+        cb.scratch_ = std::make_unique<CommandBufferScratch>();
     cb.dev_ = this;
     cb.segments_.clear();
     cb.batchWork_ = {};
@@ -152,14 +157,14 @@ CommandBuffer *Device::begin()
     cb.scratch_->zcullPlanes.clear();
     cb.scratch_->splitPlan.clear();
     cb.scratch_->splitPlanScannedTo = 0;
-    if (cb.scratch_->zcullChannelGen != channelGeneration()) {
-        cb.scratch_->zcullChannelGen = channelGeneration();
-        cb.scratch_->zcullRegionCommitted = 0;
-        for (uint32_t &f : cb.scratch_->zcullSlotZFormatCommitted)
+    if (cb.zcullChannelGen_ != channelGeneration()) {
+        cb.zcullChannelGen_ = channelGeneration();
+        cb.zcullRegionCommitted_ = 0;
+        for (uint32_t &f : cb.zcullSlotZFormatCommitted_)
             f = ~0u;
     }
-    cb.zcullRegion_ = cb.scratch_->zcullRegionCommitted;
-    memcpy(cb.scratch_->zcullSlotZFormat, cb.scratch_->zcullSlotZFormatCommitted, sizeof cb.scratch_->zcullSlotZFormat);
+    cb.zcullRegion_ = cb.zcullRegionCommitted_;
+    memcpy(cb.scratch_->zcullSlotZFormat, cb.zcullSlotZFormatCommitted_, sizeof cb.scratch_->zcullSlotZFormat);
     cb.zcullOwner_ = ++zcullOwners_;
     cb.zcullTo_ = nullptr;
     cb.zcullKept_ = 0;
@@ -871,9 +876,9 @@ bool CommandBuffer::commit(uint32_t &seqno)
                               lastEngine_ == BarrierEngine::Copy && (blits <= scratch_->scrubBlits + 1) &&
                               !scratch_->blit.usedTwoD_;
     d.heldSegment_ = pureCopyBlit ? scratch_->heldSegmentAtBegin : heldSegment_;
-    scratch_->zcullChannelGen = d.channelGeneration();
-    scratch_->zcullRegionCommitted = zcullRegion_;
-    memcpy(scratch_->zcullSlotZFormatCommitted, scratch_->zcullSlotZFormat, sizeof scratch_->zcullSlotZFormatCommitted);
+    zcullChannelGen_ = d.channelGeneration();
+    zcullRegionCommitted_ = zcullRegion_;
+    memcpy(zcullSlotZFormatCommitted_, scratch_->zcullSlotZFormat, sizeof zcullSlotZFormatCommitted_);
     const uint64_t now = backings_.empty() ? 0 : compClock();
     for (Texture *b : backings_) {
         Device::Backing &k = Device::backingOf(*b);
@@ -885,6 +890,7 @@ bool CommandBuffer::commit(uint32_t &seqno)
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
     d.rawClosing();
 #endif
+    d.cbOpen_ = false;
     d.closedCount_.store(d.closedCount_.load(std::memory_order_relaxed) + 1, std::memory_order_release);
     for (const auto &[id, gen] : cbCrossSeen_) {
         uint64_t &seen = d.arenaCrossSeen_[id];
@@ -1033,6 +1039,7 @@ void CommandBuffer::abandon()
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
     d.rawClosing();
 #endif
+    d.cbOpen_ = false;
     d.closedCount_.store(d.closedCount_.load(std::memory_order_relaxed) + 1, std::memory_order_release);
     d.overflowing_ = false;
     d.wouldBlock_ = false;

@@ -37,6 +37,9 @@ struct SwitchMetalPlanBegin {
     bool hasWaitFence = false;
     bool hasNonDraw = false;
     bool hasZeroDraw = false;
+    bool hasPendingCompute = false;
+    bool hasNonDispatch = false;
+    bool hasSurfaceSlots = false;
 };
 
 struct SwitchMetalPlanRasterGroup {
@@ -289,6 +292,8 @@ class SwitchMetalCommandPlan {
         {{UINT64_MAX, 0}, {UINT64_MAX, 0}, {UINT64_MAX, 0}, {UINT64_MAX, 0}}};
     std::array<uint32_t, kRecentKernelUses> recentKernelUses_{};
     uint32_t recentKernelAt_ = 0;
+    uint64_t maxRecentKernelRev_ = 0;
+    bool hasRecentKernelUse_ = false;
 
     struct AdmittedKernel {
         const void *kernels = nullptr;
@@ -300,6 +305,8 @@ class SwitchMetalCommandPlan {
     static constexpr uint32_t kRecentAdmittedKernels = 4;
     std::array<AdmittedKernel, kRecentAdmittedKernels> admittedKernels_{};
     uint32_t admittedKernelAt_ = 0;
+    uint32_t maxAdmittedTextures_ = 0;
+    bool hasAdmittedKernel_ = false;
     // the use lists merged or built before saveUses takes them, and the recording's own (recordUses), kept from one
     // command buffer to the next
     std::vector<gm20b::ResourceUse> mergeUses_, buildUses_, recordUses_;
@@ -769,6 +776,8 @@ public:
 
     bool lookupAdmittedKernel(const void *kernels, uint32_t textures, uint32_t samplers, uint32_t &shadowSlots) const
     {
+        if (!hasAdmittedKernel_ || textures > maxAdmittedTextures_)
+            return false;
         for (uint32_t i = 0, at = admittedKernelAt_; i < kRecentAdmittedKernels;
              ++i, at = (at + kRecentAdmittedKernels - 1) % kRecentAdmittedKernels) {
             const AdmittedKernel &e = admittedKernels_[at];
@@ -784,6 +793,9 @@ public:
     {
         admittedKernelAt_ = (admittedKernelAt_ + 1) % kRecentAdmittedKernels;
         admittedKernels_[admittedKernelAt_] = {kernels, textures, samplers, shadowSlots};
+        if (!hasAdmittedKernel_ || textures > maxAdmittedTextures_)
+            maxAdmittedTextures_ = textures;
+        hasAdmittedKernel_ = true;
     }
 
     // `build` fills the list it is handed with the dispatch's uses, where the kernel and resource revision are new
@@ -795,7 +807,14 @@ public:
         for (uint32_t i = 0, slot = recentKernelAt_; i < kRecentKernelUses;
              ++i, slot = (slot + kRecentKernelUses - 1) % kRecentKernelUses) {
             if (recentKernelKeys_[slot] == key) {
-                operation.uses = recentKernelUses_[slot];
+                const uint32_t span = recentKernelUses_[slot];
+                operation.uses = span;
+                if (encoder_ == OpCompute && at >= encoderBegin_) {
+                    auto &enc = begins_.own(encoderBeginPayload_);
+                    noteUseSpan(enc, span);
+                    enc.usesContiguous = false;
+                    enc.hasUpgradedUse = true;
+                }
                 return;
             }
         }
@@ -805,7 +824,16 @@ public:
         recentKernelAt_ = (recentKernelAt_ + 1) % kRecentKernelUses;
         recentKernelKeys_[recentKernelAt_] = key;
         recentKernelUses_[recentKernelAt_] = span;
+        if (!hasRecentKernelUse_ || state.resourceRevision > maxRecentKernelRev_)
+            maxRecentKernelRev_ = state.resourceRevision;
+        hasRecentKernelUse_ = true;
         operation.uses = span;
+        if (encoder_ == OpCompute && at >= encoderBegin_) {
+            auto &enc = begins_.own(encoderBeginPayload_);
+            noteUseSpan(enc, span);
+            enc.usesContiguous = false;
+            enc.hasUpgradedUse = true;
+        }
     }
 
     template <typename Build> void setKernelUsesDirect(size_t at, const void *nativeKernel, Build build)
@@ -816,7 +844,14 @@ public:
         for (uint32_t i = 0, slot = recentKernelAt_; i < kRecentKernelUses;
              ++i, slot = (slot + kRecentKernelUses - 1) % kRecentKernelUses) {
             if (recentKernelKeys_[slot] == key) {
-                operation.uses = recentKernelUses_[slot];
+                const uint32_t span = recentKernelUses_[slot];
+                operation.uses = span;
+                if (encoder_ == OpCompute && at >= encoderBegin_) {
+                    auto &enc = begins_.own(encoderBeginPayload_);
+                    noteUseSpan(enc, span);
+                    enc.usesContiguous = false;
+                    enc.hasUpgradedUse = true;
+                }
                 return;
             }
         }
@@ -837,7 +872,109 @@ public:
         recentKernelAt_ = (recentKernelAt_ + 1) % kRecentKernelUses;
         recentKernelKeys_[recentKernelAt_] = key;
         recentKernelUses_[recentKernelAt_] = span;
+        if (!hasRecentKernelUse_ || state.resourceRevision > maxRecentKernelRev_)
+            maxRecentKernelRev_ = state.resourceRevision;
+        hasRecentKernelUse_ = true;
         operation.uses = span;
+        if (encoder_ == OpCompute && at >= encoderBegin_) {
+            auto &enc = begins_.own(encoderBeginPayload_);
+            noteUseSpan(enc, span);
+            enc.usesContiguous = false;
+            enc.hasUpgradedUse = true;
+        }
+    }
+
+    bool reuseRecentKernelUses(size_t at, const void *nativeKernel)
+    {
+        auto &operation = operations_.own(at);
+        const auto &state = kernelStates.own(dispatches_.own(operation.payload).state);
+        if (!hasRecentKernelUse_ || state.resourceRevision > maxRecentKernelRev_)
+            return false;
+        const ResourceKey key{state.resourceRevision, reinterpret_cast<uintptr_t>(nativeKernel)};
+        for (uint32_t i = 0, slot = recentKernelAt_; i < kRecentKernelUses;
+             ++i, slot = (slot + kRecentKernelUses - 1) % kRecentKernelUses) {
+            if (recentKernelKeys_[slot] == key) {
+                const uint32_t span = recentKernelUses_[slot];
+                operation.uses = span;
+                if (__builtin_expect(encoder_ == OpCompute && at >= encoderBegin_, 1)) {
+                    auto &enc = begins_.own(encoderBeginPayload_);
+                    noteUseSpan(enc, span);
+                    const bool withinContiguous =
+                        enc.usesContiguous && !enc.hasUpgradedUse &&
+                        (!span || useSpans_.own(span).begin >= enc.usesBegin);
+                    if (!withinContiguous) {
+                        if (enc.multiUseSpan)
+                            enc.usesContiguous = false;
+                        enc.hasUpgradedUse = true;
+                    }
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void setSimpleKernelUses(size_t at, const void *nativeKernel, const gm20b::ResourceUse *items, size_t count)
+    {
+        auto &operation = operations_.own(at);
+        const auto &state = kernelStates.own(dispatches_.own(operation.payload).state);
+        const ResourceKey key{state.resourceRevision, reinterpret_cast<uintptr_t>(nativeKernel)};
+        const uint32_t begin = static_cast<uint32_t>(uses_.size());
+        for (size_t i = 0; i < count; ++i)
+            uses_.push_back(items[i]);
+        uint32_t span = 0;
+        if (count) {
+            if (useSpans_.empty())
+                useSpans_.push_back({});
+            span = static_cast<uint32_t>(useSpans_.size());
+            useSpans_.push_back({begin, static_cast<uint32_t>(count)});
+        }
+        recentKernelAt_ = (recentKernelAt_ + 1) % kRecentKernelUses;
+        recentKernelKeys_[recentKernelAt_] = key;
+        recentKernelUses_[recentKernelAt_] = span;
+        if (!hasRecentKernelUse_ || state.resourceRevision > maxRecentKernelRev_)
+            maxRecentKernelRev_ = state.resourceRevision;
+        hasRecentKernelUse_ = true;
+        operation.uses = span;
+        if (__builtin_expect(encoder_ == OpCompute && at >= encoderBegin_, 1)) {
+            SwitchMetalPlanBegin &enc = begins_.own(encoderBeginPayload_);
+            noteUseSpan(enc, span);
+            if (count) {
+                if (enc.usesCount == 0 && !enc.hasUpgradedUse) {
+                    bool allStamped = true;
+                    for (size_t i = 0; i < count; ++i) {
+                        const uint32_t slot = items[i].slot;
+                        if (!slot) {
+                            allStamped = false;
+                            break;
+                        }
+                        if (slot >= encoderUseStamps_.size())
+                            encoderUseStamps_.resize(size_t(slot) + 64u);
+                        encoderUseStamps_[slot] = {encoderUseEpoch_, items[i].access};
+                    }
+                    if (allStamped) {
+                        enc.usesBegin = begin;
+                        enc.usesCount = static_cast<uint32_t>(count);
+                        enc.usesContiguous = true;
+                    } else {
+                        enc.hasUpgradedUse = true;
+                    }
+                } else if (enc.usesContiguous) {
+                    for (size_t i = 0; i < count; ++i) {
+                        const uint32_t slot = items[i].slot;
+                        if (!slot || slot >= encoderUseStamps_.size()) {
+                            enc.usesContiguous = false;
+                            break;
+                        }
+                        const EncoderUseStamp &stamp = encoderUseStamps_[slot];
+                        if (stamp.epoch != encoderUseEpoch_ || (stamp.access & items[i].access) != items[i].access) {
+                            enc.usesContiguous = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // O(1) encoder-scoped draw use stamping: skips resources already recorded in this render encoder with superset
@@ -1175,14 +1312,22 @@ public:
         dispatch.kernel = kernel;
         dispatch.surfaceSlots = surfaceSlots;
         dispatch.pending = nullptr;
+        if (__builtin_expect(surfaceSlots != 0, 0) && dispatch.encoderBegin < operations_.size() &&
+            operations_.own(dispatch.encoderBegin).op == OpCompute)
+            begins_.own(operations_.own(dispatch.encoderBegin).payload).hasSurfaceSlots = true;
     }
 
     void invalidateUses()
     {
         rangeCount_ = 0;
         rangeIndex_.clear();
-        for (size_t i = 0; i < begins_.size(); ++i)
-            begins_.own(i).range = gm20b::kNoSnapshot;
+        for (size_t i = 0; i < begins_.size(); ++i) {
+            auto &b = begins_.own(i);
+            b.range = gm20b::kNoSnapshot;
+            b.usesContiguous = false;
+            b.hasPendingCompute = true;
+            b.hasNonDraw = true;
+        }
     }
 
     const SwitchMetalPlanControl &control(size_t at) const

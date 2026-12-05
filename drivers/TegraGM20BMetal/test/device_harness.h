@@ -255,7 +255,7 @@ struct DeviceHarness {
     // The set-0 words a compute encoder made for its last dispatch, null: none
     static const uint32_t *kernelSet(const ComputeEncoder &e)
     {
-        return e.descriptorWords_.empty() ? nullptr : e.descriptorWords_.data();
+        return e.descriptorBytes_ ? e.descriptorData_ : nullptr;
     }
 
     // The sampler header the device wrote at index `tsc`

@@ -733,7 +733,8 @@ void queuePriorityRemove(SwitchMetalQueue *queue);
 void commitBuffer(SwitchMetalCommandBuffer *cb);
 void submitLoop();
 bool admitComputeDispatch(__unsafe_unretained SwitchMetalCommandBuffer *cb, size_t at,
-                          const gm20b::ComputeKernelSet<gm20b::ComputeState> *kernels, const char **why);
+                          const gm20b::ComputeKernelSet<gm20b::ComputeState> *kernels, const char **why,
+                          bool alreadyReady = false);
 // 1 ready, 0 still being made, -1 refused (`why`), -2 failed to compile
 int computeReadiness(SwitchMetalCommandBuffer *cb, const SwitchMetalSegment &range, const char **why,
                      std::vector<std::function<bool()>> &compileWaits);

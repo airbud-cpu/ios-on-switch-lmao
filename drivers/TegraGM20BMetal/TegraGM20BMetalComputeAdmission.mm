@@ -217,7 +217,8 @@ void kernelUses(SwitchMetalCommandBuffer *cb, size_t at, std::vector<gm20b::Kern
 }
 
 bool admitComputeDispatch(__unsafe_unretained SwitchMetalCommandBuffer *cb, size_t at,
-                          const gm20b::ComputeKernelSet<gm20b::ComputeState> *kernels, const char **why)
+                          const gm20b::ComputeKernelSet<gm20b::ComputeState> *kernels, const char **why,
+                          bool alreadyReady)
 {
     auto &plan = cb->_plan;
     const auto &dispatch = plan.ownDispatch(at);
@@ -229,14 +230,203 @@ bool admitComputeDispatch(__unsafe_unretained SwitchMetalCommandBuffer *cb, size
         return false;
     };
     // the recording admits a dispatch whose kernels are made, and readiness one whose kernels it found made
-    if (__builtin_expect(!kernels || kernels->state() != gm20b::ComputeKernelSet<gm20b::ComputeState>::State::Ready,
+    if (__builtin_expect(!kernels || (!alreadyReady &&
+                                      kernels->state() != gm20b::ComputeKernelSet<gm20b::ComputeState>::State::Ready),
                          0)) {
         constexpr const char *unmade = "a dispatch admitted before its kernels were made: the driver's error";
         gm20bComputeFails(cb, gm20b::ComputeFailure::Internal, PredComputeKernel, 0, unmade);
         return refuse(unmade);
     }
     uint32_t shadowSlots = 0;
-    if (!plan.lookupAdmittedKernel(kernels, state.textures, state.samplers, shadowSlots)) {
+    bool admitted = plan.lookupAdmittedKernel(kernels, state.textures, state.samplers, shadowSlots);
+    if (__builtin_expect(kernels->count == 1, 1)) {
+        const gm20b::ComputeState &cs = *kernels->jobs[0]->value();
+        if (__builtin_expect(cs.metaReady && !cs.hasTexPlane, 1)) {
+            const auto texAt = [&](uint32_t slot) -> void * {
+                return alreadyReady ? plan.kernelTextures.current().objects[slot]
+                                    : plan.kernelTextures[state.textures].objects[slot];
+            };
+            if (!admitted) {
+                bool allSimple = true;
+                for (uint32_t m = cs.texReadMask | cs.texWriteMask; m; m &= m - 1) {
+                    const uint32_t slot = uint32_t(__builtin_ctz(m));
+                    __unsafe_unretained SwitchMetalTexture *t = (__bridge SwitchMetalTexture *)texAt(slot);
+                    if (t && __builtin_expect(!textureAdmitSimple(t), 0)) {
+                        allSimple = false;
+                        break;
+                    }
+                }
+                if (__builtin_expect(allSimple, 1)) {
+                    if (__builtin_expect(cs.texWindowMask != 0, 0)) {
+                        if (__builtin_expect(cs.windowChecksExact, 1)) {
+                            for (uint8_t i = 0; i < cs.windowCheckCount; ++i) {
+                                const auto &wc = cs.windowChecks[i];
+                                __unsafe_unretained SwitchMetalTexture *t =
+                                    (__bridge SwitchMetalTexture *)texAt(wc.slot);
+                                if (!t)
+                                    continue;
+                                bool ok = true;
+                                if (__builtin_expect(t->_computeMetaReady.load(std::memory_order_acquire), 1)) {
+                                    const SwitchMetalComputeTexMeta &m = t->_computeMeta;
+                                    if (m.hasFormatInfo) {
+                                        const bool ownView =
+                                            (wc.word0 == m.tic0 || wc.word0 == m.swizzledTic0) && wc.wantSrgb == m.srgb;
+                                        ok = ownView || (!wc.wantSrgb && !m.blockCompressed && wc.texelBytes == m.bpp);
+                                    }
+                                } else {
+                                    const uint32_t win = wc.word0 | (wc.wantSrgb ? gm20b::kKernelWindowSrgb : 0u);
+                                    const gm20b::FormatInfo *f = gm20b::formatInfo(t->_raw.format);
+                                    ok = !f ||
+                                         gm20b::slotView(win, f->tic0, gm20b::swizzledWord0(f->tic0, t->_raw.swizzle),
+                                                         f->bpp, gm20b::blockCompressed(f), f->srgb) !=
+                                             gm20b::SlotView::None;
+                                }
+                                if (__builtin_expect(!ok, 0)) {
+                                    const uint32_t win = wc.word0 | (wc.wantSrgb ? gm20b::kKernelWindowSrgb : 0u);
+                                    NSString *reason = [NSString
+                                        stringWithFormat:@"Kernel %016llx's record views texture slot %u in "
+                                                         @"texels of another size (header word 0 %08x): %@",
+                                                         (unsigned long long)cs.rec->keyHash, wc.slot, win,
+                                                         textureFacts(t)];
+                                    failCommandBuffer(cb, reason, MTLCommandBufferErrorInternal);
+                                    if (why)
+                                        *why = "a kernel record that views a texture slot in texels of another size";
+                                    return false;
+                                }
+                            }
+                        } else {
+                            const gm20b::PackKernel &rec = *cs.rec;
+                            for (uint32_t e = 0; e < rec.entries; ++e) {
+                                const gm20b::PackKernelEntry &x = rec.entry[e];
+                                if (!x.window || gm20b::kernelEntryKind(x) != gm20b::KernelTexture)
+                                    continue;
+                                const uint8_t slot = gm20b::kernelTextureSlot(x);
+                                if (slot >= 31)
+                                    continue;
+                                __unsafe_unretained SwitchMetalTexture *t = (__bridge SwitchMetalTexture *)texAt(slot);
+                                if (t && __builtin_expect(entryViewFast(x, t) == gm20b::SlotView::None, 0)) {
+                                    NSString *reason = [NSString
+                                        stringWithFormat:@"Kernel %016llx's record views texture slot %u in "
+                                                         @"texels of another size (header word 0 %08x): %@",
+                                                         (unsigned long long)rec.keyHash, slot, x.window,
+                                                         textureFacts(t)];
+                                    failCommandBuffer(cb, reason, MTLCommandBufferErrorInternal);
+                                    if (why)
+                                        *why = "a kernel record that views a texture slot in texels of another size";
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    shadowSlots = 0;
+                    plan.rememberAdmittedKernel(kernels, state.textures, state.samplers, 0);
+                    admitted = true;
+                }
+            }
+            if (__builtin_expect(admitted, 1)) {
+                if (!plan.reuseRecentKernelUses(at, kernels)) {
+                    const auto slotOf = [](void *ptr) -> uint32_t {
+                        return ((__bridge SwitchMetalObject *)ptr)->_stampSlot.load(std::memory_order_relaxed);
+                    };
+                    gm20b::ResourceUse local[16];
+                    size_t count = 0;
+                    bool overflow = false;
+                    const auto addLocal = [&](void *obj, uint8_t access) {
+                        for (size_t i = 0; i < count; ++i) {
+                            if (local[i].object == obj) {
+                                local[i].access |= access;
+                                return;
+                            }
+                        }
+                        if (__builtin_expect(count < 16, 1))
+                            local[count++] = {obj, access, slotOf(obj)};
+                        else
+                            overflow = true;
+                    };
+                    if (const uint32_t bufMask = cs.bufReadMask | cs.bufWriteMask) {
+                        const auto visitBuf = [&](const auto &bindings) {
+                            for (uint32_t m = bufMask; m; m &= m - 1) {
+                                const uint32_t slot = uint32_t(__builtin_ctz(m));
+                                const auto &binding = bindings[slot];
+                                if (binding.source == gm20b::BufferBinding::Source::Buffer && binding.object) {
+                                    const uint8_t access = gm20b::ResourceUse::Read | ((cs.bufWriteMask >> slot & 1u)
+                                                                                           ? gm20b::ResourceUse::Write
+                                                                                           : 0u);
+                                    addLocal(binding.object, access);
+                                }
+                            }
+                        };
+                        if (alreadyReady)
+                            visitBuf(plan.buffers[2].current());
+                        else
+                            visitBuf(plan.buffers[2][state.buffers]);
+                    }
+                    if (const uint32_t texMask = cs.texReadMask | cs.texWriteMask) {
+                        for (uint32_t m = texMask; m; m &= m - 1) {
+                            const uint32_t slot = uint32_t(__builtin_ctz(m));
+                            if (void *tex = texAt(slot)) {
+                                const uint8_t access =
+                                    gm20b::ResourceUse::Read | gm20b::ResourceUse::Sample |
+                                    ((cs.texWriteMask >> slot & 1u) ? gm20b::ResourceUse::Write : 0u);
+                                addLocal(tex, access);
+                            }
+                        }
+                    }
+                    if (const uint16_t sampMask = cs.sampSlotMask) {
+                        const auto visitSamp = [&](const auto &sampObjects) {
+                            for (uint16_t m = sampMask; m; m &= uint16_t(m - 1)) {
+                                const uint32_t slot = uint32_t(__builtin_ctz(m));
+                                if (void *samp = sampObjects[slot])
+                                    addLocal(samp, gm20b::ResourceUse::Read);
+                            }
+                        };
+                        if (alreadyReady)
+                            visitSamp(plan.samplers[2].current().objects);
+                        else
+                            visitSamp(plan.samplers[2][state.samplers].objects);
+                    }
+                    if (__builtin_expect(!overflow, 1)) {
+                        plan.setSimpleKernelUses(at, kernels, local, count);
+                    } else {
+                        plan.setKernelUsesDirect(at, kernels, [&](auto &&emit) {
+                            const auto &bindings = plan.buffers[2][state.buffers];
+                            for (uint32_t m = cs.bufReadMask | cs.bufWriteMask; m; m &= m - 1) {
+                                const uint32_t slot = uint32_t(__builtin_ctz(m));
+                                const auto &binding = bindings[slot];
+                                if (binding.source == gm20b::BufferBinding::Source::Buffer && binding.object)
+                                    emit(binding.object,
+                                         uint8_t(gm20b::ResourceUse::Read | ((cs.bufWriteMask >> slot & 1u)
+                                                                                 ? gm20b::ResourceUse::Write
+                                                                                 : 0u)),
+                                         slotOf(binding.object));
+                            }
+                            const auto &texObjects = plan.kernelTextures[state.textures].objects;
+                            for (uint32_t m = cs.texReadMask | cs.texWriteMask; m; m &= m - 1) {
+                                const uint32_t slot = uint32_t(__builtin_ctz(m));
+                                if (void *tex = texObjects[slot])
+                                    emit(tex,
+                                         uint8_t(gm20b::ResourceUse::Read | gm20b::ResourceUse::Sample |
+                                                 ((cs.texWriteMask >> slot & 1u) ? gm20b::ResourceUse::Write : 0u)),
+                                         slotOf(tex));
+                            }
+                            const auto &sampObjects = plan.samplers[2][state.samplers].objects;
+                            for (uint16_t m = cs.sampSlotMask; m; m &= uint16_t(m - 1)) {
+                                const uint32_t slot = uint32_t(__builtin_ctz(m));
+                                if (void *samp = sampObjects[slot])
+                                    emit(samp, gm20b::ResourceUse::Read, slotOf(samp));
+                            }
+                        });
+                    }
+                }
+                if (__builtin_expect(dispatch.arguments != nullptr || dispatch.stageInBuffer != nullptr, 0))
+                    plan.addUses(at, {{dispatch.arguments, gm20b::ResourceUse::Read},
+                                      {dispatch.stageInBuffer, gm20b::ResourceUse::Read}});
+                plan.resolveDispatch(at, kernels, shadowSlots);
+                return true;
+            }
+        }
+    }
+    if (!admitted) {
         const auto &textures = plan.kernelTextures[state.textures].objects;
         for (uint8_t region = 0; region < kernels->count; ++region) {
             const auto *k = kernels->jobs[region]->value();

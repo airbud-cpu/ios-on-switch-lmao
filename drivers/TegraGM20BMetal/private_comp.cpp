@@ -153,9 +153,10 @@ bool Device::createCompressedTexture(uint32_t width, uint32_t height, uint32_t f
     return true;
 }
 
-static void applyPreparedBase(const Device::PreparedHeapTexture &p, Texture &t)
+static void applyPreparedBase(const Device::PreparedHeapTexture &p, Texture &t, bool alreadyZeroed = false)
 {
-    t = {};
+    if (!alreadyZeroed)
+        t = {};
     t.width = p.width;
     t.height = p.height;
     t.format = p.format;
@@ -196,6 +197,21 @@ bool Device::prepareHeapTexture(const TextureAsk &ask, uint32_t compressKind, Pr
             return false;
         out.hasChain = true;
         out.chainFmt2d = fx::twodChainFormat(ask.format);
+        uint64_t h = 0xcbf29ce484222325ull;
+        const auto mix = [&](uint64_t v) {
+            h ^= v;
+            h *= 0x100000001b3ull;
+        };
+        mix(out.chainLayout.width);
+        mix(out.chainLayout.height);
+        mix(out.chainLayout.levels);
+        mix(out.chainLayout.bpp);
+        mix(out.chainLayout.layers);
+        mix(out.chainLayout.depth);
+        mix(out.chainLayout.bytes);
+        mix(out.chainLayout.arrayStride);
+        mix(uint64_t(out.chainLayout.yLog2) | (uint64_t(out.chainLayout.zLog2) << 8));
+        out.chainLayoutHash = h ? h : 1;
         fx::mipChainTic(out.chainLayout, 0, f->tic0, f->srgb, 0, ask.levels, out.tic);
         if (ask.storeViews) {
             out.storeWord0 = storeViewWord0(ask.format);
@@ -271,11 +287,12 @@ bool Device::prepareHeapTexture(const TextureAsk &ask, uint32_t compressKind, Pr
 }
 
 bool Device::createPreparedHeapCompressed(const PreparedHeapTexture &p, Texture &t, uint32_t arena, uint64_t usedAfter,
-                                          uint64_t heapLimit, bool *roomExceeded, RecycledHeapShell *shell)
+                                          uint64_t heapLimit, bool *roomExceeded, RecycledHeapShell *shell,
+                                          bool alreadyZeroed)
 {
     if (!p.ok || !p.compressKind)
         return false;
-    applyPreparedBase(p, t);
+    applyPreparedBase(p, t, alreadyZeroed);
     const bool reuseChain = p.hasChain && shell && shell->chain &&
                             (!p.hasStoreViews || shell->storeLevels == p.chainLayout.levels);
     Texture::Chain *chain = reuseChain ? shell->chain : (p.hasChain ? new Texture::Chain : nullptr);
@@ -326,29 +343,34 @@ bool Device::createPreparedHeapCompressed(const PreparedHeapTexture &p, Texture 
     ticAt(w, t.va);
     memcpy(tic_.cpu + 32 * t.tic, w, 32);
     if (chain) {
-        chain->layout = p.chainLayout;
+        if (!reuseChain || chain->layoutHash != p.chainLayoutHash) {
+            chain->layout = p.chainLayout;
+            chain->layoutHash = p.chainLayoutHash;
+        }
         chain->va = t.va;
         chain->fmt2d = p.chainFmt2d;
         chain->storeWord0 = p.hasStoreViews ? p.storeWord0 : 0;
         if (p.hasStoreViews) {
+            uint32_t level0[8];
+            memcpy(level0, p.storeTic0, sizeof level0);
+            ticAt(level0, t.va);
             uint32_t later[8];
+            uint32_t later7Base = 0;
             if (p.chainLayout.levels > 1) {
                 memcpy(later, p.storeTicLater, sizeof later);
                 ticAt(later, t.va);
+                later7Base = later[7] & ~0xffu;
             }
             for (uint32_t level = 0; level < p.chainLayout.levels; ++level) {
                 const uint32_t levelTic = chain->levelStoreTic[level] ? chain->levelStoreTic[level] : allocTic();
                 if (!levelTic)
                     break;
-                uint32_t sw[8];
                 if (!level) {
-                    memcpy(sw, p.storeTic0, sizeof sw);
-                    ticAt(sw, t.va);
+                    memcpy(tic_.cpu + 32 * levelTic, level0, 32);
                 } else {
-                    memcpy(sw, later, sizeof sw);
-                    sw[7] = (sw[7] & ~0xffu) | level | (level << 4);
+                    later[7] = later7Base | (level * 0x11u);
+                    memcpy(tic_.cpu + 32 * levelTic, later, 32);
                 }
-                memcpy(tic_.cpu + 32 * levelTic, sw, 32);
                 chain->levelStoreTic[level] = levelTic;
             }
         }
@@ -363,11 +385,11 @@ bool Device::createPreparedHeapCompressed(const PreparedHeapTexture &p, Texture 
 }
 
 bool Device::createPreparedHeapArena(uint32_t arena, const PreparedHeapTexture &p, Texture &t, uint64_t heapUsed,
-                                     uint64_t heapLimit, RecycledHeapShell *shell)
+                                     uint64_t heapLimit, RecycledHeapShell *shell, bool alreadyZeroed)
 {
     if (!p.ok)
         return false;
-    applyPreparedBase(p, t);
+    applyPreparedBase(p, t, alreadyZeroed);
     const bool reuseChain = p.hasChain && shell && shell->chain &&
                             (!p.hasStoreViews || shell->storeLevels == p.chainLayout.levels);
     Texture::Chain *chain = reuseChain ? shell->chain : (p.hasChain ? new Texture::Chain : nullptr);
@@ -412,29 +434,34 @@ bool Device::createPreparedHeapArena(uint32_t arena, const PreparedHeapTexture &
     ticAt(w, t.va);
     memcpy(tic_.cpu + 32 * t.tic, w, 32);
     if (chain) {
-        chain->layout = p.chainLayout;
+        if (!reuseChain || chain->layoutHash != p.chainLayoutHash) {
+            chain->layout = p.chainLayout;
+            chain->layoutHash = p.chainLayoutHash;
+        }
         chain->va = t.va;
         chain->fmt2d = p.chainFmt2d;
         chain->storeWord0 = p.hasStoreViews ? p.storeWord0 : 0;
         if (p.hasStoreViews) {
+            uint32_t level0[8];
+            memcpy(level0, p.storeTic0, sizeof level0);
+            ticAt(level0, t.va);
             uint32_t later[8];
+            uint32_t later7Base = 0;
             if (p.chainLayout.levels > 1) {
                 memcpy(later, p.storeTicLater, sizeof later);
                 ticAt(later, t.va);
+                later7Base = later[7] & ~0xffu;
             }
             for (uint32_t level = 0; level < p.chainLayout.levels; ++level) {
                 const uint32_t levelTic = chain->levelStoreTic[level] ? chain->levelStoreTic[level] : allocTic();
                 if (!levelTic)
                     break;
-                uint32_t sw[8];
                 if (!level) {
-                    memcpy(sw, p.storeTic0, sizeof sw);
-                    ticAt(sw, t.va);
+                    memcpy(tic_.cpu + 32 * levelTic, level0, 32);
                 } else {
-                    memcpy(sw, later, sizeof sw);
-                    sw[7] = (sw[7] & ~0xffu) | level | (level << 4);
+                    later[7] = later7Base | (level * 0x11u);
+                    memcpy(tic_.cpu + 32 * levelTic, later, 32);
                 }
-                memcpy(tic_.cpu + 32 * levelTic, sw, 32);
                 chain->levelStoreTic[level] = levelTic;
             }
         }

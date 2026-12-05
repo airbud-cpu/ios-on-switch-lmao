@@ -635,6 +635,7 @@ public:
         uint64_t arenaBytes = 0, arenaAlign = 0;
         uint32_t arenaKind = 0;
         fx::MipChain chainLayout;
+        uint64_t chainLayoutHash = 0;
         uint32_t chainFmt2d = 0;
         uint32_t tic[8] = {};
         uint32_t storeWord0 = 0;
@@ -648,9 +649,10 @@ public:
     bool createHeapCompressedTexture(const TextureAsk &ask, uint32_t kind, Texture &t);
     bool createPreparedHeapCompressed(const PreparedHeapTexture &prepared, Texture &t, uint32_t arena = UINT32_MAX,
                                       uint64_t usedAfter = 0, uint64_t heapLimit = 0, bool *roomExceeded = nullptr,
-                                      RecycledHeapShell *shell = nullptr);
+                                      RecycledHeapShell *shell = nullptr, bool alreadyZeroed = false);
     bool createPreparedHeapArena(uint32_t arena, const PreparedHeapTexture &prepared, Texture &t,
-                                 uint64_t heapUsed = 0, uint64_t heapLimit = 0, RecycledHeapShell *shell = nullptr);
+                                 uint64_t heapUsed = 0, uint64_t heapLimit = 0, RecycledHeapShell *shell = nullptr,
+                                 bool alreadyZeroed = false);
     bool recycleHeapTexture(Texture &t, RecycledHeapShell &out);
     void destroyRecycledShell(RecycledHeapShell &shell);
     void compPrearmHeap();
@@ -2474,6 +2476,7 @@ private:
     std::atomic<uint64_t> commitCount_{0};
     uint64_t begun_ = 0;                    // CommandBuffer::serial's source: Device::begin's, on the submit worker
     std::atomic<uint64_t> closedCount_{0};  // command buffers committed or abandoned
+    bool cbOpen_ = false;
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
     // closedCount_ when cb_ was begun, kNotOpen while none is: a release frees a backing once closedCount_ passes the
     // stamp an open command buffer put on it (comp.h backingIdle), so only that command buffer's own close may move it

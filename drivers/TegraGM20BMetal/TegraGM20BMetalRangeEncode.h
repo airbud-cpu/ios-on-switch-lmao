@@ -53,7 +53,7 @@ public:
     // crossed only events (a wait before the first encoder) holds no work to end a range on.
     bool betweenEncoders() const
     {
-        return at_ > from_ && encoder_ != SIZE_MAX && !re_ && !be_ && !ce_ && !continuing_;
+        return at_ > from_ && encoder_ != SIZE_MAX && !re_ && !be_ && !ceActive_ && !continuing_;
     }
 
     // An encode opened ahead goes on after its command buffer's commit, up to `to` where its range ends; false: as open()
@@ -191,7 +191,8 @@ private:
 
     gm20b::RenderEncoder *re_ = nullptr;
     gm20b::BlitEncoder *be_ = nullptr;
-    std::optional<gm20b::ComputeEncoder> ce_;
+    gm20b::ComputeEncoder ce_;
+    bool ceActive_ = false;
     bool serialCompute_ = false, computeUnit_ = false;
     // a predication Start or EndDoWhile naming no buffer withholds the open compute unit's dispatches
     bool unitWithheld_ = false;

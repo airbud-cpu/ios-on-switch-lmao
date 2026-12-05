@@ -42,6 +42,8 @@ static bool heldInPlanes(SwitchMetalTexture *t)
     uint8_t _recentKernelCount;
     uint8_t _recentKernelNext;
     gm20b::ComputeDispatch _shape;
+    uint64_t _specBaseHash;
+    bool _specBaseHashValid;
     bool _kernelCurrent;
     bool _kernelReady;
     // what the dispatches' kernels may read (unretained: the command buffer retains them): the textures, and the buffers'
@@ -156,6 +158,7 @@ static inline void keyTextureFast(__unsafe_unretained SwitchMetalComputeEncoder 
                  m.planes,      m.addressMap};
     }
     if (e->_specialization.bindTexture(index, t ? &bound : nullptr)) {
+        e->_specBaseHashValid = false;
         e->_kernelCurrent = false;
         e->_kernelReady = false;
     }
@@ -185,7 +188,10 @@ void gm20bResetComputeEncoder(__unsafe_unretained SwitchMetalComputeEncoder *e)
     e->_kernel.reset();
     e->_kernelRaw = nullptr;
     e->_lastCbKernel = nullptr;
-    e->_shape = {};
+    e->_shape.count = 0;
+    e->_shape.multi = false;
+    e->_shape.masked = false;
+    e->_specBaseHashValid = false;
     e->_kernelCurrent = false;
     e->_kernelReady = false;
     for (uint32_t m = e->_texBoundMask; m; m &= m - 1)
@@ -299,6 +305,7 @@ static MTLTextureDescriptor *kernelDescriptor(SwitchMetalTexture *t, SwitchMetal
                 m.arrayLength,   {m.swizzle[0], m.swizzle[1], m.swizzle[2], m.swizzle[3]},
                 m.planes,        m.addressMap};
             if (_specialization.bindTexture(uint32_t(index), &bound)) {
+                _specBaseHashValid = false;
                 _kernelCurrent = false;
                 _kernelReady = false;
             }
@@ -306,15 +313,18 @@ static MTLTextureDescriptor *kernelDescriptor(SwitchMetalTexture *t, SwitchMetal
             _texBoundMask &= ~bit;
             _xrStandIns &= ~bit;
             if (_specialization.bindTexture(uint32_t(index), nullptr)) {
+                _specBaseHashValid = false;
                 _kernelCurrent = false;
                 _kernelReady = false;
             }
         }
     }
     if (t) {
-        for (__unsafe_unretained SwitchMetalTexture *x = t; x && !x->_readAsData.load(std::memory_order_relaxed);
-             x = x->_parent)
-            x->_readAsData.store(true, std::memory_order_relaxed);
+        if (__builtin_expect(!t->_readAsData.load(std::memory_order_relaxed), 0)) {
+            for (__unsafe_unretained SwitchMetalTexture *x = t; x && !x->_readAsData.load(std::memory_order_relaxed);
+                 x = x->_parent)
+                x->_readAsData.store(true, std::memory_order_relaxed);
+        }
         gm20bRetainTexture(_cb, t);
     }
     if (__builtin_expect(!_cb->_commandLog, 1)) {
@@ -357,6 +367,7 @@ static MTLTextureDescriptor *kernelDescriptor(SwitchMetalTexture *t, SwitchMetal
             _sampBoundMask &= uint16_t(~bit);
         }
         if (_specialization.bindSampler(uint32_t(index), s ? &bound : nullptr)) {
+            _specBaseHashValid = false;
             _kernelCurrent = false;
             _kernelReady = false;
         }
@@ -380,6 +391,7 @@ static MTLTextureDescriptor *kernelDescriptor(SwitchMetalTexture *t, SwitchMetal
 - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index
 {
     if (_specialization.bindMemory(uint32_t(index), uint32_t((length + 15) & ~NSUInteger(15)))) {
+        _specBaseHashValid = false;
         _kernelCurrent = false;
         _kernelReady = false;
     }
@@ -393,6 +405,7 @@ static MTLTextureDescriptor *kernelDescriptor(SwitchMetalTexture *t, SwitchMetal
 - (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height
 {
     if (_specialization.bindImageblock(uint32_t(width), uint32_t(height))) {
+        _specBaseHashValid = false;
         _kernelCurrent = false;
         _kernelReady = false;
     }
@@ -470,13 +483,15 @@ static void dispatchKernel(__unsafe_unretained SwitchMetalComputeEncoder *e, MTL
     if (__builtin_expect(gm20bCAPassCapture() && e->_textures[1], 0))
         gm20bCAPassDispatch(state->_libraryName, e->_textures[0] ? e->_textures[0]->_descriptor : nil,
                             e->_textures[1]->_descriptor);
-    bool sameShape =
-        e->_shape.count == dispatch.count && e->_shape.multi == dispatch.multi && e->_shape.masked == dispatch.masked;
-    for (uint8_t i = 0; sameShape && i < dispatch.count; ++i)
-        sameShape = e->_shape.regions[i].local == dispatch.regions[i].local;
-    if (!sameShape) {
-        e->_kernelCurrent = false;
-        e->_kernelReady = false;
+    if (e->_kernelCurrent) {
+        bool sameShape =
+            e->_shape.count == dispatch.count && e->_shape.multi == dispatch.multi && e->_shape.masked == dispatch.masked;
+        for (uint8_t i = 0; sameShape && i < dispatch.count; ++i)
+            sameShape = e->_shape.regions[i].local == dispatch.regions[i].local;
+        if (!sameShape) {
+            e->_kernelCurrent = false;
+            e->_kernelReady = false;
+        }
     }
     SwitchMetalKernelSet *kernelPtr = nullptr;
     bool pending = false;
@@ -529,7 +544,12 @@ static void dispatchKernel(__unsafe_unretained SwitchMetalComputeEncoder *e, MTL
                     });
                 };
                 if (__builtin_expect(dispatch.count == 1, 1)) {
-                    const uint64_t h = e->_specialization.hashWith(dispatch.regions[0].local, regionMode);
+                    if (!e->_specBaseHashValid) {
+                        e->_specBaseHash = e->_specialization.baseHash();
+                        e->_specBaseHashValid = true;
+                    }
+                    const uint64_t h = gm20b::ComputeSpecialization::combineHash(e->_specBaseHash,
+                                                                                 dispatch.regions[0].local, regionMode);
                     SwitchMetalKernelSet *cached = nullptr;
                     for (uint8_t i = 0; i < e->_recentKernelCount; ++i) {
                         const auto &rc = e->_recentKernels[i];
@@ -542,7 +562,7 @@ static void dispatchKernel(__unsafe_unretained SwitchMetalComputeEncoder *e, MTL
                     if (__builtin_expect(cached != nullptr, 1)) {
                         e->_kernelRaw = cached;
                         e->_lastCbKernel = cached;
-                        e->_shape = dispatch;
+                        gm20b::copyComputeDispatch(e->_shape, dispatch);
                         e->_kernelCurrent = true;
                         e->_kernelReady = true;
                         kernelPtr = cached;
@@ -550,9 +570,9 @@ static void dispatchKernel(__unsafe_unretained SwitchMetalComputeEncoder *e, MTL
                     } else {
                         const gm20b::ComputeSpecialization *keyPtr = nullptr;
                         e->_kernel = state->_kernels.requestSingle(e->_specialization, dispatch.regions[0].local,
-                                                                   regionMode, launchKernel, &keyPtr);
+                                                                   regionMode, launchKernel, &keyPtr, h, true);
                         e->_kernelRaw = e->_kernel.get();
-                        e->_shape = dispatch;
+                        gm20b::copyComputeDispatch(e->_shape, dispatch);
                         e->_kernelCurrent = true;
                         if (keyPtr && e->_kernelRaw &&
                             e->_kernelRaw->state() == SwitchMetalKernelSet::State::Ready) {
@@ -576,7 +596,7 @@ static void dispatchKernel(__unsafe_unretained SwitchMetalComputeEncoder *e, MTL
                         });
                     }
                     e->_kernelRaw = e->_kernel.get();
-                    e->_shape = dispatch;
+                    gm20b::copyComputeDispatch(e->_shape, dispatch);
                     e->_kernelCurrent = true;
                 }
             }
@@ -611,7 +631,7 @@ static void dispatchKernel(__unsafe_unretained SwitchMetalComputeEncoder *e, MTL
                                  (__bridge void *)e->_stageInBuffer, e->_stageInOffset, perThread, maskEdge, dispatch,
                                  pending ? kernelPtr : nullptr, ready ? kernelPtr : nullptr);
         if (__builtin_expect(ready, 1))
-            admitComputeDispatch(cb, cb->_plan.size() - 1, kernelPtr, nullptr);
+            admitComputeDispatch(cb, cb->_plan.size() - 1, kernelPtr, nullptr, true);
         return;
     }
     Cmd m = cmd(OpDispatch, 3, uint16_t((perThread ? 1u : 0u) | (maskEdge ? 2u : 0u)));

@@ -265,3 +265,33 @@ uint32_t gm20bPoolKept(Class cls)
     InstancePool *pool = poolOf(cls);
     return pool ? pool->blocks.kept() : 0;
 }
+
+void gm20bDrainObjectPools()
+{
+    if (!kKeepsBlocks)
+        return;
+    ThreadPoolCache &tc = threadCache();
+    for (uint32_t i = 0; i < tc.count; i++) {
+        InstancePool *pool = tc.owner[i];
+        while (tc.depth[i] && pool) {
+            void *block = tc.slots[i][--tc.depth[i]];
+            tc.slots[i][tc.depth[i]] = nullptr;
+            pool->alive.fetch_sub(1, std::memory_order_relaxed);
+            pool->freed.fetch_add(1, std::memory_order_relaxed);
+            show(block, pool->size);
+            free(block);
+        }
+    }
+    const uint32_t n = gPoolCount.load(std::memory_order_acquire);
+    for (uint32_t i = 0; i < n; i++) {
+        InstancePool &pool = gPools[i];
+        uint32_t node = 0;
+        while (void **kept = pool.blocks.take(node)) {
+            void *block = *kept;
+            pool.blocks.giveBack(node);
+            pool.freed.fetch_add(1, std::memory_order_relaxed);
+            show(block, pool.size);
+            free(block);
+        }
+    }
+}

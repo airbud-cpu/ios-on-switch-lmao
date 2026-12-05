@@ -615,25 +615,29 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
             texelRowsTargets(pass);
     }
     p.metalDraws = true;
-    uint8_t candidateColors = 0;
-    for (uint32_t j = 0; j < p.count && j < 8; ++j)
-        if (const gm20b::Texture *t = p.color[j].texture;
-            t && t->memoryless && p.color[j].load != gm20b::ColorAttachment::Load && !p.color[j].store &&
-            !((p.storageMask | p.arrayedStorageMask) >> j & 1))
-            candidateColors |= uint8_t(1u << j);
-    for (const auto &r : resolves_)
-        candidateColors &= uint8_t(~(1u << r.attachment));
-    for (const auto &ft : formatTargets_)
-        candidateColors &= uint8_t(~(1u << ft.second));
-    const bool candidateZeta = p.depthStencil.texture && p.depthStencil.texture->memoryless && !p.separate.stencil &&
-                               !p.depthStencil.loaded && !p.depthStencil.stored && !p.depthStencil.resolved &&
-                               !p.hiddenZeta && !shaderTestsDepth && !testsStencil;
     std::optional<gm20b::ScopedPassMemorylessHints> memorylessHints;
-    if (__builtin_expect(candidateColors != 0 || candidateZeta, 0)) {
-        const gm20b::PassMemorylessHints hints =
-            passMemorylessHints(cb, at, fusedEnd, fuseLimit, own, candidateColors, candidateZeta);
-        if (hints.untouchedColorMask || hints.untouchedZeta)
-            memorylessHints.emplace(hints);
+    if (__builtin_expect(
+            p.count != 1 || p.depthStencil.texture != nullptr || (p.color[0].texture && p.color[0].texture->memoryless),
+            0)) {
+        uint8_t candidateColors = 0;
+        for (uint32_t j = 0; j < p.count && j < 8; ++j)
+            if (const gm20b::Texture *t = p.color[j].texture;
+                t && t->memoryless && p.color[j].load != gm20b::ColorAttachment::Load && !p.color[j].store &&
+                !((p.storageMask | p.arrayedStorageMask) >> j & 1))
+                candidateColors |= uint8_t(1u << j);
+        for (const auto &r : resolves_)
+            candidateColors &= uint8_t(~(1u << r.attachment));
+        for (const auto &ft : formatTargets_)
+            candidateColors &= uint8_t(~(1u << ft.second));
+        const bool candidateZeta = p.depthStencil.texture && p.depthStencil.texture->memoryless &&
+                                   !p.separate.stencil && !p.depthStencil.loaded && !p.depthStencil.stored &&
+                                   !p.depthStencil.resolved && !p.hiddenZeta && !shaderTestsDepth && !testsStencil;
+        if (candidateColors != 0 || candidateZeta) {
+            const gm20b::PassMemorylessHints hints =
+                passMemorylessHints(cb, at, fusedEnd, fuseLimit, own, candidateColors, candidateZeta);
+            if (hints.untouchedColorMask || hints.untouchedZeta)
+                memorylessHints.emplace(hints);
+        }
     }
     // the recording failed every pass Metal's validation stops (TegraGM20BMetalPassErrors.h): render() refuses the rest for
     // want of memory alone

@@ -176,6 +176,7 @@ void SwitchMetalCommandPlan::prepareRange(size_t from, size_t to)
         };
         const auto &headOp = operations_.own(from);
         bool contiguousUses = false;
+        bool singleDedupedSpan = false;
         uint32_t contiguousBegin = 0, contiguousCount = 0;
         if (headOp.op == OpRender && !begins_.own(headOp.payload).hasZeroDraw &&
             !begins_.own(headOp.payload).hasNonDraw) {
@@ -193,6 +194,17 @@ void SwitchMetalCommandPlan::prepareRange(size_t from, size_t to)
             singleSpan = enc.singleUseSpan;
             multiSpan = enc.multiUseSpan;
             if (enc.usesContiguous && !enc.hasUpgradedUse && !enc.unfinalDraws) {
+                contiguousUses = true;
+                contiguousBegin = enc.usesBegin;
+                contiguousCount = enc.usesCount;
+            }
+        } else if (headOp.op == OpCompute && !begins_.own(headOp.payload).hasPendingCompute &&
+                   !begins_.own(headOp.payload).hasNonDispatch) {
+            const SwitchMetalPlanBegin &enc = begins_.own(headOp.payload);
+            singleSpan = enc.singleUseSpan;
+            multiSpan = enc.multiUseSpan;
+            singleDedupedSpan = !multiSpan;
+            if (enc.usesContiguous && !enc.hasUpgradedUse) {
                 contiguousUses = true;
                 contiguousBegin = enc.usesBegin;
                 contiguousCount = enc.usesCount;
@@ -219,8 +231,9 @@ void SwitchMetalCommandPlan::prepareRange(size_t from, size_t to)
                 }
             }
         }
-        const bool reuseSingle = !multiSpan && (!singleSpan || singleSpan == operations_.own(from).uses ||
-                                                useSpans_.own(singleSpan).count <= 1);
+        const bool reuseSingle =
+            !multiSpan && (!singleSpan || singleDedupedSpan || singleSpan == operations_.own(from).uses ||
+                           useSpans_.own(singleSpan).count <= 1);
         if (reuseSingle) {
             range.uses = singleSpan;
         } else if (contiguousUses) {
@@ -362,8 +375,10 @@ void SwitchMetalCommandPlan::joinEnded(size_t begin, size_t to)
     const size_t end = encoder.end;
     std::rotate(operations_.ownData() + end - 1, operations_.ownData() + end, operations_.ownData() + to);
     encoder.end = to;
-    if (operations_.own(begin).op != OpRender)
+    if (operations_.own(begin).op != OpRender) {
+        encoder.hasNonDispatch = true;
         return;
+    }
     const uint32_t own = encoder.rasterBegin;
     encoder.rasterBegin = uint32_t(rasterGroups_.size());
     for (uint32_t i = 0; i < encoder.rasterCount; ++i) {

@@ -182,6 +182,10 @@ struct PassChain {
         uint8_t idx = 0;
     };
 
+    struct VaInterval {
+        uint64_t lo = 0, hi = 0;
+    };
+
     bool valid = false;
     HazardImage written[kChainImages], sampled[kChainImages], scratch[kChainImages], depths[kChainImages];
     uint8_t writtenCount = 0, sampledCount = 0, scratchCount = 0, depthCount = 0;
@@ -189,6 +193,11 @@ struct PassChain {
     bool unknownDepth = false;
     bool allWrittenPlain = true;
     bool allSampledPlain = true;
+    bool intervalsValid = false;
+    bool anyImport = false;
+    uint8_t writtenIntervalCount = 0, sampledIntervalCount = 0;
+    VaInterval writtenIntervals[kChainImages]{};
+    VaInterval sampledIntervals[kChainImages]{};
     uint16_t hashGen = 1;
     HashSlot writtenHash[kHashSlots]{};
     HashSlot sampledHash[kHashSlots]{};
@@ -198,6 +207,9 @@ struct PassChain {
         valid = depth = unknownDepth = false;
         writtenCount = sampledCount = scratchCount = depthCount = 0;
         allWrittenPlain = allSampledPlain = true;
+        intervalsValid = true;
+        anyImport = false;
+        writtenIntervalCount = sampledIntervalCount = 0;
         if (++hashGen == 0) {
             for (uint32_t i = 0; i < kHashSlots; ++i) {
                 writtenHash[i] = {};
@@ -207,6 +219,22 @@ struct PassChain {
         }
     }
 };
+
+constexpr bool overlapsIntervals(uint64_t va, uint64_t bytes, const PassChain::VaInterval *iv, uint8_t count)
+{
+    if (!va || !bytes || !count)
+        return false;
+    const uint64_t hi = va <= ~uint64_t(0) - bytes ? va + bytes : ~uint64_t(0);
+    uint32_t loIdx = 0, hiIdx = count;
+    while (loIdx < hiIdx) {
+        const uint32_t mid = (loIdx + hiIdx) >> 1;
+        if (iv[mid].hi <= va)
+            loIdx = mid + 1;
+        else
+            hiIdx = mid;
+    }
+    return loIdx < count && iv[loIdx].lo < hi;
+}
 
 constexpr bool overlapsAny(const HazardImage &image, const HazardImage *list, uint8_t count)
 {
@@ -339,6 +367,21 @@ constexpr PassBarrier passBarrierResult(const PassChain &chain, const PassUses &
                 }
         }
         if (__builtin_expect(nextAllPlain, 1)) {
+            if (__builtin_expect(chain.intervalsValid && !chain.anyImport, 1)) {
+                for (uint8_t s = 0; s < next.sampledCount; s++)
+                    if (overlapsIntervals(next.sampled[s].va, next.sampled[s].bytes, chain.writtenIntervals,
+                                          chain.writtenIntervalCount))
+                        return PassBarrier::PixelOrdered;
+                for (uint8_t w = 0; w < next.writtenCount; w++) {
+                    const HazardImage &target = next.written[w];
+                    if (overlapsIntervals(target.va, target.bytes, chain.writtenIntervals,
+                                          chain.writtenIntervalCount) ||
+                        overlapsIntervals(target.va, target.bytes, chain.sampledIntervals,
+                                          chain.sampledIntervalCount))
+                        return PassBarrier::PixelOrdered;
+                }
+                return PassBarrier::Independent;
+            }
             // Every image in both chain and next is plain with no depth/scratch/VS/explicit hazards, so Drain is
             // unreachable; reverse scan hits the previous pass's target on iteration 0 in chained blur/glass passes.
             for (uint8_t s = 0; s < next.sampledCount; s++) {
@@ -428,9 +471,47 @@ inline bool addOnce(HazardImage *list, uint8_t &count, const HazardImage &image)
     return true;
 }
 
-inline bool addOnceHashed(HazardImage *list, uint8_t &count, PassChain::HashSlot (&table)[PassChain::kHashSlots],
-                          uint16_t gen, const HazardImage &image)
+inline bool insertInterval(PassChain::VaInterval *iv, uint8_t &count, uint64_t va, uint64_t bytes)
 {
+    if (!va || !bytes)
+        return true;
+    if (va > ~uint64_t(0) - bytes)
+        return false;
+    uint64_t lo = va, hi = va + bytes;
+    uint8_t first = 0;
+    while (first < count && iv[first].hi < lo)
+        ++first;
+    uint8_t last = first;
+    while (last < count && iv[last].lo <= hi) {
+        if (iv[last].lo < lo)
+            lo = iv[last].lo;
+        if (iv[last].hi > hi)
+            hi = iv[last].hi;
+        ++last;
+    }
+    if (first == last) {
+        if (count == kChainImages)
+            return false;
+        for (uint8_t i = count; i > first; --i)
+            iv[i] = iv[i - 1];
+        iv[first] = {lo, hi};
+        ++count;
+        return true;
+    }
+    iv[first] = {lo, hi};
+    const uint8_t drop = uint8_t(last - first - 1);
+    if (drop) {
+        for (uint8_t i = uint8_t(first + 1); i + drop < count; ++i)
+            iv[i] = iv[i + drop];
+        count = uint8_t(count - drop);
+    }
+    return true;
+}
+
+inline bool addOnceHashed(HazardImage *list, uint8_t &count, PassChain::HashSlot (&table)[PassChain::kHashSlots],
+                          uint16_t gen, const HazardImage &image, bool &inserted)
+{
+    inserted = false;
     uint64_t h = (image.va >> 12) ^ (image.bytes * 0x9e3779b97f4a7c15ull) ^ (image.importBase >> 12);
     h ^= h >> 33;
     h *= 0xff51afd7ed558ccdull;
@@ -448,6 +529,7 @@ inline bool addOnceHashed(HazardImage *list, uint8_t &count, PassChain::HashSlot
     const uint8_t idx = count++;
     list[idx] = image;
     table[slot] = {gen, idx};
+    inserted = true;
     return true;
 }
 
@@ -457,6 +539,7 @@ inline void advanceChain(PassChain &chain, const PassUses &next, bool drained)
 {
     using pass_hazard_detail::addOnce;
     using pass_hazard_detail::addOnceHashed;
+    using pass_hazard_detail::insertInterval;
     if (drained)
         chain.reset();
     chain.valid = next.known && (drained || chain.valid);
@@ -468,16 +551,31 @@ inline void advanceChain(PassChain &chain, const PassUses &next, bool drained)
     }
     chain.depth = chain.unknownDepth || chain.depthCount > 0;
     for (uint8_t w = 0; w < next.writtenCount && chain.valid; w++) {
-        chain.allWrittenPlain &= next.written[w].plain;
-        chain.valid = addOnceHashed(chain.written, chain.writtenCount, chain.writtenHash, chain.hashGen,
-                                    next.written[w]);
+        const HazardImage &img = next.written[w];
+        chain.allWrittenPlain &= img.plain;
+        bool inserted = false;
+        chain.valid = addOnceHashed(chain.written, chain.writtenCount, chain.writtenHash, chain.hashGen, img, inserted);
+        if (inserted && chain.intervalsValid) {
+            if (img.importBase && img.importBytes)
+                chain.anyImport = true;
+            else if (!insertInterval(chain.writtenIntervals, chain.writtenIntervalCount, img.va, img.bytes))
+                chain.intervalsValid = false;
+        }
     }
     for (uint8_t s = 0; s < next.sampledCount && chain.valid; s++) {
         HazardImage sampled = next.sampled[s];
         if (next.vertexSamples || next.named[s])
             sampled.plain = false;
         chain.allSampledPlain &= sampled.plain;
-        chain.valid = addOnceHashed(chain.sampled, chain.sampledCount, chain.sampledHash, chain.hashGen, sampled);
+        bool inserted = false;
+        chain.valid =
+            addOnceHashed(chain.sampled, chain.sampledCount, chain.sampledHash, chain.hashGen, sampled, inserted);
+        if (inserted && chain.intervalsValid) {
+            if (sampled.importBase && sampled.importBytes)
+                chain.anyImport = true;
+            else if (!insertInterval(chain.sampledIntervals, chain.sampledIntervalCount, sampled.va, sampled.bytes))
+                chain.intervalsValid = false;
+        }
     }
     for (uint8_t k = 0; k < next.scratchCount && chain.valid; k++)
         chain.valid = addOnce(chain.scratch, chain.scratchCount, next.scratch[k]);

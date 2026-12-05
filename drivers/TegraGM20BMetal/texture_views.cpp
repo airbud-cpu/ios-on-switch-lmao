@@ -188,7 +188,7 @@ bool Device::createView(const Texture &of, uint32_t format, Texture &t)
         } else if (!of.sampled) {
             if (of.tic && of.type != fx::kTexOneDBuffer && of.samples == 1) {
                 uint32_t w[8];
-                memcpy(w, tic_.cpu + 32 * of.tic, 32);
+                memcpy(w, headerNow(of.tic), 32);
                 w[0] = f->tic0;
                 setField(w, 150, 150, f->srgb ? 1 : 0);
                 memcpy(tic_.cpu + 32 * t.tic, w, 32);

@@ -12,6 +12,7 @@
 
 #include "cubic.h"
 #include "decoded.h"
+#include "format_standin.h"
 #include "fx/fx_mip_probe.h"
 #include "kernel_texture.h"
 #include "srgb_pair.h"
@@ -315,6 +316,8 @@ struct HeapRecipe {
     uint64_t shapeHash = 0;
     uint32_t kind = 0;  // its compressed kind; 0: not a texture the heap makes compressed
     uint8_t bindSpecial = 0;
+    uint8_t admitSimple = 0;
+    uint8_t passSimple = 0;
     uint8_t sectorPromotion = 0;
     bool made = false;
     bool probed = false;  // kindProbe() as the recipe found it
@@ -344,6 +347,7 @@ constexpr size_t kHeapRecipes = 16;
 struct HeapRecipes {
     HeapRecipe kept[kHeapRecipes];
     size_t next = 0;
+    size_t last = 0;
 };
 
 bool sameShape(const gm20b::shapes::TextureShape &a, const gm20b::shapes::TextureShape &b)
@@ -360,11 +364,21 @@ const HeapRecipe &heapRecipe(const gm20b::shapes::TextureShape &shape, MTLTextur
     static thread_local HeapRecipes recipes;
     const bool probed = kindProbe();
     const uint8_t promotion = sectorPromotionProbe();
-    for (const HeapRecipe &r : recipes.kept)
-        if (r.made && r.probed == probed && r.sectorPromotion == promotion && r.resourceOptions == resourceOptions &&
-            r.allowOptimized == allowOptimized && r.compressionType == compressionType && sameShape(r.shape, shape))
-            return r;
-    HeapRecipe &r = recipes.kept[recipes.next++ % kHeapRecipes];
+    const auto matches = [&](const HeapRecipe &r) {
+        return r.made && r.probed == probed && r.sectorPromotion == promotion && r.resourceOptions == resourceOptions &&
+               r.allowOptimized == allowOptimized && r.compressionType == compressionType && sameShape(r.shape, shape);
+    };
+    if (__builtin_expect(matches(recipes.kept[recipes.last]), 1))
+        return recipes.kept[recipes.last];
+    for (size_t i = 0; i < kHeapRecipes; ++i) {
+        if (matches(recipes.kept[i])) {
+            recipes.last = i;
+            return recipes.kept[i];
+        }
+    }
+    const size_t idx = recipes.next++ % kHeapRecipes;
+    recipes.last = idx;
+    HeapRecipe &r = recipes.kept[idx];
     r = {};
     r.shape = shape;
     r.resourceOptions = resourceOptions;
@@ -405,6 +419,13 @@ const HeapRecipe &heapRecipe(const gm20b::shapes::TextureShape &shape, MTLTextur
                 r.computeMeta.hasFormatInfo = true;
             }
             r.bindSpecial = gm20b::rawSrgbVariantFormat(r.prepared.format) ? 2 : 1;
+            r.admitSimple = 1;
+            r.passSimple =
+                (r.prepared.renderable && !r.prepared.zeta && r.prepared.format != 263 && r.prepared.samples == 1 &&
+                 r.prepared.type != gm20b::fx::kTexOneDBuffer &&
+                 gm20b::xrForm(r.prepared.format) == gm20b::XrForm::None && !gm20b::formatStandIn(r.prepared.format))
+                    ? 1
+                    : 2;
             uint64_t h = 0xcbf29ce484222325ull;
             const auto mix = [&](uint64_t v) {
                 h ^= v;
@@ -738,11 +759,13 @@ bool gm20bRecycleHeapTexture(SwitchMetalTexture *t)
                     t->_kind = SwitchMetalTexturePool;
                     bool roomExceeded = false;
                     if (gRM->raw->createPreparedHeapCompressed(r.prepared, t->_raw, _arena - 1, usedAfter, _size,
-                                                               &roomExceeded, &shell)) {
+                                                               &roomExceeded, &shell, true)) {
                         t->_gm20bOk = true;
                         t->_heap = self;
                         t->_heapBytes = r.bytes;
                         t->_bindSpecial.store(r.bindSpecial, std::memory_order_relaxed);
+                        t->_admitSimple.store(r.admitSimple, std::memory_order_relaxed);
+                        t->_passSimple.store(r.passSimple, std::memory_order_relaxed);
                         if (idSwiz) {
                             t->_computeMeta = r.computeMeta;
                             t->_computeMetaReady.store(true, std::memory_order_relaxed);
@@ -753,9 +776,7 @@ bool gm20bRecycleHeapTexture(SwitchMetalTexture *t)
                         }
                         if (!shell.empty())
                             destroyRecycledShell(shell);
-                        const gm20b::Texture::StorageRange storage = t->_raw.storageRange();
-                        gm20bHeapHold(self, {storage.bytes ? storage.va : t->_raw.va, storage.bytes ? storage.bytes : 1,
-                                             false, false});
+                        gm20bHeapHold(self, {t->_raw.va, r.bytes ? r.bytes : 1, false, false});
                         if (!idSwiz)
                             applyDirectSwizzle(t, swiz);
                         return (id<MTLTexture>)t;
@@ -766,7 +787,8 @@ bool gm20bRecycleHeapTexture(SwitchMetalTexture *t)
                         return nil;
                     }
                 }
-                if (!t) {
+                const bool freshObj = (t == nil);
+                if (freshObj) {
                     t = gm20bNewTextureObject();
                     t->_device = _device;
                     t->_props = desc;
@@ -774,13 +796,16 @@ bool gm20bRecycleHeapTexture(SwitchMetalTexture *t)
                     t->_kind = SwitchMetalTexturePool;
                 }
                 if (!gRM->raw->createPreparedHeapArena(_arena - 1, r.prepared, t->_raw,
-                                                       _used.load(std::memory_order_relaxed), _size, &shell)) {
+                                                       _used.load(std::memory_order_relaxed), _size, &shell,
+                                                       freshObj)) {
                     destroyRecycledShell(shell);
                     return nil;
                 }
                 t->_gm20bOk = true;
                 t->_heap = self;
                 t->_bindSpecial.store(r.bindSpecial, std::memory_order_relaxed);
+                t->_admitSimple.store(r.admitSimple, std::memory_order_relaxed);
+                t->_passSimple.store(r.passSimple, std::memory_order_relaxed);
                 if (idSwiz) {
                     t->_computeMeta = r.computeMeta;
                     t->_computeMetaReady.store(true, std::memory_order_relaxed);

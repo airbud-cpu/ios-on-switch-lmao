@@ -625,9 +625,11 @@ void RenderEncoder::end()
                                                  zs.clearStencil && zetaHasStencil(zs.texture->format)) &
                                        ~ownZetaCleared
                                  : 0;
-    zetaClearValues(p, zsBits & 1, zs.depth, zsBits & 2, zs.stencil);
-    if (zsBits & 1)
-        d.clearZbcDepth(*zs.texture, areaW_ >= zs.texture->width && areaH_ >= zs.texture->height, zs.depth);
+    if (__builtin_expect(zsBits != 0, 0)) {
+        zetaClearValues(p, zsBits & 1, zs.depth, zsBits & 2, zs.stencil);
+        if (zsBits & 1)
+            d.clearZbcDepth(*zs.texture, areaW_ >= zs.texture->width && areaH_ >= zs.texture->height, zs.depth);
+    }
     // A mixed pass's colour is cleared with its zeta deselected and target-independent rasterisation off: under the mode,
     // beside the four-sample zeta, its CLEAR_SURFACE is class error 0x124 (INVALID_TIR_COMBINATION02, gv100
     // dev_graphics.ref.txt; gpu.gm20b.mixed_samples on the device). The zeta is cleared in its own sample layout after.

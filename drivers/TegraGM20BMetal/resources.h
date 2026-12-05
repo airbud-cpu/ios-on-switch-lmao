@@ -359,6 +359,7 @@ struct Texture {
     // whatever either driver writes into a level is the level.
     struct Chain {
         fx::MipChain layout;
+        uint64_t layoutHash = 0;
         uint64_t va = 0;
         uint32_t fmt2d = 0;  // the 2D engine's surface format (fx::twodChainFormat); 0: it makes none of its steps
         uint32_t levelTic[fx::kMaxLevels] = {};  // a view of each level alone (Device::levelTic), made on first use

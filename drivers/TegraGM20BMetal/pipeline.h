@@ -194,6 +194,10 @@ struct Pipeline {
     // the fragment slots its programs read two-plane RGB10A8_2P_XR10 textures at through their header pairs (PackPipeline)
     uint16_t xrSlots = 0;
     uint16_t writtenSlots = 0;  // the fragment slots its programs write textures at (written_textures.h)
+    uint32_t useTexLo[2] = {};
+    uint32_t useBufRead[2] = {}, useBufWrite[2] = {};
+    uint16_t useSamp[2] = {};
+    bool useMasksExact = false;
     Pipeline *turnedTwin = nullptr;
     const TurnedSource *turnedSource = nullptr;  // a runtime record's turned variant, built at its first turned draw
     // its vertex program writes memory (SPH DOES_GLOBAL_STORE), which a reach twin or bands would write again

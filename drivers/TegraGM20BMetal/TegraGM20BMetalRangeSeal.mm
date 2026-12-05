@@ -166,7 +166,7 @@ bool SwitchMetalRangeEncode::endEncoders()
 // The open encoders ended, their resolves and stand-ins after them
 bool SwitchMetalRangeEncode::closeEncoders()
 {
-    const bool closing = re_ || be_ || ce_;
+    const bool closing = re_ || be_ || ceActive_;
     passDrew_ = rc_->draws != passDraws_;
     if (re_)
         re_->end();
@@ -176,10 +176,16 @@ bool SwitchMetalRangeEncode::closeEncoders()
         return false;
     if (be_)
         be_->end();
-    if (ce_) {
-        ce_->end();
-        ce_.reset();
-        endKernelShadows();
+    if (ceActive_) {
+        ce_.end();
+        ceActive_ = false;
+        if (__builtin_expect(encoderShadows_, 0)) {
+            endKernelShadows();
+        } else {
+            if (__builtin_expect(!fresh_.empty(), 0))
+                fresh_.clear();
+            encoderTracked_ = false;
+        }
     }
     if (re_ && turned_.active() && !turned_.end(*rc_, why_)) {
         gm20bPassWorkFails(cb_, ahead_, *why_, MTLCommandBufferErrorInternal);

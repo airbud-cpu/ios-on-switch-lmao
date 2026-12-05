@@ -908,6 +908,43 @@ void Device::build(Pipeline &pl, const PackPipeline &pp, const PlacedProgram &vs
                                : 0u;
     pl.xrSlots = pp.xrSlots;
     pl.writtenSlots = writtenSlots(pp);
+    {
+        bool exact = pl.writtenSlots == 0 && (pp.rootSlots[0] | pp.rootSlots[1]) < (1u << 31);
+        for (uint32_t k = 0; k < pl.entries.size(); ++k) {
+            const PackEntry &e = pl.entries[k];
+            if (e.kind == EntryUbo) {
+                if (e.stage >= 1 && e.stage <= 2 && e.slot < 31) {
+                    const uint32_t st = e.stage - 1;
+                    pl.useBufRead[st] |= 1u << e.slot;
+                    if (bufferStorage(e))
+                        pl.useBufWrite[st] |= 1u << e.slot;
+                }
+            } else {
+                if (e.kind == EntryTexture || e.kind == EntryTexture3d) {
+                    if (e.slot < 32)
+                        pl.useTexLo[handleStage(e)] |= 1u << e.slot;
+                    else if (e.slot < kStageTextures)
+                        exact = false;
+                }
+                if ((e.kind == EntryTexture || e.kind == EntryTexture3d || e.kind == EntrySamplerOnly) &&
+                    e.samplerKind == SamplerSlot && e.sampler < kStageSamplers) {
+                    if (e.sampler < 16)
+                        pl.useSamp[handleStage(e)] |= uint16_t(1u << e.sampler);
+                    else
+                        exact = false;
+                }
+            }
+        }
+        if (pp.vertexSlot < 31 && pp.vertexStride)
+            pl.useBufRead[0] |= 1u << pp.vertexSlot;
+        for (uint32_t st = 0; st < 2; ++st) {
+            const uint32_t rs = pp.rootSlots[st] & ((1u << 31) - 1u);
+            pl.useBufRead[st] |= rs;
+            if (pl.writesMemory[st])
+                pl.useBufWrite[st] |= rs;
+        }
+        pl.useMasksExact = exact;
+    }
     pl.own = isOwnState(pp.keyHash);
     pl.genericState = caCatchAllKey(keyString);
     pl.rec = &pp;

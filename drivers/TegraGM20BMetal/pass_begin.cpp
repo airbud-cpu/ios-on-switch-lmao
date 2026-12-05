@@ -207,7 +207,6 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
     e.dev_ = dev_;
     e.mayFetch_ = pass.mayFetch;
     SWITCH_METAL_PROFD(e.prologueMark_ = dev_->spans_.reserve());
-    SWITCH_METAL_DIAGNOSTIC(if (drawTimes_) e.timePassBegin());
     const Texture *const t0 = pass.count == 1 ? pass.color[0].texture : nullptr;
     if (__builtin_expect(t0 && !pass.depthStencil.texture && !pass.hiddenZeta && !pass.separate.stencil &&
                              pass.layers <= 1 && t0->blockLinear && t0->renderable && !t0->memoryless &&
@@ -229,6 +228,7 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
         e.pass_.drawn = pass.drawn;
         e.pass_.metalDraws = pass.metalDraws;
         e.pass_.mayFetch = pass.mayFetch;
+        SWITCH_METAL_DIAGNOSTIC(if (drawTimes_) e.timePassBegin());
         e.samples_ = 1;
         e.rasterSamples_ = 1;
         e.areaW_ = pass.width ? std::min(t0->width, pass.width) : t0->width;
@@ -298,6 +298,7 @@ RenderEncoder *CommandBuffer::render(const PassDesc &pass, const char **why)
     }
     const PassMemorylessHints memorylessHints = std::exchange(gPassMemorylessHints, {});
     e.pass_.copyActiveFrom(pass);
+    SWITCH_METAL_DIAGNOSTIC(if (drawTimes_) e.timePassBegin());
     // the render hardware takes one memory layout for all of a pass's color targets (nvk_rendering_linear): block-linear when
     // one of them is, or is a pitch target the hardware cannot take (rendered through a shadow either way), or beside a zeta,
     // its pitch ones then rendered through block-linear shadows as NVK does, or when every one is memoryless; memoryless ones

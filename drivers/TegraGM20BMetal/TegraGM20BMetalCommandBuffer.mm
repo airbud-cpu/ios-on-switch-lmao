@@ -138,7 +138,7 @@ static void commandBufferDropped(void *object)
 // there too.
 void gm20bPoolCommandBuffers()
 {
-    if (!gm20bPoolInstances([SwitchMetalCommandBuffer class], commandBufferDropped, true))
+    if (!gm20bPoolInstances([SwitchMetalCommandBuffer class], commandBufferDropped))
         os_log_error(gm20bLog(), "SwitchMetal: command buffers are not pooled");
 }
 
@@ -232,6 +232,47 @@ static void emitDrawBindingUses(const SwitchMetalCommandPlan &plan, const gm20b:
     const auto slotOf = [](void *ptr) -> uint32_t {
         return ((__bridge SwitchMetalObject *)ptr)->_stampSlot.load(std::memory_order_relaxed);
     };
+    if (__builtin_expect(native->useMasksExact, 1)) {
+        if (hasBuffers) {
+            for (uint32_t st = 0; st < 2; ++st) {
+                uint32_t mask = native->useBufRead[st];
+                if (!mask)
+                    continue;
+                const auto &bufs = plan.buffers[st].current();
+                const uint32_t wmask = native->useBufWrite[st];
+                for (; mask; mask &= mask - 1) {
+                    const uint32_t slot = uint32_t(__builtin_ctz(mask));
+                    const auto &binding = bufs[slot];
+                    if (binding.source == gm20b::BufferBinding::Source::Buffer && binding.object)
+                        emit(binding.object,
+                             uint8_t(gm20b::ResourceUse::Read | ((wmask >> slot & 1u) ? gm20b::ResourceUse::Write : 0)),
+                             slotOf(binding.object));
+                }
+            }
+        }
+        for (uint32_t st = 0; st < 2; ++st) {
+            if (native->useTexLo[st]) {
+                const auto &texTable = plan.textures[st].current();
+                uint32_t mask =
+                    native->useTexLo[st] & gm20b::SlotMaskWords<gm20b::TextureSnapshots::Mask>::word(texTable.set, 0);
+                for (; mask; mask &= mask - 1) {
+                    const uint32_t slot = uint32_t(__builtin_ctz(mask));
+                    if (void *tex = texTable.objects[slot])
+                        emit(tex, uint8_t(gm20b::ResourceUse::Read | gm20b::ResourceUse::Sample), slotOf(tex));
+                }
+            }
+            if (native->useSamp[st]) {
+                const auto &sampTable = plan.samplers[st].current();
+                uint16_t mask = uint16_t(native->useSamp[st] & sampTable.set);
+                for (; mask; mask &= uint16_t(mask - 1)) {
+                    const uint32_t slot = uint32_t(__builtin_ctz(mask));
+                    if (void *samp = sampTable.objects[slot])
+                        emit(samp, gm20b::ResourceUse::Read, slotOf(samp));
+                }
+            }
+        }
+        return;
+    }
     const auto &record = *native->rec;
     const gm20b::SetEntries &entries = native->entries;
     for (uint32_t i = 0; i < entries.size(); ++i) {

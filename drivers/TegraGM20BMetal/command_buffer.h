@@ -63,10 +63,7 @@ struct CommandBufferScratch {
     SplitReuse splitReuse;
     BufferWrites bufferWrites;
     BufferWrites textureWrites;
-    uint64_t zcullChannelGen = 0;
-    uint8_t zcullRegionCommitted = 0;
     uint32_t zcullSlotZFormat[4] = {~0u, ~0u, ~0u, ~0u};
-    uint32_t zcullSlotZFormatCommitted[4] = {~0u, ~0u, ~0u, ~0u};
     HeldSegment heldSegmentAtBegin;
     uint32_t scrubBlits = 0;
 };
@@ -397,7 +394,10 @@ private:
     PushBatches segments_;
     BatchWork batchWork_;
     uint64_t batchLimit() const;
-    std::unique_ptr<CommandBufferScratch> scratch_ = std::make_unique<CommandBufferScratch>();
+    std::unique_ptr<CommandBufferScratch> scratch_;
+    uint64_t zcullChannelGen_ = 0;
+    uint8_t zcullRegionCommitted_ = 0;
+    uint32_t zcullSlotZFormatCommitted_[4] = {~0u, ~0u, ~0u, ~0u};
     std::vector<Texture *> backings_;  // memoryless backings it uses
 
     struct HeapUse {

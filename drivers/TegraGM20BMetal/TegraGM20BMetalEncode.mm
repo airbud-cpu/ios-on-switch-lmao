@@ -275,9 +275,10 @@ __attribute__((objc_externally_retained)) bool SwitchMetalRangeEncode::open(Swit
     for (size_t at = from; at-- > 0;) {
         const Cmd c = cb->_plan.legacy(at);
         if (c.op == OpCompute) {
-            ce_.emplace(*rc_, d);
+            ce_.open(*rc_, d);
+            ceActive_ = true;
             serialCompute_ = c.a == MTLDispatchTypeSerial;
-            ce_->setSerial(serialCompute_);
+            ce_.setSerial(serialCompute_);
             computeUnit_ = true;
         }
         if (c.op == OpCompute || c.op == OpRender || c.op == OpBlit || c.op == OpEnd)
@@ -860,7 +861,7 @@ void SwitchMetalRangeEncode::reset()
     ended_ = halt_ = 0;
     firstContents_.reset();
     counters_.reset();
-    ce_.reset();
+    ceActive_ = false;
     re_ = nullptr;
     be_ = nullptr;
     rc_ = nullptr;

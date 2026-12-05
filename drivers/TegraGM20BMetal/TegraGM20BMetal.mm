@@ -13,6 +13,7 @@
 #import "TegraGM20BMetalIndirect.h"
 #include "heap_fit.h"
 #include "limits_fill.h"
+#include "object_pool.h"
 
 #include <algorithm>
 #include <functional>
@@ -148,10 +149,13 @@ uint32_t gm20bAssignStampSlot(__unsafe_unretained SwitchMetalObject *object)
 
 void gm20bReleaseStampSlot(uint32_t slot)
 {
-    ThreadStampSlotCache &tc = threadStampSlots();
-    if (tc.count < ThreadStampSlotCache::kCap) {
-        tc.slots[tc.count++] = slot;
-        return;
+    constexpr uint32_t kThreadCacheMaxSlot = 256u;
+    if (slot < kThreadCacheMaxSlot) {
+        ThreadStampSlotCache &tc = threadStampSlots();
+        if (tc.count < ThreadStampSlotCache::kCap) {
+            tc.slots[tc.count++] = slot;
+            return;
+        }
     }
     std::lock_guard<gm20b::UnfairMutex> l(gStampSlotLock);
     gFreeStampSlots.push_back(slot);
@@ -697,6 +701,8 @@ id<MTLDevice> metal_device_open(const char *packPath, uint64_t stack, uint64_t r
             gRM->raw->trimArenas(gRM->committed);
             if (!light) {
                 releaseRecordings(!renderServer);
+                if (!renderServer)
+                    gm20bDrainObjectPools();
                 gm20bTrimCompiledLibraries();
                 if (gRM->completion)
                     gRM->completion->trim();

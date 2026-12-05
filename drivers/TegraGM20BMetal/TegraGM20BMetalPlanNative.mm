@@ -110,9 +110,10 @@ struct NativePlanSink {
             render->setNamedBytesFast(int(stage), slot, chunk.va + binding.offset, binding.length, cpu, chunk.va);
             return;
         }
-        if (stage == 3)
-            compute->setBufferStride(slot, binding.stride);
-        else if (stage == 1)
+        if (stage == 3) {
+            if (__builtin_expect(binding.stride != gm20b::kStaticStride || compute->hasTouchedStrides(), 0))
+                compute->setBufferStride(slot, binding.stride);
+        } else if (stage == 1)
             render->setVertexStride(slot, binding.stride);
         if (binding.source == gm20b::BufferBinding::Source::Offset) {
             if (stage == 3)
@@ -128,9 +129,14 @@ struct NativePlanSink {
         if (binding.source == gm20b::BufferBinding::Source::Bytes) {
             SWITCH_METAL_ENCODE_SPAN(Uniforms);
             const gm20b::Buffer &chunk = bytesChunks[binding.chunk];
-            if (!chunk.wc)
+            if (__builtin_expect(!chunk.wc, 0))
                 commands.clean(chunk.cpu + binding.offset, std::max<uint32_t>((binding.length + 255) & ~255u, 256));
-            compute->setBytesAt(slot, chunk.va + binding.offset, binding.length, &chunk);
+            if (__builtin_expect(!namedBytesChunk || *namedBytesChunk != binding.chunk, 0)) {
+                commands.use(chunk, false);
+                if (namedBytesChunk)
+                    *namedBytesChunk = binding.chunk;
+            }
+            compute->setNamedBytesAt(slot, chunk.va + binding.offset, binding.length, chunk.va);
             return;
         }
         __unsafe_unretained SwitchMetalBuffer *object = (__bridge SwitchMetalBuffer *)binding.object;
@@ -300,6 +306,23 @@ encodePlannedDrawState(SwitchMetalCommandBuffer *cb, uint32_t stateIndex, gm20b:
                         own ? cb->_plan.viewArrays.ownData() : cb->_plan.viewArrays.data(),
                         namedBytesChunk};
     gm20b::applyRenderState(cb->_plan, stateIndex, cursor, sink, own);
+}
+
+__attribute__((objc_externally_retained)) void
+encodePlannedKernelState(SwitchMetalCommandBuffer *cb, uint32_t stateIndex, gm20b::CommandBuffer &commands,
+                         gm20b::ComputeEncoder *compute, gm20b::StateCursor &cursor, bool own, uint32_t *namedBytesChunk)
+{
+    if (cursor.compute == stateIndex)
+        return;
+    NativePlanSink sink{cb,
+                        commands,
+                        nullptr,
+                        compute,
+                        own ? cb->_bytes.chunks.ownData() : cb->_bytes.chunks.data(),
+                        own ? cb->_shadow.ownData() : cb->_shadow.data(),
+                        own ? cb->_plan.viewArrays.ownData() : cb->_plan.viewArrays.data(),
+                        namedBytesChunk};
+    gm20b::applyKernelState(cb->_plan, stateIndex, cursor, sink, own);
 }
 
 __attribute__((objc_externally_retained)) void
