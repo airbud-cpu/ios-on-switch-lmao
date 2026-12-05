@@ -85,6 +85,7 @@ pub struct RawVariant {
     pub assume: u32,
     pub program: RawProgram,
     pub memory: u32,
+    pub split: Option<RawSplit>,
 }
 
 #[derive(Clone, Debug)]
@@ -127,7 +128,7 @@ pub struct RawKernelRecord {
     pub program_id: String,
     pub samplers: Vec<[u32; 8]>,
     pub spill: Vec<u32>,
-    pub facts: Option<(u32, u32, u32)>,
+    pub facts: Option<(u32, u32, u32, u32)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -316,13 +317,14 @@ pub fn read_records_bytes(bytes: &[u8], source: &str) -> Result<BucketRecords> {
                 krec.samplers = r.headers()?;
                 krec.spill = r.words()?;
                 let facts_raw = r.blob()?;
-                if facts_raw.len() != 12 {
+                if facts_raw.len() != 16 {
                     return Err(LinkError::Invalid(format!("{source}: bad DKRN facts")));
                 }
                 krec.facts = Some((
                     u32::from_le_bytes(facts_raw[0..4].try_into().expect("4")),
                     u32::from_le_bytes(facts_raw[4..8].try_into().expect("4")),
                     u32::from_le_bytes(facts_raw[8..12].try_into().expect("4")),
+                    u32::from_le_bytes(facts_raw[12..16].try_into().expect("4")),
                 ));
             }
             out.kernels.push(krec);
@@ -392,10 +394,27 @@ pub fn read_records_bytes(bytes: &[u8], source: &str) -> Result<BucketRecords> {
                 let assume = r.u32()?;
                 let prog = r.program()?;
                 let memory = r.u32()?;
+                let split = if r.u32()? != 0 {
+                    let split_rec = r.blob()?.to_vec();
+                    if split_rec.len() != PACK_SPLIT_BYTES {
+                        return Err(LinkError::Invalid(format!(
+                            "{source}: bad DREC variant split size {} (expected {PACK_SPLIT_BYTES})",
+                            split_rec.len()
+                        )));
+                    }
+                    let split_progs = [r.program()?, r.program()?];
+                    Some(RawSplit {
+                        record: split_rec,
+                        programs: split_progs,
+                    })
+                } else {
+                    None
+                };
                 rec.variants.push(RawVariant {
                     assume,
                     program: prog,
                     memory,
+                    split,
                 });
             }
             rec.iterated = r.utf8_blob()?;

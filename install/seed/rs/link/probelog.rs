@@ -115,10 +115,16 @@ pub(crate) fn load_init_records(path: &Path) -> Result<Vec<(u16, u16, u32, u32)>
 
 pub(crate) fn split_identities(states: &mut [RawStateRecord]) {
     let mut variants: HashMap<String, HashSet<Vec<u8>>> = HashMap::new();
-    let mut identities: Vec<(String, Vec<u8>)> = Vec::with_capacity(states.len());
-    for rec in states.iter() {
-        let whole = rec.programs[1].program_id();
-        let identity = if let Some(split) = &rec.split {
+    let mut entries: Vec<(usize, Option<usize>, String, Vec<u8>)> = Vec::with_capacity(states.len());
+    let mut record = |state_idx: usize,
+                      var_idx: Option<usize>,
+                      prog: &crate::records::RawProgram,
+                      split: Option<&crate::records::RawSplit>| {
+        if prog.image.is_empty() {
+            return;
+        }
+        let whole = prog.program_id();
+        let identity = if let Some(split) = split {
             let mut id = split.record.clone();
             for p in &split.programs {
                 id.extend_from_slice(&p.program_id_u64().to_be_bytes());
@@ -128,12 +134,22 @@ pub(crate) fn split_identities(states: &mut [RawStateRecord]) {
             Vec::new()
         };
         variants.entry(whole.clone()).or_default().insert(identity.clone());
-        identities.push((whole, identity));
+        entries.push((state_idx, var_idx, whole, identity));
+    };
+    for (state_idx, rec) in states.iter().enumerate() {
+        record(state_idx, None, &rec.programs[1], rec.split.as_ref());
+        for (var_idx, v) in rec.variants.iter().enumerate() {
+            record(state_idx, Some(var_idx), &v.program, v.split.as_ref());
+        }
     }
-    for (rec, (whole, identity)) in states.iter_mut().zip(identities) {
+    for (state_idx, var_idx, whole, identity) in entries {
         if variants[&whole].len() > 1 {
-            rec.programs[1].identity = identity;
-            rec.programs[1].storage_id = Some(whole);
+            let target = match var_idx {
+                None => &mut states[state_idx].programs[1],
+                Some(v) => &mut states[state_idx].variants[v].program,
+            };
+            target.identity = identity;
+            target.storage_id = Some(whole);
         }
     }
 }

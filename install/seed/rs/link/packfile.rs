@@ -25,6 +25,7 @@ pub const NO_PROGRAM: u32 = 0xFFFF_FFFF;
 pub const TIER_ALIGN: usize = 128 << 10;
 pub const ENTRY_COMPARES: u8 = 1;
 pub const ENTRY_ARRAY_VIEW: u8 = 2;
+pub const ENTRY_RAW_UNORM: u8 = 4;
 pub const STREAM_BIND_STRIDE: u8 = 0x80;
 pub const V20_FAR_AT: usize = 13;
 pub const V22_SPILL_HIGH: usize = 34;
@@ -54,6 +55,7 @@ pub enum PipelineEntry {
         smp: Option<(u8, u8)>,
         compare: bool,
         array_view: bool,
+        raw_unorm: bool,
     },
 }
 
@@ -275,6 +277,37 @@ pub fn variant_name(key: &str) -> &str {
         }
     }
     &key[end..]
+}
+
+pub fn quartzcore_flags(key: &str) -> u32 {
+    let vname = variant_name(key);
+    let state = if vname.is_empty() {
+        key
+    } else {
+        &key[..key.len() - vname.len()]
+    };
+    let Some(bar1) = state.find(" | v ") else {
+        return 0;
+    };
+    if state.contains(" | air ") || state.contains(" | l ") {
+        return 0;
+    }
+    let after_v = &state[bar1 + 5..];
+    if let Some(bar2_rel) = after_v.find(" | ") {
+        let rest = &after_v[bar2_rel + 3..];
+        if !rest.contains(" | ") {
+            let pair = format!("{} | {rest}", after_v[..bar2_rel].trim_end());
+            if own_states().contains_key(&pair) {
+                return 0;
+            }
+        }
+    }
+    let vertex = after_v.split_once(' ').map_or(after_v, |(v, _)| v);
+    512 | if vertex.starts_with("fixed_vert_") && vertex.ends_with("_spc") {
+        1024
+    } else {
+        0
+    }
 }
 
 pub fn key_hash_str(raw: &str, vname: &str) -> u64 {

@@ -227,7 +227,7 @@ private:
 
 gm20b::DirectTranslatorCore offlineTranslator();
 bool kernelCompiles(const ComputeDescriptor &d, std::string &why);
-bool kernelFacts(const ComputeDescriptor &d, uint32_t facts[3], std::string &why);
+bool kernelFacts(const ComputeDescriptor &d, std::array<uint32_t, 4> &facts, std::string &why);
 bool renderReflection(const RenderDescriptor &d, std::string &blob, std::string &why);
 bool computeReflection(const ComputeDescriptor &d, std::string &blob, std::string &why);
 bool readWholeFile(const std::string &path, std::string &out, std::string &err);

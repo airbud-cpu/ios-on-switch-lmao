@@ -6,11 +6,13 @@ use crate::Error;
 pub const BOOT_DIR: &str = "switchroot/ios";
 pub const INI: &str = "bootloader/ini/ios.ini";
 pub const ICON: &str = "bootloader/res/icon_ios_hue.bmp";
+/// Spotlight's own marker keeping iPadOS's index agent off the FAT volume (bootfiles.h SWITCH_NEVER_INDEX).
+pub const NEVER_INDEX: &str = ".metadata_never_index";
 /// The user's boot arguments, which the loader reads beside the boot files and no package ships.
 pub const BOOT_ARGS: &str = "bootargs.txt";
 
-/// `path` is `switchroot/ios/<name>` (never the user's bootargs.txt), `ios.ini` or the icon. FAT names compare
-/// without case, so the checks do too.
+/// `path` is `switchroot/ios/<name>` (never the user's bootargs.txt), `ios.ini`, the icon, or `.metadata_never_index`.
+/// FAT names compare without case, so the checks do too.
 pub fn check(path: &str) -> Result<(), Error> {
     let refuse = |why| {
         Err(Error::Refused {
@@ -21,7 +23,7 @@ pub fn check(path: &str) -> Result<(), Error> {
     if path.contains('\\') || path.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
         return refuse("not a plain relative path");
     }
-    if path.eq_ignore_ascii_case(INI) || path.eq_ignore_ascii_case(ICON) {
+    if path.eq_ignore_ascii_case(INI) || path.eq_ignore_ascii_case(ICON) || path.eq_ignore_ascii_case(NEVER_INDEX) {
         return Ok(());
     }
     match path.rsplit_once('/') {

@@ -12,6 +12,7 @@ const BUFFER_KIND: u8 = 0;
 const TEXTURE_KIND: u8 = 1;
 const SAMPLER_KIND: u8 = 2;
 const TEXTURE_PLANE_KIND: u8 = 6;
+const KIND_MASK: u8 = 0xF;
 const TWO_PLANES: &str = "xr2p";
 const FACTS_ONLY_TAG: &str = " | tg=0,0,0 | ";
 
@@ -53,6 +54,7 @@ pub struct ComputeFacts {
     pub max_threads: u32,
     pub execution_width: u32,
     pub static_memory: u32,
+    pub flags: u32,
 }
 
 fn texel_bytes(comp: u32) -> Option<u8> {
@@ -96,14 +98,15 @@ pub fn views_other_texel_size(key: &str, entries: &[KernelEntry]) -> Vec<u8> {
     }
     let mut other = Vec::new();
     for e in entries {
-        if (e.kind != TEXTURE_KIND && e.kind != TEXTURE_PLANE_KIND) || e.window == 0 {
+        let kind = e.kind & KIND_MASK;
+        if (kind != TEXTURE_KIND && kind != TEXTURE_PLANE_KIND) || e.window == 0 {
             continue;
         }
         let texel = texel_bytes(e.window & 0x7F);
         let slot = e.slot & !TEXTURE_ARRAY_FLAG;
         let fmt = if planes.contains(&slot) {
-            Some(if e.kind == TEXTURE_KIND { 4 } else { 1 })
-        } else if e.kind == TEXTURE_PLANE_KIND {
+            Some(if kind == TEXTURE_KIND { 4 } else { 1 })
+        } else if kind == TEXTURE_PLANE_KIND {
             other.push(slot);
             continue;
         } else {
@@ -292,7 +295,7 @@ pub fn state_facts(records: &[RawKernelRecord]) -> crate::Result<Vec<ComputeFact
         if rec.outcome != 0 {
             continue;
         }
-        let Some((max_threads, execution_width, static_memory)) = rec.facts else {
+        let Some((max_threads, execution_width, static_memory, flags)) = rec.facts else {
             continue;
         };
         let state = rec.key.split_once(" | tg=").map_or(rec.key.as_str(), |(a, _)| a);
@@ -302,6 +305,7 @@ pub fn state_facts(records: &[RawKernelRecord]) -> crate::Result<Vec<ComputeFact
             max_threads,
             execution_width,
             static_memory,
+            flags,
         };
         if let Some(prev) = by_hash.get(&hash) {
             if prev != &made {

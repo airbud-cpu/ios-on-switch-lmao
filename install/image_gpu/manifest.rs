@@ -10,6 +10,8 @@ use sha2::{Digest, Sha256};
 use crate::Error;
 
 pub const HEADER: &str = "# gpu stage 2 ";
+pub const NOTE_PREFIX: &str = "# ";
+pub const ICON_PIXELS_PREFIX: &str = "# icon pixels ";
 pub const KEXT_PREFIX: &str = "# kext ";
 pub const TREE_MANIFEST: &str = "gpu.stage";
 pub const ADDONS_DIR: &str = "ngpu/addons";
@@ -42,6 +44,7 @@ pub struct PrefFile {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParsedManifest {
     pub form: ManifestForm,
+    pub icon_pixels: Option<String>,
     pub kext: Option<String>,
     pub files: BTreeMap<String, ManifestFile>,
     pub prefs: BTreeMap<String, PrefFile>,
@@ -65,6 +68,7 @@ pub struct FileRecord {
 
 #[derive(Clone, Debug)]
 pub struct GpuStage {
+    pub icon_pixels: Option<String>,
     pub kext: Option<String>,
     pub files: BTreeMap<String, FileRecord>,
     pub prefs: BTreeMap<String, PrefFile>,
@@ -136,12 +140,30 @@ impl ParsedManifest {
             }
         };
 
+        let mut icon_pixels: Option<String> = None;
         let mut kext: Option<String> = None;
         let mut files = BTreeMap::new();
         let mut prefs: BTreeMap<String, PrefFile> = BTreeMap::new();
 
         for (idx, line) in lines.enumerate() {
             let line_no = idx + 2;
+            if let Some(epoch) = line.strip_prefix(ICON_PIXELS_PREFIX) {
+                if epoch.is_empty() || epoch.chars().any(char::is_whitespace) {
+                    return Err(Error::Manifest(format!(
+                        "line {line_no}: empty or malformed # icon pixels epoch"
+                    )));
+                }
+                if let Some(existing) = &icon_pixels {
+                    if existing != epoch {
+                        return Err(Error::Manifest(format!(
+                            "line {line_no}: conflicting # icon pixels epoch ({existing:?} vs {epoch:?})"
+                        )));
+                    }
+                } else {
+                    icon_pixels = Some(epoch.to_owned());
+                }
+                continue;
+            }
             if let Some(digest) = line.strip_prefix(KEXT_PREFIX) {
                 if digest.is_empty() || digest.chars().any(char::is_whitespace) {
                     return Err(Error::Manifest(format!(
@@ -157,6 +179,9 @@ impl ParsedManifest {
                 } else {
                     kext = Some(digest.to_owned());
                 }
+                continue;
+            }
+            if line.starts_with(NOTE_PREFIX) {
                 continue;
             }
 
@@ -224,6 +249,7 @@ impl ParsedManifest {
 
         Ok(Self {
             form,
+            icon_pixels,
             kext,
             files,
             prefs,
@@ -271,6 +297,7 @@ impl GpuStage {
             })
             .collect();
         Ok(Self {
+            icon_pixels: parsed.icon_pixels,
             kext: parsed.kext,
             files,
             prefs: parsed.prefs,
@@ -297,6 +324,7 @@ impl GpuStage {
             );
         }
         Ok(Self {
+            icon_pixels: parsed.icon_pixels,
             kext: parsed.kext,
             files,
             prefs: parsed.prefs,
@@ -322,6 +350,11 @@ impl GpuStage {
     }
 
     pub fn icon_build(&self) -> String {
+        if let Some(pixels) = &self.icon_pixels
+            && !pixels.is_empty()
+        {
+            return hex::encode(Sha256::digest(format!("icon pixels {pixels}\n").as_bytes()));
+        }
         let whole = self.whole_digest();
         match &self.kext {
             Some(kext) if !kext.is_empty() => hex::encode(Sha256::digest(format!("{whole}\n{kext}").as_bytes())),

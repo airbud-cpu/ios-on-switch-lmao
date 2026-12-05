@@ -14,7 +14,7 @@ namespace switch_seed {
 struct ComputeShape {
     uint32_t threads[3] = {};
     uint32_t edge[3] = {};
-    bool regionMode = false;
+    uint8_t regionMode = gm20b::kComputeRegionNone;
     bool factsOnly = false;
     std::string form;
     uint64_t options = 0;
@@ -25,6 +25,7 @@ struct ComputeShape {
     std::string constants;
     bool specialized = false;
     std::string threadgroupMemory;
+    uint32_t imageblock[2] = {};
     std::vector<gm20b::BoundTexture> textures;
     std::vector<gm20b::BoundSampler> samplers;
     std::string stageIn;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -129,6 +130,12 @@ inline void writeRecord(RecordWriter &w, const std::string &key, gm20b::CompileO
         w.u32(v.assume);
         program(v.program);
         w.u32(gm20b::variantSetReads(rec, v.program));
+        w.u32(v.split ? 1u : 0u);
+        if (v.split) {
+            w.bytes(&v.splitRecord, sizeof v.splitRecord);
+            program(v.splitPrograms[0]);
+            program(v.splitPrograms[1]);
+        }
     }
     w.text(iterated);
     w.list(rec.spill);
@@ -160,7 +167,7 @@ inline void writeRecord(RecordWriter &w, const std::string &key, gm20b::CompileO
 }
 
 inline void writeKernel(RecordWriter &w, const std::string &key, gm20b::CompileOutcome outcome, const std::string &why,
-                        const gm20b::ComputeRecord &rec, const uint32_t facts[3])
+                        const gm20b::ComputeRecord &rec, const std::array<uint32_t, 4> &facts)
 {
     if (!writeHead(w, "DKRN", key, outcome, why))
         return;
@@ -170,7 +177,7 @@ inline void writeKernel(RecordWriter &w, const std::string &key, gm20b::CompileO
     w.bytes(rec.cbufType, rec.cbufs);
     w.list(rec.samplers);
     w.list(rec.spill);
-    w.bytes(facts, 3 * sizeof *facts);
+    w.bytes(facts.data(), facts.size() * sizeof(uint32_t));
 }
 
 }  // namespace switch_seed

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "install/seed/cpp/switch_seed_cpp.h"
 
+#include <array>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -330,6 +331,15 @@ extern "C" switch_seed_status_t switch_seed_directpack(const switch_seed_directp
                 kernelsDropped++;
                 continue;
             }
+            if (shape.regionMode == gm20b::kComputeRegionSplit) {
+                std::array<uint32_t, 4> probeFacts = {};
+                std::string factsWhy;
+                if (switch_seed::kernelFacts(desc, probeFacts, factsWhy) &&
+                    (probeFacts[3] & gm20b::kComputeFactsMaskGrid) != 0) {
+                    shape.regionMode = gm20b::kComputeRegionMasked;
+                    shape.edge[0] = shape.edge[1] = shape.edge[2] = 0;
+                }
+            }
             const switch_seed::ComputeShape original = shape;
             switch_seed::eachRegionShape(original, [&](const switch_seed::ComputeShape &region, uint8_t) {
                 const std::string key = switch_seed::computeShapeKey(region, air);
@@ -339,7 +349,7 @@ extern "C" switch_seed_status_t switch_seed_directpack(const switch_seed_directp
                 switch_seed::buildDirectpackDispatch(region, region.threads, ask);
                 gm20b::ComputeRecord rec;
                 std::string kWhy;
-                uint32_t facts[3] = {};
+                std::array<uint32_t, 4> facts = {};
                 const gm20b::CompileOutcome outcome = !switch_seed::kernelFacts(desc, facts, kWhy)
                                                           ? gm20b::CompileOutcome::Refused
                                                           : direct.kernel(&desc, ask->dispatch(), key, rec, kWhy);
@@ -373,7 +383,7 @@ extern "C" switch_seed_status_t switch_seed_directpack(const switch_seed_directp
                 }
                 switch_seed::ComputeDescriptor desc;
                 desc.function = fn;
-                gm20b::KernelDispatchCore ask(ok.threads, {}, false);
+                gm20b::KernelDispatchCore ask(ok.threads, {}, gm20b::kComputeRegionNone);
                 for (uint32_t slot = 0; slot < ok.textures; ++slot) {
                     gm20b::BoundTextureDesc td;
                     td.pixelFormat = ok.formats[slot];
@@ -386,7 +396,7 @@ extern "C" switch_seed_status_t switch_seed_directpack(const switch_seed_directp
                 }
                 gm20b::ComputeRecord rec;
                 std::string kWhy;
-                uint32_t facts[3] = {};
+                std::array<uint32_t, 4> facts = {};
                 const gm20b::CompileOutcome outcome = !switch_seed::kernelFacts(desc, facts, kWhy)
                                                           ? gm20b::CompileOutcome::Refused
                                                           : direct.kernel(&desc, ask.dispatch(), ok.key, rec, kWhy);

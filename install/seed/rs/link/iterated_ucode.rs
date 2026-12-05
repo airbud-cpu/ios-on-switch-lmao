@@ -303,6 +303,10 @@ impl Asm {
         self.emit("ADD", dest, "SRC", b, "SRC", d, "T", 0);
     }
 
+    pub fn add_k(&mut self, dest: &str, b: &str, d: &str, k: u32) {
+        self.emit("ADD", dest, "SRC", b, "SRC", d, "T", k);
+    }
+
     pub fn add_cc(&mut self, dest: &str, b: &str, d: &str, cc: &str) {
         self.emit("ADD", dest, "SRC", b, "SRC", d, cc, 0);
     }

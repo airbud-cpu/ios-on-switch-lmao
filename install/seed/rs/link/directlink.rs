@@ -124,16 +124,20 @@ pub fn link_buckets(cfg: &LinkConfig) -> Result<LinkOutput> {
         }
     }
     let mut found_splits: HashMap<String, SplitRecord> = HashMap::new();
-    for rec in &states {
-        if let Some(split) = &rec.split {
+    let mut add_split = |whole: &RawProgram, split: Option<&crate::records::RawSplit>| -> Result<()> {
+        if let Some(split) = split {
             let fs_id = split.programs[0].program_id();
             let pro_id = split.programs[1].program_id();
             register_program(fs_id.clone(), split.programs[0].clone());
             register_program(pro_id.clone(), split.programs[1].clone());
-            found_splits.insert(
-                rec.programs[1].program_id(),
-                splits::of_record(&split.record, fs_id, pro_id)?,
-            );
+            found_splits.insert(whole.program_id(), splits::of_record(&split.record, fs_id, pro_id)?);
+        }
+        Ok(())
+    };
+    for rec in &states {
+        add_split(&rec.programs[1], rec.split.as_ref())?;
+        for v in &rec.variants {
+            add_split(&v.program, v.split.as_ref())?;
         }
     }
 
@@ -246,6 +250,16 @@ pub fn link_buckets(cfg: &LinkConfig) -> Result<LinkOutput> {
                 let pid = states[i].programs[1].program_id();
                 if split_done.insert(pid.clone()) {
                     fresh_splits.push(pid);
+                }
+            }
+        }
+        for &i in &group_idx {
+            for v in &states[i].variants {
+                if v.split.is_some() && !v.program.image.is_empty() {
+                    let pid = v.program.program_id();
+                    if split_done.insert(pid.clone()) {
+                        fresh_splits.push(pid);
+                    }
                 }
             }
         }

@@ -28,7 +28,7 @@ impl<'d, D: Device> Fat32<'d, D> {
     /// The directory at `path`, made as needed when `create`; None when it is missing and not `create`.
     fn dir(&self, path: &str, create: bool) -> Result<Option<Dir<'_, 'd, D>>, Error> {
         let mut dir = self.vol.root_dir();
-        for component in path.split('/') {
+        for component in path.split('/').filter(|c| !c.is_empty()) {
             dir = match dir.find(component).map_err(fat)? {
                 Some(e) if e.is_directory() => dir.open_dir(component).map_err(fat)?,
                 Some(_) => return Err(Error::Fat(format!("{component} is a file, not a directory"))),
@@ -46,7 +46,7 @@ fn fat(e: hadris_fat::Error) -> Error {
 
 impl<D: Device> Tree for Fat32<'_, D> {
     fn read(&mut self, path: &str) -> Result<Option<Vec<u8>>, Error> {
-        let (parent, name) = path.rsplit_once('/').unwrap();
+        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
         let Some(dir) = self.dir(parent, false)? else {
             return Ok(None);
         };
@@ -57,7 +57,7 @@ impl<D: Device> Tree for Fat32<'_, D> {
     }
 
     fn write(&mut self, path: &str, data: &[u8]) -> Result<(), Error> {
-        let (parent, name) = path.rsplit_once('/').unwrap();
+        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
         let dir = self.dir(parent, true)?.unwrap();
         if let Some(old) = dir.find(name).map_err(fat)? {
             self.vol.delete(&old).map_err(fat)?;

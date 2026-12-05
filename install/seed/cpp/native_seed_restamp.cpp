@@ -391,3 +391,23 @@ extern "C" switch_seed_status_t switch_seed_native_restamp(uint64_t stack_key, c
         return SWITCH_SEED_ERR_COMPILE;
     }
 }
+
+extern "C" uint32_t switch_seed_entry_format(void)
+{
+    return gm20b::kEntryFormat;
+}
+
+extern "C" uint32_t switch_seed_pack_version(void)
+{
+    return gm20b::kPackVersion;
+}
+
+extern "C" size_t switch_seed_pack_pipeline_bytes(void)
+{
+    return sizeof(gm20b::PackPipeline);
+}
+
+extern "C" size_t switch_seed_pack_split_bytes(void)
+{
+    return sizeof(gm20b::PackSplit);
+}

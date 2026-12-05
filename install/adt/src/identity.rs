@@ -61,6 +61,24 @@ const AUDIO_IDENTITY: [&str; 1] = ["acoustic-id"];
 const DISPLAY_GAMUT: &[u8] = b"sRGB\0";
 /// adt_edit.py WHITEPOINT_TYPE.
 const WHITEPOINT_TYPE: &str = "switch-whitepoint-type";
+/// adt_edit.py IPAD_MODEL_NUMBERS.
+const IPAD_MODEL_NUMBERS: &[(&[u8], (&[u8], &[u8]))] = &[
+    (b"iPad7,1\0", (b"MQDA2", b"A1670")),
+    (b"iPad12,1\0", (b"MK2K3", b"A2602")),
+];
+
+fn padded32(value: &[u8]) -> [u8; 32] {
+    assert!(value.len() < 32, "DT identity property exceeds 31 bytes");
+    let mut out = [0u8; 32];
+    out[..value.len()].copy_from_slice(value);
+    out
+}
+
+fn ipad_model_numbers(model: &[u8]) -> Option<(&'static [u8], &'static [u8])> {
+    IPAD_MODEL_NUMBERS
+        .iter()
+        .find_map(|&(key, pair)| (key == model).then_some(pair))
+}
 
 fn apple_node<'a>(apple: &'a Node, path: &str) -> Result<&'a Node, Error> {
     let mut node = apple;
@@ -125,7 +143,12 @@ fn product(tree: &mut Node, apple: &Node) -> Result<(), Error> {
 }
 
 pub(crate) fn give(tree: &mut Node, apple: &Node) -> Result<(), Error> {
-    tree.put("model", apple_value(apple, "/", "model")?);
+    let model = apple_value(apple, "/", "model")?;
+    let (model_number, regulatory_model) =
+        ipad_model_numbers(model).ok_or_else(|| Error::UnknownModel(String::from_utf8_lossy(model).into_owned()))?;
+    tree.put("model", model);
+    tree.put("model-number", padded32(model_number));
+    tree.put("regulatory-model-number", padded32(regulatory_model));
     tree.put("target-type", apple_value(apple, "/", "target-type")?);
     let board = [until_nul(apple_value(apple, "/", "compatible")?), b"\0"].concat();
     let compatible = tree.first("compatible").ok_or(Error::NoCompatible)?.to_vec();

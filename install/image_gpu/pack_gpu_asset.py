@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Pack //gpu:base and //kernel:gpu_kext_digest into a deterministic format-2 GPU release tar.
+"""Pack //gpu:base into a deterministic format-2 GPU release tar.
 
-usage: pack_gpu_asset.py --base <dir> --kext-digest <file> --out <tar>
+usage: pack_gpu_asset.py --base <dir> --out <tar>
 """
 
 import argparse
@@ -11,7 +11,8 @@ import tarfile
 from pathlib import Path, PurePosixPath
 
 HEADER = '# gpu stage 2 tree'
-KEXT_PREFIX = '# kext '
+NOTE_PREFIX = '# '
+ICON_PIXELS_PREFIX = '# icon pixels '
 TREE_MANIFEST = 'gpu.stage'
 REQUIRED_PLUGIN_PATH = 'ngpu/addons/TegraGM20BMetal.bundle/TegraGM20BMetal'
 
@@ -47,14 +48,32 @@ def _parse_file_record(base: Path, manifest_path: Path, line_no: int, fields: li
     return path, mode, raw
 
 
+def _parse_icon_pixels_note(manifest_path: Path, line_no: int, line: str, current: str | None) -> str | None:
+    if not line.startswith(ICON_PIXELS_PREFIX):
+        return current
+    epoch = line[len(ICON_PIXELS_PREFIX) :]
+    if not epoch or any(ch.isspace() for ch in epoch):
+        raise ValueError(f'{manifest_path}:{line_no}: empty or malformed {ICON_PIXELS_PREFIX!r} note')
+    if current is not None and current != epoch:
+        raise ValueError(f'{manifest_path}:{line_no}: conflicting {ICON_PIXELS_PREFIX!r} notes')
+    return epoch
+
+
 def _parse_manifest_body(
     base: Path, manifest_path: Path, lines: list[str]
 ) -> tuple[dict[str, tuple[int, bytes]], list[str]]:
     files: dict[str, tuple[int, bytes]] = {}
     body: list[str] = []
+    icon_pixels: str | None = None
+    in_notes = True
     for line_no, line in enumerate(lines, start=2):
-        if line.startswith(KEXT_PREFIX):
-            raise ValueError(f'{manifest_path}:{line_no}: unexpected existing {KEXT_PREFIX!r} line')
+        if line.startswith(NOTE_PREFIX):
+            if not in_notes:
+                raise ValueError(f'{manifest_path}:{line_no}: header note after records')
+            icon_pixels = _parse_icon_pixels_note(manifest_path, line_no, line, icon_pixels)
+            body.append(line)
+            continue
+        in_notes = False
         fields = line.split('\t')
         if fields[0] == 'file':
             path, mode, raw = _parse_file_record(base, manifest_path, line_no, fields)
@@ -68,6 +87,8 @@ def _parse_manifest_body(
             body.append(line)
         else:
             raise ValueError(f'{manifest_path}:{line_no}: unknown record {fields[0]!r}')
+    if icon_pixels is None:
+        raise ValueError(f'{manifest_path}: missing required {ICON_PIXELS_PREFIX!r} note')
     return files, body
 
 
@@ -88,11 +109,7 @@ def _write_deterministic_tar(entries: dict[str, tuple[int, bytes]]) -> bytes:
     return out.getvalue()
 
 
-def build_tar(base: Path, kext_digest: str) -> bytes:
-    digest = kext_digest.strip()
-    if not digest or any(ch.isspace() for ch in digest):
-        raise ValueError(f'invalid kext digest: {kext_digest!r}')
-
+def build_tar(base: Path) -> bytes:
     manifest_path = base / TREE_MANIFEST
     lines = manifest_path.read_text(encoding='utf-8').splitlines()
     if not lines or lines[0] != HEADER:
@@ -102,17 +119,16 @@ def build_tar(base: Path, kext_digest: str) -> bytes:
     if REQUIRED_PLUGIN_PATH not in files:
         raise ValueError(f'{manifest_path}: missing required plugin {REQUIRED_PLUGIN_PATH}')
 
-    manifest_bytes = ('\n'.join([HEADER, KEXT_PREFIX + digest, *body]) + '\n').encode('utf-8')
+    manifest_bytes = ('\n'.join([HEADER, *body]) + '\n').encode('utf-8')
     return _write_deterministic_tar({TREE_MANIFEST: (0o644, manifest_bytes), **files})
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--base', type=Path, required=True)
-    parser.add_argument('--kext-digest', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
-    tar_bytes = build_tar(args.base, args.kext_digest.read_text(encoding='utf-8'))
+    tar_bytes = build_tar(args.base)
     args.out.write_bytes(tar_bytes)
 
 

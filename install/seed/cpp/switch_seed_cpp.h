@@ -55,6 +55,11 @@ switch_seed_status_t switch_seed_native_restamp(uint64_t stack_key, const char *
                                                 const char *const *input_dirs, size_t input_count, char *err_buf,
                                                 size_t err_cap);
 
+uint32_t switch_seed_entry_format(void);
+uint32_t switch_seed_pack_version(void);
+size_t switch_seed_pack_pipeline_bytes(void);
+size_t switch_seed_pack_split_bytes(void);
+
 #ifdef __cplusplus
 }
 #endif

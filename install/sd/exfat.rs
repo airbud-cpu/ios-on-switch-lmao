@@ -43,6 +43,9 @@ impl<'d, D: Device> Exfat<'d, D> {
     }
 
     fn dir(&self, path: &str) -> Result<Option<ExFatDir<'_, VolumeStream<'d, D>>>, Error> {
+        if path.is_empty() {
+            return Ok(Some(self.vol.root_dir()));
+        }
         match self.vol.open_dir(path) {
             Ok(dir) => Ok(Some(dir)),
             Err(hadris_fat::Error::EntryNotFound) => Ok(None),
@@ -152,9 +155,9 @@ impl<D: Device> Tree for Exfat<'_, D> {
     }
 
     fn write(&mut self, path: &str, data: &[u8]) -> Result<(), Error> {
-        let (parent, name) = path.rsplit_once('/').unwrap();
+        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
         let mut dir = self.vol.root_dir();
-        for component in parent.split('/') {
+        for component in parent.split('/').filter(|c| !c.is_empty()) {
             dir = match dir.find(component).map_err(exfat)? {
                 Some(e) if e.is_directory() => dir.open_dir(component).map_err(exfat)?,
                 Some(_) => return Err(Error::Exfat(format!("{component} is a file, not a directory"))),

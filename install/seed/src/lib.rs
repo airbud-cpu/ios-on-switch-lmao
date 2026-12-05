@@ -710,4 +710,30 @@ mod tests {
         assert_eq!(small_inv.len(), 3);
         assert!(fsutil::verify_inventory_in_pool(&pool4, &small, &small_inv));
     }
+
+    #[test]
+    fn wire_format_constants_match_driver_headers() {
+        assert_eq!(switch_seed_plan::CACHE_ENTRY_FORMAT, ffi::driver_entry_format());
+        assert_eq!(switch_seed_link::packfile::VERSION, ffi::driver_pack_version());
+        assert_eq!(
+            switch_seed_plan::restamp::PACK_PIPELINE_BYTES,
+            ffi::driver_pack_pipeline_bytes()
+        );
+        assert_eq!(
+            switch_seed_link::records::PACK_PIPELINE_BYTES,
+            ffi::driver_pack_pipeline_bytes()
+        );
+        assert_eq!(
+            switch_seed_plan::restamp::PACK_SPLIT_BYTES,
+            ffi::driver_pack_split_bytes()
+        );
+        assert_eq!(
+            switch_seed_link::packfile::PACK_SPLIT_BYTES,
+            ffi::driver_pack_split_bytes()
+        );
+        assert_eq!(
+            switch_seed_link::records::PACK_SPLIT_BYTES,
+            ffi::driver_pack_split_bytes()
+        );
+    }
 }

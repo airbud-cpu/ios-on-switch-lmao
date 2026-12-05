@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
-use crate::iterated_short::{base, dot, pld, reduce3_max, reduce3_min, sds, separable, sover_by_luma, unpremultiply};
+use crate::iterated_short::{
+    adc_f16, base, dot, pld, reduce3_max, reduce3_min, sds, separable, sover_by_luma, unpremultiply,
+};
 use crate::iterated_ucode::{
     Asm, E_GUARD, FF_DST, FF_OVER, IteratedProgram, UCODE_ALPHA, W601, build_program, half_bits, splat,
 };
@@ -230,7 +232,9 @@ pub fn iterated_programs() -> &'static HashMap<String, IteratedProgram> {
             }
         }
         all.push(pld(false));
+        all.push(pld(true));
         all.push(sds());
+        all.push(adc_f16());
         all.push(sover_by_luma(false));
         all.push(sover_by_luma(true));
         all.push(dlc(false));

@@ -216,7 +216,7 @@ pub(crate) fn compute_facts_bytes(facts: &[ComputeFacts]) -> Vec<u8> {
         out.extend_from_slice(&f.max_threads.to_le_bytes());
         out.extend_from_slice(&f.execution_width.to_le_bytes());
         out.extend_from_slice(&f.static_memory.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&f.flags.to_le_bytes());
     }
     out
 }

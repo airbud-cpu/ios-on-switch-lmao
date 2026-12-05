@@ -178,7 +178,19 @@ fn restamp_rewrites_stack_and_extracts_large_slot() {
     rec.extend_from_slice(&0u32.to_le_bytes()); // restore
     rec.extend_from_slice(&0u32.to_le_bytes()); // samplers
     rec.push(0); // split bits
-    rec.extend_from_slice(&0u32.to_le_bytes()); // variants
+    rec.extend_from_slice(&2u32.to_le_bytes()); // variants
+    // Variant 0: unsplit
+    rec.extend_from_slice(&1u32.to_le_bytes());
+    write_captured_program(&mut rec, &[0x22u8; 96], &[]);
+    rec.push(0); // variant split bits
+    // Variant 1: split with large per-pixel program
+    rec.extend_from_slice(&2u32.to_le_bytes());
+    write_captured_program(&mut rec, &[0x33u8; 96], &[]);
+    rec.push(2); // kSplit
+    rec.extend_from_slice(&vec![0u8; crate::restamp::PACK_SPLIT_BYTES]);
+    let big_variant_split = vec![0x55u8; SLOT_PAGE_BYTES + 128];
+    write_captured_program(&mut rec, &big_variant_split, &[]);
+    write_captured_program(&mut rec, &[0x66u8; 96], &[]);
     rec.extend_from_slice(&0u32.to_le_bytes()); // spill
     rec.extend_from_slice(&0u32.to_le_bytes()); // far
     rec.push(0); // strideTwin
@@ -209,13 +221,19 @@ fn restamp_rewrites_stack_and_extracts_large_slot() {
 
     let manifest = restamp_buckets("0123456789abcdef", stamped.path(), &[bucket.path().to_path_buf()]).unwrap();
     let lists = pack_lists(&manifest).unwrap();
-    assert_eq!(lists.len(), 2); // .rec + extracted .slot
+    assert_eq!(lists.len(), 3); // .rec + extracted .slot + variant split .slot
 
     let mut expected_slot = vec![0u8; 0x30];
     expected_slot.extend_from_slice(&big_image);
     expected_slot.resize((expected_slot.len() + 0xFF) & !0xFF, 0);
     let slot_hex = format!("{:016x}", seed_slot_name(&expected_slot));
     assert!(lists.contains_key(&slot_hex));
+
+    let mut expected_variant_slot = vec![0u8; 0x30];
+    expected_variant_slot.extend_from_slice(&big_variant_split);
+    expected_variant_slot.resize((expected_variant_slot.len() + 0xFF) & !0xFF, 0);
+    let variant_slot_hex = format!("{:016x}", seed_slot_name(&expected_variant_slot));
+    assert!(lists.contains_key(&variant_slot_hex));
 
     let packed_dir = pack_native_seed(stamped.path(), packed.path()).unwrap();
     assert!(packed_dir.join("index").is_file());

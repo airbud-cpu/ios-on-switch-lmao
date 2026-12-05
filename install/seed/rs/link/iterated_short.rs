@@ -232,6 +232,27 @@ pub fn sds() -> IteratedProgram {
     )
 }
 
+pub fn adc_f16() -> IteratedProgram {
+    let mut consts = BTreeMap::new();
+    consts.insert(0, splat(0x3117));
+    consts.insert(1, splat(0x3CA3));
+    build_program(
+        "adc.f16",
+        |asm| {
+            reduce3_max(asm, "DST", "PBR");
+            asm.add_k("PBR", "PBR", "K", 0);
+            asm.max_k("T1", "PBR", "K", 1);
+            asm.add("PBR", "SRC", "DST");
+            asm.min("T0", "PBR", "T1");
+            asm.add("PBR", "SRC_A", "DST_A");
+            asm.min("T1.R_TO_A", "PBR", "ONE");
+            asm.mov("T0", "T0");
+        },
+        consts,
+        UCODE_ALPHA,
+    )
+}
+
 pub fn sover_by_luma(lighten: bool) -> IteratedProgram {
     let mut consts = BTreeMap::new();
     consts.insert(0, W709);

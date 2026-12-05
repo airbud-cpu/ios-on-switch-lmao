@@ -169,15 +169,92 @@ def archive_lines(inventory: str) -> list[str]:
     return out
 
 
+BACKDROP_CAPTURE_KERNEL = ' | k backdrop_capture_compute_tile_lph '
+BACKDROP_CAPTURE_LINEAR_SAMPLER = ' smp=0:1:1:0:0:0:0:0:7f7fffff:1:0:0:1:0'
+BACKDROP_CAPTURE_REGIONS = ('edge=0,0,0 threads=0', 'edge=1,1,0 threads=1')
+BACKDROP_CAPTURE_TEX = {
+    'sdr': (
+        ('80:2:1:1:02030405', '80:2:1:1:02030405'),
+        ('81:2:1:1:02030405', '81:2:1:1:02030405'),
+        ('80:2:1:1:02030405', '115:2:1:1:02030405'),
+    ),
+    'xr': (
+        ('550:2:1:1:02030405:xr2p', '550:2:1:1:02030405:xr2p'),
+        ('550:2:1:1:02030405:xr2p', '115:2:1:1:02030405'),
+        ('115:2:1:1:02030405', '550:2:1:1:02030405:xr2p'),
+        ('115:2:1:1:02030405', '115:2:1:1:02030405'),
+    ),
+    'unbounded': (
+        ('115:2:1:1:02030405', '115:2:1:1:02030405'),
+        ('550:2:1:1:02030405:xr2p', '115:2:1:1:02030405'),
+        ('80:2:1:1:02030405', '115:2:1:1:02030405'),
+    ),
+}
+
+
+def _sdr_backdrop_state(state: str) -> str:
+    for flag in ('fc_extended_range', 'fc_unbounded_range', 'fc_has_edr_factor', 'fc_has_gamma_luts'):
+        state = state.replace(f'{flag}:53:01', f'{flag}:53:00')
+    return state
+
+
+def _backdrop_capture_states(inventory: str) -> list[str]:
+    states: list[str] = []
+    seen: set[str] = set()
+    for row in inventory.splitlines():
+        kind, _owner, _source, family, line = row.split('\t')
+        if kind != 'compute' or family != 'device' or BACKDROP_CAPTURE_KERNEL not in line:
+            continue
+        _, found, tail = line.partition(' form=')
+        if not found:
+            continue
+        state = 'form=' + tail.rstrip()
+        if state not in seen:
+            seen.add(state)
+            states.append(state)
+    for state in list(states):
+        if 'fc_blend_function:49:3f' not in state:
+            continue
+        sdr = _sdr_backdrop_state(state)
+        if sdr not in seen:
+            seen.add(sdr)
+            states.append(sdr)
+    return states
+
+
+def _backdrop_capture_pairs(state: str) -> tuple[tuple[str, str], ...]:
+    if 'fc_extended_range:53:01' in state:
+        return BACKDROP_CAPTURE_TEX['xr']
+    if 'fc_unbounded_range:53:01' in state:
+        return BACKDROP_CAPTURE_TEX['unbounded']
+    return BACKDROP_CAPTURE_TEX['sdr']
+
+
+def archive_backdrop_capture_lines(inventory: str) -> list[str]:
+    """Return QuartzCore's archive backdrop-capture compute states as D lines over their matched surface formats."""
+    return [
+        f'D ok=1 tg=32,32,1 {region} ib=32,32 tex=0:{src},1:{dst}{smp} | {state}'
+        for state in _backdrop_capture_states(inventory)
+        for src, dst in _backdrop_capture_pairs(state)
+        for smp in (('',) if 'fc_backdrop_downsample:53:01' in state else ('', BACKDROP_CAPTURE_LINEAR_SAMPLER))
+        for region in BACKDROP_CAPTURE_REGIONS
+    ]
+
+
 def build_corpus(inputs: CorpusInputs) -> tuple[list[str], list[str]]:
     lines, report = own_build(probe_lines(inputs.corpus.read_text(encoding='utf-8')), inputs.build)
     if inputs.archives:
+        archive_text = inputs.archives.read_text(encoding='utf-8')
         harvested = set(lines)
         lines += [
             line.replace(' samples=', ' tier=1 samples=', 1)
-            for line in archive_lines(inputs.archives.read_text(encoding='utf-8'))
+            for line in archive_lines(archive_text)
             if line not in harvested
         ]
+        backdrop = [line for line in archive_backdrop_capture_lines(archive_text) if line not in harvested]
+        lines += backdrop
+        if backdrop:
+            report.append(f'archive backdrop capture kernels: {len(backdrop)} lines')
     lines = stand_in_lines(lines)
     if inputs.app_states:
         own = app_states(inputs.app_states.read_text(encoding='utf-8'))
@@ -213,9 +290,14 @@ def ca_corpus_for_digest(
     deepcolour = importlib.import_module('deepcolour')
     cif10 = deepcolour.cif10(preferences)
     renderbox, _why = pack_gen.renderbox_tagger(digest)
+    rb_clos = pack_gen.renderbox_closure(digest, lines)
+    hot_rb = pack_gen.renderbox_hot_closure_keys(digest, lines)
     with out.open('w', encoding='utf-8') as dst:
         dst.writelines(renderbox(line) for line in lines if not caspec.corpus_fields(line)[0])
-        dst.writelines(pack_gen.cold_line(renderbox(line)) + '\n' for line in pack_gen.renderbox_closure(digest, lines))
+        dst.writelines(
+            (str if pack_gen.state_key(line) in hot_rb else pack_gen.cold_line)(renderbox(line)) + '\n'
+            for line in rb_clos
+        )
         for _tier, made in pack_gen.ca_states(tables_path, corpus, names, cif10):
             dst.writelines(line + '\n' for line in made)
     return out

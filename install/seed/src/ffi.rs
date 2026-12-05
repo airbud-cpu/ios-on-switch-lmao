@@ -49,6 +49,10 @@ struct NativeOpts {
 unsafe extern "C" {
     fn switch_seed_directpack(opts: *const DirectpackOpts, err_buf: *mut c_char, err_cap: usize) -> c_int;
     fn switch_seed_native_bucket(opts: *const NativeOpts, err_buf: *mut c_char, err_cap: usize) -> c_int;
+    fn switch_seed_entry_format() -> u32;
+    fn switch_seed_pack_version() -> u32;
+    fn switch_seed_pack_pipeline_bytes() -> usize;
+    fn switch_seed_pack_split_bytes() -> usize;
     fn nmb_keep_translations(bytes: u64);
     fn nmb_offline_scope_new() -> u64;
 }
@@ -96,6 +100,26 @@ pub fn desktop_compiler_abi() -> [u32; 3] {
 pub fn alloc_scope() -> u64 {
     // SAFETY: returns a fresh non-zero library scope identifier from an atomic counter.
     unsafe { nmb_offline_scope_new() }
+}
+
+pub fn driver_entry_format() -> u32 {
+    // SAFETY: returns compile-time constant gm20b::kEntryFormat.
+    unsafe { switch_seed_entry_format() }
+}
+
+pub fn driver_pack_version() -> u32 {
+    // SAFETY: returns compile-time constant gm20b::kPackVersion.
+    unsafe { switch_seed_pack_version() }
+}
+
+pub fn driver_pack_pipeline_bytes() -> usize {
+    // SAFETY: returns compile-time constant sizeof(gm20b::PackPipeline).
+    unsafe { switch_seed_pack_pipeline_bytes() }
+}
+
+pub fn driver_pack_split_bytes() -> usize {
+    // SAFETY: returns compile-time constant sizeof(gm20b::PackSplit).
+    unsafe { switch_seed_pack_split_bytes() }
 }
 
 unsafe extern "C" fn cancel_trampoline(ctx: *mut c_void) -> c_int {

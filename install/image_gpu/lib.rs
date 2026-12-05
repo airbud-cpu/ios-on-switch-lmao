@@ -11,9 +11,9 @@ use std::io;
 use std::path::PathBuf;
 
 pub use manifest::{
-    ADDONS_DIR, BUNDLE_DIR, FileContent, FileRecord, GpuStage, HEADER, ICON_CACHE_RECORD_PATH, KEXT_PREFIX,
-    ManifestFile, ManifestForm, ParsedManifest, PrefFile, REQUIRED_PLUGIN_PATH, STATE_PATH, TREE_MANIFEST, check_path,
-    json_to_plist,
+    ADDONS_DIR, BUNDLE_DIR, FileContent, FileRecord, GpuStage, HEADER, ICON_CACHE_RECORD_PATH, ICON_PIXELS_PREFIX,
+    KEXT_PREFIX, ManifestFile, ManifestForm, NOTE_PREFIX, ParsedManifest, PrefFile, REQUIRED_PLUGIN_PATH, STATE_PATH,
+    TREE_MANIFEST, check_path, json_to_plist,
 };
 pub use stage::{GpuStageReport, LARGE_FILE_THRESHOLD, stage_gpu, stage_gpu_from_path};
 

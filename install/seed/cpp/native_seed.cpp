@@ -173,7 +173,7 @@ std::vector<JsonValue> compileComputeRows(LibraryStore &store, const std::string
         local.push_back(JsonValue::makeUint(region.threads[1]));
         local.push_back(JsonValue::makeUint(region.threads[2]));
         row.object["local"] = JsonValue::makeArray(std::move(local));
-        row.object["regionMode"] = JsonValue::makeBool(region.regionMode);
+        row.object["regionMode"] = JsonValue::makeBool(region.regionMode != gm20b::kComputeRegionNone);
         rows.push_back(std::move(row));
     });
     return rows;

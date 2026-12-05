@@ -162,11 +162,19 @@ fn finish_gives_the_ipads_identity_in_adt_edits_order() {
             "name",
             "compatible",
             "model",
+            "model-number",
+            "regulatory-model-number",
             "target-type",
             "platform-name",
             "target-sub-type"
         ]
     );
+    let mut expected_model = [0u8; 32];
+    expected_model[..5].copy_from_slice(b"MK2K3");
+    let mut expected_reg = [0u8; 32];
+    expected_reg[..5].copy_from_slice(b"A2602");
+    assert_eq!(tree.first("model-number"), Some(&expected_model[..]));
+    assert_eq!(tree.first("regulatory-model-number"), Some(&expected_reg[..]));
     assert_eq!(tree.first("compatible"), Some(&b"J181AP\0nintendo,nx\0"[..]));
     assert_eq!(tree.first("platform-name"), Some(&b"t8030\0"[..]));
     let chosen = find(&tree, "chosen");

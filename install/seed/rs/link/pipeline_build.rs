@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use crate::packfile::{
-    ENTRY_ARRAY_VIEW, ENTRY_COMPARES, NO_PROGRAM, PACK_ENTRIES, PipelineEntry, PipelineRecord, PipelineVariant,
-    STREAM_BIND_STRIDE,
+    ENTRY_ARRAY_VIEW, ENTRY_COMPARES, ENTRY_RAW_UNORM, NO_PROGRAM, PACK_ENTRIES, PipelineEntry, PipelineRecord,
+    PipelineVariant, STREAM_BIND_STRIDE,
 };
 use crate::probelog::{PROGRAM_OFFSETS, ProbeView, is_foreign};
 use crate::records::RawStateRecord;
@@ -132,6 +132,7 @@ fn decode_entries(
                 smp,
                 compare,
                 array_view: (pad & ENTRY_ARRAY_VIEW) != 0,
+                raw_unorm: (pad & ENTRY_RAW_UNORM) != 0,
             });
         }
     }

@@ -8,7 +8,9 @@ use crate::headers::{apply_draw_context, chip_facts, color_table_words, own_stat
 use crate::iterated_long::iterated_programs;
 use crate::iterated_ucode::half_bits;
 use crate::kernels::{KernelEntry, views_other_texel_size};
-use crate::packfile::{MAGIC, Pack, PipelineEntry, PipelineRecord, VERSION, key_hash_str, variant_name};
+use crate::packfile::{
+    MAGIC, Pack, PipelineEntry, PipelineRecord, VERSION, key_hash_str, quartzcore_flags, variant_name,
+};
 use crate::packfile_encode::{pack_bytes, stamp_pack_bytes};
 use crate::records::fnv1a64;
 use crate::segments::slm_per_warp_of_header;
@@ -38,8 +40,10 @@ fn iterated_half_bits_and_programs() {
     assert_eq!(half_bits(-0.5), 0xB800);
 
     let progs = iterated_programs();
-    assert_eq!(progs.len(), 36);
+    assert_eq!(progs.len(), 38);
     assert!(progs.contains_key("mpy"));
+    assert!(progs.contains_key("pld.f16"));
+    assert!(progs.contains_key("adc.f16"));
     assert!(progs.contains_key("cli"));
     assert!(progs.contains_key("hue"));
     assert!(progs.contains_key("dlc.u"));
@@ -80,6 +84,24 @@ fn kernel_texel_view_and_fetchfree_ldc() {
     }];
     assert!(views_other_texel_size("kernel | tex=0:80 | ", &entries).is_empty());
     assert_eq!(views_other_texel_size("kernel | tex=0:10 | ", &entries), vec![0]);
+    let level_entries = vec![KernelEntry {
+        off: 0,
+        kind: (2 << 4) | 1,
+        slot: 0,
+        window: 0x07,
+        residual: None,
+    }];
+    assert!(views_other_texel_size("kernel | tex=0:80 | ", &level_entries).is_empty());
+    assert_eq!(views_other_texel_size("kernel | tex=0:10 | ", &level_entries), vec![0]);
+
+    assert_eq!(quartzcore_flags("samples=1 | v vs_plain | f fs"), 512);
+    assert_eq!(
+        quartzcore_flags("samples=1 | v fixed_vert_foo_spc | f fs | tests=2"),
+        1536
+    );
+    assert_eq!(quartzcore_flags("samples=1 | v vs_plain | f fs | l RenderBox"), 0);
+    assert_eq!(quartzcore_flags("samples=1 | v vs_plain | f fs | air 00"), 0);
+    assert_eq!(quartzcore_flags("samples=1 | v two_plane_cover | f two_plane_load"), 0);
 
     let mut image = vec![0u8; 0x50 + 32];
     // Slot 1 (offset 0x50 + 8): LDC bank=3, count=1 (size code 4), offset=0x60.

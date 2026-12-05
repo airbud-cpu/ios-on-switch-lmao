@@ -11,6 +11,7 @@ namespace switch_seed {
 namespace {
 
 constexpr uint64_t kTextureType2D = 2;
+constexpr uint32_t kChainLevels = 15;
 
 bool parseSamplers(const std::string &text, std::vector<gm20b::BoundSampler> &out, std::string &why)
 {
@@ -55,8 +56,12 @@ bool parseTextures(const std::string &text, std::vector<gm20b::BoundTexture> &ou
             why = "a tex= field it cannot read";
             return false;
         }
-        if (t.textureType != kTextureType2D || t.levels != 1 || t.arrayLength != 1) {
-            why = "a texture of another type than a one-level 2D one";
+        if (t.textureType != kTextureType2D || t.arrayLength != 1) {
+            why = "a texture of another type than a 2D one of one layer";
+            return false;
+        }
+        if (t.levels < 1 || t.levels > kChainLevels) {
+            why = "a texture of more levels than a chain holds";
             return false;
         }
         out.push_back(t);
@@ -150,11 +155,20 @@ bool parseComputeLine(const std::string &line, ComputeShape &s, std::string &why
                 why = "an invalid local size or edge";
                 return false;
             }
-            s.regionMode |= s.edge[i] != 0;
+            if (s.edge[i] != 0)
+                s.regionMode = gm20b::kComputeRegionSplit;
         }
     }
     std::string text;
     headField(line, "tgmem", s.threadgroupMemory);
+    if (headField(line, "ib", text)) {
+        int used = 0;
+        if (std::sscanf(text.c_str(), "%u,%u%n", &s.imageblock[0], &s.imageblock[1], &used) != 2 ||
+            size_t(used) != text.size() || !s.imageblock[0] || !s.imageblock[1] || s.factsOnly) {
+            why = "an ib= field it cannot read";
+            return false;
+        }
+    }
     if ((headField(line, "tex", text) && !parseTextures(text, s.textures, why)) ||
         (headField(line, "smp", text) && !parseSamplers(text, s.samplers, why)))
         return false;
@@ -218,7 +232,8 @@ std::string computeShapeKey(const ComputeShape &s, const gm20b::AirHash &air)
     return gm20b::computeKey(air, parseConstantsLine(s.constants).text() + s.stageIn, s.maxThreads, s.multipleOfWidth,
                              s.threads, s.threadgroupMemory,
                              gm20b::computeTextures(s.textures.data(), s.textures.size()),
-                             gm20b::computeSamplers(s.samplers.data(), s.samplers.size()), s.regionMode);
+                             gm20b::computeSamplers(s.samplers.data(), s.samplers.size()), s.regionMode,
+                             gm20b::computeImageblock(s.imageblock));
 }
 
 ComputeDescriptor buildComputeDescriptor(const ComputeShape &s, const std::shared_ptr<OfflineFunction> &fn)
@@ -278,18 +293,18 @@ void buildDirectpackDispatch(const ComputeShape &s, const uint32_t threads[3],
         local[2] = 1;
     }
     out = std::make_unique<gm20b::KernelDispatchCore>(local, memory, s.regionMode);
+    out->imageblock(s.imageblock[0], s.imageblock[1]);
     for (const gm20b::BoundTexture &b : s.textures) {
-        // Matches kernel_shapes.h textures() + direct_kernels.h dispatchOf(): default identity swizzle on the
-        // bound descriptor while usage drops ShaderWrite when the corpus texture had a non-identity swizzle.
         const bool swizzled = b.swizzle[0] != 2 || b.swizzle[1] != 3 || b.swizzle[2] != 4 || b.swizzle[3] != 5;
         gm20b::BoundTextureDesc d;
         d.pixelFormat = b.pixelFormat;
         d.textureType = kTextureType2D;
         d.usage = 1u | (swizzled ? 0u : 2u);
-        d.mipmapLevelCount = 1;
+        d.mipmapLevelCount = b.levels;
         d.arrayLength = 1;
         d.sampleCount = 1;
-        out->texture(b.slot, d, false);
+        std::memcpy(d.swizzle, b.swizzle, sizeof d.swizzle);
+        out->texture(b.slot, d, b.planes);
     }
     for (const gm20b::BoundSampler &b : s.samplers)
         out->sampler(b.slot, samplerDescOf(b));
@@ -310,6 +325,7 @@ bool buildNativeSeedDispatch(const ComputeShape &s, std::unique_ptr<gm20b::Kerne
         }
     }
     out = std::make_unique<gm20b::KernelDispatchCore>(s.threads, memory, s.regionMode);
+    out->imageblock(s.imageblock[0], s.imageblock[1]);
     for (const gm20b::BoundTexture &t : s.textures) {
         gm20b::BoundTextureDesc d;
         d.pixelFormat = t.pixelFormat;

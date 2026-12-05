@@ -17,6 +17,8 @@ use bplist::{Object, Plist};
 pub const IDENTIFIER: &str = "com.brunostjohn.switch.launchd-catalog";
 /// The catalogue's static trust entry: launch-constraint category 2, no flags.
 const TRUST_CATEGORY: u8 = 2;
+const FAIRPLAYD_PREFIX: &str = "com.apple.fairplayd.";
+const FAIRPLAYD_THROTTLE: i128 = 600;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -93,7 +95,30 @@ pub fn add_bootstrap_jobs(catalog: &[u8], jobs: &Jobs) -> Result<Vec<u8>, Error>
         let job = plist.import(job)?;
         plist.insert(daemons, path, job);
     }
+    quiet_fairplayd_jobs(&mut plist, daemons);
     Ok(plist.to_binary()?)
+}
+
+fn quiet_fairplayd_jobs(plist: &mut Plist, daemons: bplist::Id) {
+    let matched: Vec<bplist::Id> = match plist.object(daemons) {
+        Object::Dict(jobs) => jobs
+            .iter()
+            .filter_map(|(_, job)| {
+                matches!(
+                    plist.get(*job, "Label").map(|l| plist.object(l)),
+                    Some(Object::String(label)) if label.starts_with(FAIRPLAYD_PREFIX)
+                )
+                .then_some(*job)
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    for job in matched {
+        let keep_alive = plist.push(Object::Bool(false));
+        plist.insert(job, "KeepAlive", keep_alive);
+        let throttle = plist.push(Object::Int(FAIRPLAYD_THROTTLE));
+        plist.insert(job, "ThrottleInterval", throttle);
+    }
 }
 
 fn has_label(plist: &Plist, daemons: bplist::Id, label: &str) -> bool {

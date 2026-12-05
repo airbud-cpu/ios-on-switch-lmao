@@ -93,6 +93,18 @@ class SplitIpswFreeTest(unittest.TestCase):
             for out in outs:
                 self.assertIn('f downsample_4_frag', out.read_text(encoding='utf-8'))
 
+    def test_archive_backdrop_capture_lines_adds_sdr_closure(self) -> None:
+        inventory = (
+            'compute\tQC\t/a.bin\tdevice\tC ok=1 form=d opt=0 max=1024 tgm=0 '
+            '| k backdrop_capture_compute_tile_lph '
+            'lib=/System/Library/Frameworks/QuartzCore.framework/default.metallib '
+            'spec fc_blend_function:49:3f fc_extended_range:53:01 fc_backdrop_downsample:53:00 | \n'
+        )
+        lines = split_ipsw_free.archive_backdrop_capture_lines(inventory)
+        self.assertTrue(any('ib=32,32 tex=0:550:2:1:1:02030405:xr2p' in line for line in lines))
+        self.assertTrue(any('fc_extended_range:53:00' in line and 'tex=0:80:2:1:1:02030405' in line for line in lines))
+        self.assertTrue(any('smp=0:1:1:0:0:0:0:0:7f7fffff:1:0:0:1:0' in line for line in lines))
+
 
 if __name__ == '__main__':
     unittest.main()

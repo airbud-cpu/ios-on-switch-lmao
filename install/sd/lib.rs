@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use switch_card::Device;
 
-pub use allow::{BOOT_ARGS, BOOT_DIR, ICON, INI, user_owned};
+pub use allow::{BOOT_ARGS, BOOT_DIR, ICON, INI, NEVER_INDEX, user_owned};
 pub use stream::VolumeStream;
 
 #[derive(Debug, thiserror::Error)]
@@ -186,7 +186,13 @@ fn replace(
         } else {
             SdFileAction::Write
         };
-        if tree.read(f.path)?.as_deref() == Some(f.data) {
+        let existing = tree.read(f.path)?;
+        let already_present = if f.path.eq_ignore_ascii_case(NEVER_INDEX) {
+            existing.is_some()
+        } else {
+            existing.as_deref() == Some(f.data)
+        };
+        if already_present {
             summary.unchanged.push(f.path.to_string());
         } else {
             tree.write(f.path, f.data)?;

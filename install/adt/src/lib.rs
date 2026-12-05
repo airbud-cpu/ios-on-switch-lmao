@@ -39,6 +39,8 @@ pub enum Error {
     NoSingleNode(String),
     #[error("Apple's device tree's {path} has no {name}")]
     NoProperty { path: String, name: String },
+    #[error("unknown iPad model in Apple's device tree: {0:?}")]
+    UnknownModel(String),
     #[error("Apple's /arm-io compatible names no SoC")]
     NoSoc,
     #[error("the base ADT's root has no compatible")]

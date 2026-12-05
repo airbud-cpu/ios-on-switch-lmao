@@ -542,7 +542,7 @@ fn execute_card_writes(
     progress.finish_step("write_apfs", StepOutcome::Done);
 
     progress.start_step("write_boot", true)?;
-    let boot_files: Vec<BootFile<'_>> = prepared
+    let mut boot_files: Vec<BootFile<'_>> = prepared
         .boot
         .sd_files
         .iter()
@@ -551,6 +551,15 @@ fn execute_card_writes(
             data: data.as_slice(),
         })
         .collect();
+    if !boot_files
+        .iter()
+        .any(|f| f.path.eq_ignore_ascii_case(switch_sd::NEVER_INDEX))
+    {
+        boot_files.push(BootFile {
+            path: switch_sd::NEVER_INDEX,
+            data: b"",
+        });
+    }
     let cancel_arc = progress.active_cancel_arc();
     let throttled = ThrottledProgress::new(progress);
     let sd_summary = switch_sd::install_with_progress(

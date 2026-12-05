@@ -147,7 +147,7 @@ fn e2e_install_mode_sealed_cryptex_overlay_bootstrap_and_demotion() {
     assert_eq!(summary.mode, Mode::Install);
     assert_eq!(summary.build.as_deref(), Some("24B119"));
     assert_eq!(summary.partition_index, Some(2));
-    assert_eq!(summary.boot_files_written, 3);
+    assert_eq!(summary.boot_files_written, 4);
     assert!(fixture.log_path.is_file());
 
     let fp = partition_fingerprint(total_sectors, 2, target_first, target_sectors, &target_e.unique_guid());

@@ -263,14 +263,14 @@ bool kernelCompiles(const ComputeDescriptor &d, std::string &why)
     return false;
 }
 
-bool kernelFacts(const ComputeDescriptor &d, uint32_t facts[3], std::string &why)
+bool kernelFacts(const ComputeDescriptor &d, std::array<uint32_t, 4> &facts, std::string &why)
 {
     NmbOfflineComputePipelineDescriptor p = {};
     if (!d.toNmb(p)) {
         why = "a function of another device, or what the frontend does not represent";
         return false;
     }
-    if (nmb_offline_compute_pipeline_facts(&p, facts))
+    if (nmb_offline_compute_pipeline_facts(&p, facts.data()))
         return true;
     why = std::string("no compute prepare: ") + nmb_last_error();
     return false;

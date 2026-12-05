@@ -252,7 +252,7 @@ fn e2e_install_from_catalog_and_assets_dir_without_overrides() {
     let mut sink = NoopSink;
     let summary = run(&req, None, &mut sink, CancelToken::new()).unwrap();
     assert_eq!(summary.build.as_deref(), Some("24B119"));
-    assert_eq!(summary.boot_files_written, 3);
+    assert_eq!(summary.boot_files_written, 4);
 
     let src = FileSource::open(&img, target_first * SECTOR as u64).unwrap();
     let container = Container::open(&src).unwrap();

@@ -85,6 +85,7 @@ impl GpuStage {
         }
 
         Ok(Self {
+            icon_pixels: parsed.icon_pixels,
             kext: parsed.kext,
             files,
             prefs: parsed.prefs,

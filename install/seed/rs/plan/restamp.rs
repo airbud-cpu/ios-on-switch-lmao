@@ -9,11 +9,11 @@ use serde_json::{Map, Value, json};
 use crate::{PlanError, Result};
 
 pub const CACHE_ENTRY_MAGIC: &[u8; 8] = b"SWRAWREC";
-pub const CACHE_ENTRY_FORMAT: u32 = 20;
+pub const CACHE_ENTRY_FORMAT: u32 = 21;
 const KIND_RECORD: u32 = 1;
 const KIND_KERNEL: u32 = 3;
-const PACK_PIPELINE_BYTES: usize = 736;
-const PACK_SPLIT_BYTES: usize = 322;
+pub const PACK_PIPELINE_BYTES: usize = 736;
+pub const PACK_SPLIT_BYTES: usize = 322;
 const CONTROL_WORD_OFFSET: usize = 636;
 const PROGRAM_PREFETCH_BYTES: usize = 0x1000;
 pub const SLOT_PAGE_BYTES: usize = 16384;
@@ -145,6 +145,12 @@ fn read_render_slot_programs<'a>(r: &mut BinReader<'a>, twinned: bool) -> Option
     for _ in 0..variants {
         let _assume = r.u32()?;
         slots.push(read_captured_program(r)?);
+        let variant_split_bits = r.u8()?;
+        if (variant_split_bits & 2) != 0 {
+            r.bytes(PACK_SPLIT_BYTES)?;
+            slots.push(read_captured_program(r)?);
+            let _variant_prologue = read_captured_program(r)?;
+        }
     }
     if let Some(fs) = split_fs {
         slots.push(fs);

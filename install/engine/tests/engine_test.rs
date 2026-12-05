@@ -317,7 +317,7 @@ fn boot_package_filters_metadata_without_overlay_and_refuses_unexpected_files() 
     req.local.overlay_dir = None;
     let mut sink = NoopSink;
     let summary = run(&req, None, &mut sink, CancelToken::new()).unwrap();
-    assert_eq!(summary.boot_files_written, 3);
+    assert_eq!(summary.boot_files_written, 4);
 
     fs::write(fixture.boot_files_dir.join("stray.txt"), b"unexpected").unwrap();
     let err = run(&req, None, &mut sink, CancelToken::new()).unwrap_err();

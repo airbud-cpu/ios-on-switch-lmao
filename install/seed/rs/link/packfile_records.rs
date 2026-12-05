@@ -2,8 +2,8 @@
 
 use crate::kernels::{KERNEL_ENTRIES, KernelEntry, KernelRecord};
 use crate::packfile::{
-    ENTRY_ARRAY_VIEW, ENTRY_COMPARES, FAR_AT_LIMIT, HEAP_ARRAYS, PACK_ENTRIES, PipelineEntry, PipelineRecord,
-    SET_ENTRIES_MAX, V20_FAR_AT, V22_SPILL_HIGH, VERTEX_STREAMS,
+    ENTRY_ARRAY_VIEW, ENTRY_COMPARES, ENTRY_RAW_UNORM, FAR_AT_LIMIT, HEAP_ARRAYS, PACK_ENTRIES, PipelineEntry,
+    PipelineRecord, SET_ENTRIES_MAX, V20_FAR_AT, V22_SPILL_HIGH, VERTEX_STREAMS, quartzcore_flags,
 };
 use crate::records::fnv1a64;
 use crate::{LinkError, Result};
@@ -53,6 +53,7 @@ pub fn entry_bytes(entries: &[PipelineEntry]) -> Result<Vec<u8>> {
                 smp,
                 compare,
                 array_view,
+                raw_unorm,
             } => {
                 out[at..at + 2].copy_from_slice(&off.to_le_bytes());
                 out[at + 2] = tex.map_or(0, |(k, _)| k);
@@ -60,8 +61,9 @@ pub fn entry_bytes(entries: &[PipelineEntry]) -> Result<Vec<u8>> {
                 out[at + 4] = tex.map_or(0, |(_, s)| s);
                 out[at + 5] = smp.map_or(0, |(k, _)| k);
                 out[at + 6] = smp.map_or(0, |(_, s)| s);
-                out[at + 7] =
-                    (if compare { ENTRY_COMPARES } else { 0 }) | (if array_view { ENTRY_ARRAY_VIEW } else { 0 });
+                out[at + 7] = (if compare { ENTRY_COMPARES } else { 0 })
+                    | (if array_view { ENTRY_ARRAY_VIEW } else { 0 })
+                    | (if raw_unorm { ENTRY_RAW_UNORM } else { 0 });
             }
         }
     }
@@ -132,6 +134,7 @@ pub fn pipeline_bytes(
     if rec.raster_ordered {
         flags |= 256;
     }
+    flags |= quartzcore_flags(&rec.key);
 
     let entry_count = rec.entries.len();
     let mut out = Vec::with_capacity(736);

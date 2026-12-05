@@ -463,3 +463,31 @@ fn install_with_progress_reports_exact_actions_and_honors_cancellation() {
         fsck(&image, kind, &format!("progress-{kind:?}"));
     }
 }
+
+#[test]
+fn metadata_never_index_created_when_absent_and_kept_when_present() {
+    for kind in KINDS {
+        let mut image = volume::card(kind);
+        let mut files = package(0);
+        files.push((switch_sd::NEVER_INDEX, Vec::new()));
+
+        let first = run(&mut image, &files).unwrap();
+        assert!(first.written.iter().any(|p| p == switch_sd::NEVER_INDEX), "{kind:?}");
+        assert_eq!(
+            get(&mut image, kind, switch_sd::NEVER_INDEX),
+            Some(Vec::new()),
+            "{kind:?}"
+        );
+
+        remove(&mut image, kind, switch_sd::NEVER_INDEX);
+        put(&mut image, kind, switch_sd::NEVER_INDEX, b"user-marker");
+        let second = run(&mut image, &files).unwrap();
+        assert!(second.unchanged.iter().any(|p| p == switch_sd::NEVER_INDEX), "{kind:?}");
+        assert_eq!(
+            get(&mut image, kind, switch_sd::NEVER_INDEX).as_deref(),
+            Some(b"user-marker".as_slice()),
+            "{kind:?}"
+        );
+        fsck(&image, kind, &format!("never-index-{kind:?}"));
+    }
+}

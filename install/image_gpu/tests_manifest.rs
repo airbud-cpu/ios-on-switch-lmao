@@ -314,3 +314,38 @@ fn parse_manifest_refuses_all_invalid_inputs() {
         Err(Error::MissingSourceFile(_))
     ));
 }
+
+#[test]
+fn icon_pixels_epoch_drives_icon_build_independent_of_files() {
+    let manifest_a = format!(
+        "# gpu stage 2 tree\n# icon pixels 1\nfile\t{REQUIRED_PLUGIN_PATH}\t{}\t6\t755\t{REQUIRED_PLUGIN_PATH}\n",
+        sha256_hex(b"plugin")
+    );
+    let manifest_b = format!(
+        "# gpu stage 2 tree\n# icon pixels 1\n# kext deadbeef\nfile\t{REQUIRED_PLUGIN_PATH}\t{}\t15\t755\t{REQUIRED_PLUGIN_PATH}\n",
+        sha256_hex(b"a faster plugin")
+    );
+    let manifest_c = format!(
+        "# gpu stage 2 tree\n# icon pixels 2\nfile\t{REQUIRED_PLUGIN_PATH}\t{}\t15\t755\t{REQUIRED_PLUGIN_PATH}\n",
+        sha256_hex(b"a faster plugin")
+    );
+    let a = GpuStage::parse_manifest(&manifest_a, Path::new("/tmp/gpu.stage")).unwrap();
+    let b = GpuStage::parse_manifest(&manifest_b, Path::new("/tmp/gpu.stage")).unwrap();
+    let c = GpuStage::parse_manifest(&manifest_c, Path::new("/tmp/gpu.stage")).unwrap();
+    assert_eq!(a.icon_pixels.as_deref(), Some("1"));
+    assert_eq!(a.icon_build(), sha256_hex(b"icon pixels 1\n"));
+    assert_eq!(a.icon_build(), b.icon_build());
+    assert_ne!(b.icon_build(), c.icon_build());
+    assert_eq!(c.icon_build(), sha256_hex(b"icon pixels 2\n"));
+
+    let conflict = format!(
+        "# gpu stage 2 tree\n# icon pixels 1\n# icon pixels 2\nfile\t{REQUIRED_PLUGIN_PATH}\t{}\t6\t755\t{REQUIRED_PLUGIN_PATH}\n",
+        sha256_hex(b"plugin")
+    );
+    assert!(ParsedManifest::parse(&conflict).is_err());
+    let empty = format!(
+        "# gpu stage 2 tree\n# icon pixels \nfile\t{REQUIRED_PLUGIN_PATH}\t{}\t6\t755\t{REQUIRED_PLUGIN_PATH}\n",
+        sha256_hex(b"plugin")
+    );
+    assert!(ParsedManifest::parse(&empty).is_err());
+}
