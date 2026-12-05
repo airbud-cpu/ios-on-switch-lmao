@@ -33,7 +33,7 @@ TEST(XnuMadviseReusableSource, NoPageIsZeroedOnFreeUnlessAskedFor)
     }
 }
 
-TEST(XnuMadviseReusableSource, OnePageTakesNoDelayedWorkContext)
+TEST(XnuMadviseReusableSource, SmallRangesTakeNoDelayedWorkContext)
 {
     for (const char *tree : kTrees) {
         SCOPED_TRACE(tree);
@@ -41,10 +41,9 @@ TEST(XnuMadviseReusableSource, OnePageTakesNoDelayedWorkContext)
         const std::string body = Body(vmObject, "\ndeactivate_pages_in_object(\n");
 
         EXPECT_EQ(Count(body, "vm_page_delayed_work_get_ctx()"), 1u);
-        EXPECT_NE(body.find("if (size > PAGE_SIZE_64) {\n\t\tdwp_start = vm_page_delayed_work_get_ctx();\n\t}"),
+        EXPECT_NE(body.find("if (size > 8 * PAGE_SIZE_64) {\n\t\tdwp_start = vm_page_delayed_work_get_ctx();\n\t}"),
                   std::string::npos);
-        /* The context on the stack holds one page's work, and nothing frees it. */
-        EXPECT_NE(body.find("dwp_start = &dw_array;\n\t\tdw_limit = 1;\n\t\tdwp_finish_ctx = FALSE;"),
+        EXPECT_NE(body.find("dwp_start = dw_array;\n\t\tdw_limit = MIN(dw_limit, 8);\n\t\tdwp_finish_ctx = FALSE;"),
                   std::string::npos);
     }
 }
