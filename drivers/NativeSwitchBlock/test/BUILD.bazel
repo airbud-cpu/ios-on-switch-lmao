@@ -149,6 +149,15 @@ host_test(
 )
 
 host_test(
+    name = "sd_file_disk_test",
+    srcs = [
+        "sd_file_disk_test.cpp",
+        "//drivers/NativeSwitchBlock:SwitchSdFat.h",
+        "//drivers/NativeSwitchBlock:SwitchSdFileDisk.h",
+    ],
+)
+
+host_test(
     name = "sd_root_test",
     srcs = [
         "sd_root_test.cpp",

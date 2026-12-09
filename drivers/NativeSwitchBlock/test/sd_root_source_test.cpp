@@ -46,7 +46,10 @@ int conditionalDepth(const std::string &text)
 
 TEST(SdRootSource, SetupTakesTheTestedRootRule)
 {
-    const std::string setup = Body(driver(), "bool NativeSwitchBlock::setup()");
+    EXPECT_THAT(Body(driver(), "bool NativeSwitchBlock::setup()"),
+                HasSubstr("    if (!(memcmp(header, \"EFI PART\", 8) ? findFileRoot() : findGptRoot(header)))\n"
+                          "        return false;\n"));
+    const std::string setup = Body(driver(), "bool NativeSwitchBlock::findGptRoot(const uint8_t header[kSector])");
     EXPECT_LT(Index(setup, "if (!switchSdGptArray(header, &array)) {"), Index(setup, "SwitchSD: invalid GPT header"));
     EXPECT_THAT(setup, HasSubstr("    const uint32_t entrySectors = switchSdGptArraySectors(array);\n"
                                  "    if (!entrySectors)\n"
@@ -63,7 +66,7 @@ TEST(SdRootSource, SharedVolumeOnlineOnlyOnOkAndEveryBuildLogsWhyNot)
 {
     const std::string &source = driver();
     const std::string decision =
-        "    const int lookup = findFiles(&filesSlice);\n"
+        "    const int lookup = fileDisk ? SWITCH_GPT_NOT_FOUND : findFiles(&filesSlice);\n"
         "    const int files = switchSdFilesStatus(lookup, haveCid, cid, filesSlice.cid);\n"
         "    if (files == SWITCH_GPT_OK) {\n"
         "        if (!haveCid) {\n"

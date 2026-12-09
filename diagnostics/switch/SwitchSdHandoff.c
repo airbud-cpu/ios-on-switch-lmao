@@ -28,6 +28,16 @@ bool switch_sd_boot_card_cid(uint8_t cid[16])
     return switch_sd_handoff_cid(switch_sd_handoff_page(), cid);
 }
 
+uint64_t switch_sd_boot_card_sectors(void)
+{
+    struct switch_sd_reference reference;
+    struct switch_sd_card card;
+    const volatile uint8_t *page = switch_sd_handoff_page();
+    if (!page || switch_sd_card_reference_validate(page, SWITCH_SD_REFERENCE_BYTES, 1, &reference, &card))
+        return 0;
+    return card.capacity_sectors;
+}
+
 int switch_sd_files_volume(switch_sd_read_sector_fn read, void *context, uint64_t root_first, uint64_t root_sectors,
                            struct switch_sd_files_slice *result)
 {

@@ -17,6 +17,7 @@ struct switch_sd_files_slice {
 
 bool switch_sd_boot_card_cid(uint8_t cid[16]);
 
+uint64_t switch_sd_boot_card_sectors(void);
 int switch_sd_files_volume(switch_sd_read_sector_fn, void *, uint64_t root_first, uint64_t root_sectors,
                            struct switch_sd_files_slice *);
 

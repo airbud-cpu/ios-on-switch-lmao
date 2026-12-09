@@ -15,6 +15,7 @@
 // completion is signalled by the SDMMC1 interrupt (an interrupt that cannot be had or
 // never arrives panics) on a
 // dedicated worker thread so callers never block or recurse.
+#include <IOKit/IOSubMemoryDescriptor.h>
 #include <IOKit/IOBSD.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -62,6 +63,8 @@
 #include "SwitchSdPick.h"
 #include "SwitchSdPool.h"
 #include "SwitchSdRoot.h"
+#include "SwitchSdFat.h"
+#include "SwitchSdFileDisk.h"
 #include "SwitchSdVolume.h"
 #include "SwitchSdWindow.h"
 #include "SwitchSdWriteFence.h"
@@ -932,11 +935,23 @@ public:
     size_t formatTotals(char *out, size_t size) const;
 #endif
     SwitchSdWindow rootWindow, filesWindow;
+    // The root as /IOS/DISK.* on the FAT32 volume (SwitchSdFileDisk.h): rootWindow is then the disk's own sectors from
+    // 0, and every card command of the root must fall inside one of its runs.
+    SwitchSdFileDisk *fileDisk = nullptr;
     switch_sd_files_slice filesSlice = {};
     bool filesOnline = false;
     bool filesPublishQueued = false;
 
     int findFiles(switch_sd_files_slice *);
+    bool findGptRoot(const uint8_t header[kSector]);
+    bool findFileRoot();
+    bool findFileDisk(uint64_t capacitySectors);
+    IOReturn submitFileDisk(const Request &spec, uint64_t block);
+    bool inWindow(const SwitchSdWindow *window, uint64_t lba, uint64_t sectors) const
+    {
+        return window == &rootWindow && fileDisk ? lba <= UINT32_MAX && fileDisk->owns(lba, sectors)
+                                                 : window->contains(lba, sectors);
+    }
     void verifyFilesCard();
     IOReturn syncLocked(const SwitchSdWindow *window, bool acknowledgeErrors = true, uint8_t klass = 0);
     void publishFiles();
@@ -978,7 +993,7 @@ public:
     // unmap asks. A card without it erases the unmapped AUs later, in idle time (SwitchSdTrim.h).
     bool canUnmap() const
     {
-        return haveSsr && (sdStatus.discard || (trimBits != nullptr));
+        return !fileDisk && haveSsr && (sdStatus.discard || (trimBits != nullptr));
     }
 
     void reportState(const char *why);
@@ -1125,6 +1140,8 @@ IOReturn NativeSwitchBlockDevice::doAsyncReadWrite(IOMemoryDescriptor *buffer, U
                           fua,
                           *completion,
                           0};
+    if (!shared && owner->fileDisk)
+        return owner->submitFileDisk(spec, block);
     buffer->retain();
     const IOReturn status = owner->submit(spec);
     if (status != kIOReturnSuccess) {
@@ -1503,7 +1520,7 @@ int NativeSwitchBlock::command(uint32_t lba, uint32_t sectors, bool write, unsig
 int NativeSwitchBlock::issue(uint32_t lba, uint32_t sectors, bool write, unsigned descriptors, bool cmd23,
                              const SwitchSdWindow *window, uint64_t descPA)
 {
-    if ((window && !window->contains(lba, sectors)) || (write && !window) || !sectors || sectors - 1 > UINT32_MAX - lba)
+    if ((window && !inWindow(window, lba, sectors)) || (write && !window) || !sectors || sectors - 1 > UINT32_MAX - lba)
         panic("SwitchSD: command outside its partition lba=%u n=%u write=%d", lba, sectors, write);
     if (window == &filesWindow && !filesPresent())
         return -1;
@@ -1844,9 +1861,12 @@ void NativeSwitchBlock::promote(const SwitchSdWindow *window, const IOBlockStora
 {
     IOLockLock(queueLock);
     uint32_t raised = 0;
-    for (uint32_t i = 0; i < count; ++i)
-        raised += switchSdPromote(head, window->first + extents[i].blockStart, extents[i].blockCount, klass,
-                                  queuedReads, queuedReplay);
+    for (uint32_t i = 0; i < count; ++i) {
+        uint64_t card = window->first + extents[i].blockStart, n = extents[i].blockCount;
+        if (window == &rootWindow && fileDisk && !fileDisk->map(extents[i].blockStart, n, &card, &n))
+            continue;
+        raised += switchSdPromote(head, card, n, klass, queuedReads, queuedReplay);
+    }
     if (raised > 0 && klass == 0) {
         __atomic_store_n(&tier0ReadGen, tier0ReadGen + 1u, __ATOMIC_RELEASE);
         if (workerSleeping)
@@ -2000,7 +2020,7 @@ int NativeSwitchBlock::erase(uint64_t first, uint64_t last, uint32_t argument, u
 // After setup(), with the SD Status known: a card without discard keeps its unmapped AUs for idle-time erases.
 void NativeSwitchBlock::prepareTrim()
 {
-    if (trimBits || !haveSsr || sdStatus.discard || !sdStatus.auSectors)
+    if (fileDisk || trimBits || !haveSsr || sdStatus.discard || !sdStatus.auSectors)
         return;
     const uint64_t words = switchSdTrimWords(rootWindow.first, rootWindow.count, sdStatus.auSectors);
     trimBytes = words * sizeof(uint64_t);
@@ -2353,7 +2373,7 @@ bool NativeSwitchBlock::bounceChain(Request *first, uint32_t sectors)
 // Caller holds hwLock with bus claimed; cache maintenance already executed dsb sy and Device-nGnRE writes stay ordered.
 void NativeSwitchBlock::emitSlotCommand(PipeSlot &slot)
 {
-    if (!slot.window || !slot.window->contains(slot.lba, slot.sectors))
+    if (!slot.window || !inWindow(slot.window, slot.lba, slot.sectors))
         panic("SwitchSD: command outside its partition lba=%llu n=%u write=%d", slot.lba, slot.sectors, slot.write);
     w32(STATUS, 0xffffffff);
     selectDma(true);
@@ -5379,29 +5399,8 @@ bool NativeSwitchBlock::setup()
         haveCid = switch_sd_boot_card_cid(cid);
     identify();
     configureCache();
-    SwitchSdGptArray array;
-    if (!switchSdGptArray(header, &array)) {
-        IOLog("SwitchSD: invalid GPT header\n");
+    if (!(memcmp(header, "EFI PART", 8) ? findFileRoot() : findGptRoot(header)))
         return false;
-    }
-    const uint32_t entrySectors = switchSdGptArraySectors(array);
-    if (!entrySectors)
-        return false;
-    static uint8_t entries[kSwitchSdGptArrayBytes];
-    for (uint32_t done = 0; done < entrySectors;) {
-        const uint32_t n = entrySectors - done > 64 ? 64 : entrySectors - done;
-        if (transfer(array.lba + done, n, false, entries + static_cast<size_t>(done) * kSector)) {
-            IOLog("SwitchSD: GPT entry read failed\n");
-            return false;
-        }
-        done += n;
-    }
-    const SwitchSdRoot root = switchSdFindRoot(entries, array, kApfsType, kPartitionName);
-    rootWindow = root.window;
-    if (!root.unique()) {
-        IOLog("SwitchSD: expected one APFS or \"%s\" partition, found %u\n", kPartitionName, root.found);
-        return false;
-    }
 
     // DMA for the data path: ADMA2 straight to the requests' pages, reads and writes up to 1 MiB a command, the bounce
     // path's SDMA commands 256 KiB; without ADMA2, SDMA through the bounce buffer, 256 KiB a command.
@@ -5431,7 +5430,7 @@ bool NativeSwitchBlock::setup()
               gapsOn ? "on" : "off (no sink page below 4 GiB)");
     }
 
-    const int lookup = findFiles(&filesSlice);
+    const int lookup = fileDisk ? SWITCH_GPT_NOT_FOUND : findFiles(&filesSlice);
     const int files = switchSdFilesStatus(lookup, haveCid, cid, filesSlice.cid);
     if (files == SWITCH_GPT_OK) {
         if (!haveCid) {
@@ -5464,6 +5463,188 @@ bool NativeSwitchBlock::setup()
     thread_deallocate(thread);
     startCardDetect();
     cleanup.ok = true;
+    return true;
+}
+
+// GPT: exactly one APFS partition.
+bool NativeSwitchBlock::findGptRoot(const uint8_t header[kSector])
+{
+    SwitchSdGptArray array;
+    if (!switchSdGptArray(header, &array)) {
+        IOLog("SwitchSD: invalid GPT header\n");
+        return false;
+    }
+    const uint32_t entrySectors = switchSdGptArraySectors(array);
+    if (!entrySectors)
+        return false;
+    static uint8_t entries[kSwitchSdGptArrayBytes];
+    for (uint32_t done = 0; done < entrySectors;) {
+        const uint32_t n = entrySectors - done > 64 ? 64 : entrySectors - done;
+        if (transfer(array.lba + done, n, false, entries + static_cast<size_t>(done) * kSector)) {
+            IOLog("SwitchSD: GPT entry read failed\n");
+            return false;
+        }
+        done += n;
+    }
+    const SwitchSdRoot root = switchSdFindRoot(entries, array, kApfsType, kPartitionName);
+    rootWindow = root.window;
+    if (!root.unique()) {
+        IOLog("SwitchSD: expected one APFS or \"%s\" partition, found %u\n", kPartitionName, root.found);
+        return false;
+    }
+    return true;
+}
+
+// No GPT: the root as files on the FAT32 volume.
+bool NativeSwitchBlock::findFileRoot()
+{
+    if (!findFileDisk(switch_sd_boot_card_sectors())) {
+        IOLog("SwitchSD: no GPT, and no iOS disk in /IOS/DISK.* on the FAT32 volume\n");
+        return false;
+    }
+    rootWindow = {0, fileDisk->sectors};
+    return true;
+}
+
+// One request of the file disk that spans runs: a child per run, the caller's completion once the last is done.
+struct SwitchSdSplit {
+    IOStorageCompletion completion;
+    uint32_t pending;
+    IOReturn status;
+    uint64_t bytes;
+};
+
+static void switchSdSplitFinish(SwitchSdSplit *split)
+{
+    const IOReturn status = __atomic_load_n(&split->status, __ATOMIC_ACQUIRE);
+    const IOStorageCompletion completion = split->completion;
+    const uint64_t bytes = status ? 0 : __atomic_load_n(&split->bytes, __ATOMIC_ACQUIRE);
+    IOFree(split, sizeof(*split));
+    if (completion.action)
+        completion.action(completion.target, completion.parameter, status, bytes);
+}
+
+static void switchSdSplitDone(void *target, void *, IOReturn status, UInt64 bytes)
+{
+    auto *split = static_cast<SwitchSdSplit *>(target);
+    if (status != kIOReturnSuccess) {
+        IOReturn none = kIOReturnSuccess;
+        (void)__atomic_compare_exchange_n(&split->status, &none, status, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+    __atomic_fetch_add(&split->bytes, bytes, __ATOMIC_ACQ_REL);
+    if (__atomic_sub_fetch(&split->pending, 1, __ATOMIC_ACQ_REL) == 0)
+        switchSdSplitFinish(split);
+}
+
+IOReturn NativeSwitchBlock::submitFileDisk(const Request &spec, uint64_t block)
+{
+    uint64_t card = 0, n = 0;
+    if (!fileDisk->map(block, spec.sectors, &card, &n))
+        return kIOReturnBadArgument;
+    if (n == spec.sectors) {
+        Request one = spec;
+        one.lba = card;
+        one.buffer->retain();
+        const IOReturn status = submit(one);
+        if (status != kIOReturnSuccess)
+            one.buffer->release();
+        return status;
+    }
+    auto *split = static_cast<SwitchSdSplit *>(IOMallocZero(sizeof(SwitchSdSplit)));
+    if (!split)
+        return kIOReturnNoMemory;
+    split->completion = spec.completion;
+    split->pending = 1;
+    IOReturn result = kIOReturnSuccess;
+    uint64_t done = 0;
+    while (done < spec.sectors) {
+        if (!fileDisk->map(block + done, spec.sectors - done, &card, &n)) {
+            result = kIOReturnBadArgument;
+            break;
+        }
+        IOSubMemoryDescriptor *part = IOSubMemoryDescriptor::withSubRange(spec.buffer, done * kSector, n * kSector,
+                                                                          spec.buffer->getDirection());
+        if (!part) {
+            result = kIOReturnNoMemory;
+            break;
+        }
+        Request child = spec;
+        child.buffer = part;
+        child.lba = card;
+        child.sectors = static_cast<uint32_t>(n);
+        child.completion = {split, switchSdSplitDone, nullptr};
+        __atomic_add_fetch(&split->pending, 1, __ATOMIC_ACQ_REL);
+        const IOReturn status = submit(child);
+        if (status != kIOReturnSuccess) {
+            __atomic_sub_fetch(&split->pending, 1, __ATOMIC_ACQ_REL);
+            part->release();
+            result = status;
+            break;
+        }
+        done += n;
+    }
+    if (result != kIOReturnSuccess && done == 0) {
+        IOFree(split, sizeof(*split));
+        return result;
+    }
+    if (result != kIOReturnSuccess)
+        __atomic_store_n(&split->status, result, __ATOMIC_RELEASE);
+    if (__atomic_sub_fetch(&split->pending, 1, __ATOMIC_ACQ_REL) == 0)
+        switchSdSplitFinish(split);
+    return kIOReturnSuccess;
+}
+
+// /IOS/DISK.000, .001, ... on the first FAT32 partition of the MBR, in order until one is missing. The disk is used only
+// if it starts with an APFS container superblock.
+bool NativeSwitchBlock::findFileDisk(uint64_t capacitySectors)
+{
+    using Fat = SwitchSdFat;
+    auto *fat = static_cast<Fat *>(IOMallocZero(sizeof(Fat)));
+    auto *disk = static_cast<SwitchSdFileDisk *>(IOMallocZero(sizeof(SwitchSdFileDisk)));
+    SwitchSdFatEntry dir;
+    bool ok = fat && disk && capacitySectors;
+    if (ok) {
+        fat->readSector = [](void *self, uint64_t lba, uint8_t sector[512]) {
+            return static_cast<NativeSwitchBlock *>(self)->transfer(lba, 1, false, sector) == 0;
+        };
+        fat->context = this;
+        fat->cachedSector = UINT64_MAX;
+        disk->lowest = UINT64_MAX;
+        ok = fat->mount(capacitySectors) && fat->find(fat->rootCluster, "IOS        ", &dir) && dir.directory;
+    }
+    uint32_t files = 0;
+    for (; ok && files < kSwitchSdFileDiskMaxFiles; ++files) {
+        char name[] = "DISK    000";
+        name[8] = static_cast<char>('0' + files / 100);
+        name[9] = static_cast<char>('0' + files / 10 % 10);
+        name[10] = static_cast<char>('0' + files % 10);
+        SwitchSdFatEntry file;
+        if (!fat->find(dir.cluster, name, &file))
+            break;
+        uint64_t left = file.size / kSector;
+        const uint32_t clusterBytes = fat->sectorsPerCluster * kSector;
+        ok = !file.directory && file.size && !(file.size % kSector) &&
+             fat->chain(file.cluster, (file.size + clusterBytes - 1) / clusterBytes, [&](uint32_t cluster) {
+                 const uint64_t n = left < fat->sectorsPerCluster ? left : fat->sectorsPerCluster;
+                 left -= n;
+                 return disk->append(fat->clusterSector(cluster), n);
+             }) && !left;
+        if (!ok)
+            IOLog("SwitchSD: IOS/%.8s.%.3s on the FAT32 volume cannot be part of the iOS disk\n", name, name + 8);
+    }
+    uint8_t first[kSector] = {};
+    uint64_t card = 0, n = 0;
+    ok = ok && files && disk->map(0, 1, &card, &n) && !transfer(card, 1, false, first) && !memcmp(first + 32, "NXSB", 4);
+    if (fat)
+        IOFree(fat, sizeof(Fat));
+    if (!ok) {
+        if (disk)
+            IOFree(disk, sizeof(SwitchSdFileDisk));
+        return false;
+    }
+    fileDisk = disk;
+    IOLog("SwitchSD: iOS disk in %u files on the FAT32 volume: %llu MiB in %u runs; TRIM, idle erase and the shared "
+          "volume are off\n", files, fileDisk->sectors / 2048, fileDisk->count);
     return true;
 }
 

@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Install an image from //:image's folder (out/sd) as files on the card's FAT32 volume, without a partition.
+
+    bazel run //install:image_to_fat -- "/Volumes/SWITCH SD" --gib 19            the plan, nothing written
+    bazel run //install:image_to_fat -- "/Volumes/SWITCH SD" --gib 19 --yes      do it
+
+For cards with no room for an iOS partition (a FAT32 volume and an emuMMC partition filling them) and owners who will
+not repartition. The container is written into a file on the Mac, fitted to --gib with apfs_tool and checked with
+fsck_apfs, then copied onto the FAT32 volume as /IOS/DISK.000, .001, ... below FAT32's 4 GiB file limit and read back.
+NativeSwitchBlock finds a card with no GPT and these files, and makes their clusters the iOS disk
+(drivers/NativeSwitchBlock/SwitchSdFileDisk.h). The boot files go where //:image_to_card puts them. Nothing outside
+/IOS, switchroot/ios and the hekate entry is written, and nothing is written as root.
+"""
+
+import argparse
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+if __package__ in (None, ''):
+    sys.path.insert(0, str(Path(os.path.abspath(__file__)).parents[2]))
+from tools.common import paths
+from tools.install import card as cards, direct, direct_stream as streams, host, progress
+
+BLOCK = 4096
+PART_BYTES = 4092 << 20
+COPY_BYTES = 8 << 20
+SPARE_BYTES = 512 << 20
+F_NOCACHE = 48
+DISK_DIR = 'IOS'
+CACHE = Path.home() / 'Library/Caches/switch-ios/fat-disk.img'
+
+
+def part_name(index: int) -> str:
+    return f'DISK.{index:03d}'
+
+
+def measure(tool: str, path: Path) -> tuple[int, int]:
+    blocks, minimum, _, _ = map(int, host.run(tool, str(path), '0').split())
+    return blocks, minimum
+
+
+def build(args: argparse.Namespace, m, stream: streams.Stream, size: int, log: host.Log) -> None:
+    CACHE.parent.mkdir(parents=True, exist_ok=True)
+    CACHE.unlink(missing_ok=True)
+    fd = os.open(CACHE, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        os.ftruncate(fd, size)
+        with progress.step('write: container', m.write_bytes):
+            written = streams.install(m, stream, fd, size, progress.advance)
+    finally:
+        os.close(fd)
+    log(f'container: {written} bytes into {CACHE}')
+    blocks, minimum = measure(args.apfs_tool, CACHE)
+    want = size // BLOCK
+    if minimum > want:
+        raise host.HostError(f'the container fits down to {minimum * BLOCK >> 20} MiB, more than --gib gives')
+    if blocks != want:
+        host.run(args.apfs_tool, str(CACHE), '0', str(want), log=log)
+        if measure(args.apfs_tool, CACHE)[0] != want:
+            raise host.HostError(f'apfs_tool did not fit the container to {want} blocks')
+    log(f'fit: {blocks} -> {want} blocks (it fits down to {minimum})')
+    fsck(CACHE, log)
+
+
+def fsck(path: Path, log: host.Log) -> None:
+    out = host.run('hdiutil', 'attach', '-nomount', '-noverify', '-noautofsck', '-imagekey',
+                   'diskimage-class=CRawDiskImage', str(path))
+    dev = out.split()[0]
+    try:
+        result = subprocess.run(['fsck_apfs', '-n', '/dev/r' + dev.removeprefix('/dev/')], capture_output=True, text=True)
+    finally:
+        host.run('hdiutil', 'detach', dev)
+    tail = (result.stdout.strip().splitlines() or ['?'])[-1]
+    if result.returncode or 'appears to be OK' not in tail:
+        raise host.HostError(f'fsck_apfs -n: {tail}')
+    log(f'fsck_apfs: {tail}')
+
+
+def copy_part(source: int, at: int, n: int, target: Path) -> str:
+    digest = hashlib.sha256()
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    try:
+        done = 0
+        while done < n:
+            data = os.pread(source, min(COPY_BYTES, n - done), at + done)
+            os.write(fd, data)
+            digest.update(data)
+            done += len(data)
+            progress.advance(len(data))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return digest.hexdigest()
+
+
+def read_back(target: Path) -> str:
+    digest = hashlib.sha256()
+    fd = os.open(target, os.O_RDONLY)
+    try:
+        import fcntl
+
+        fcntl.fcntl(fd, F_NOCACHE, 1)
+        while data := os.read(fd, COPY_BYTES):
+            digest.update(data)
+            progress.advance(len(data))
+    finally:
+        os.close(fd)
+    return digest.hexdigest()
+
+
+def to_card(root: Path, size: int, boot: list[tuple[str, bytes]], out: Path, log: host.Log) -> None:
+    disk = root / DISK_DIR
+    if disk.exists():
+        shutil.rmtree(disk)
+    disk.mkdir()
+    source = os.open(CACHE, os.O_RDONLY)
+    sums = []
+    try:
+        with progress.step('copy: card', size):
+            for i, at in enumerate(range(0, size, PART_BYTES)):
+                sums.append(copy_part(source, at, min(PART_BYTES, size - at), disk / part_name(i)))
+    finally:
+        os.close(source)
+    host.run('sync')
+    with progress.step('verify: card', size):
+        for i, want in enumerate(sums):
+            if read_back(disk / part_name(i)) != want:
+                raise host.HostError(f'{DISK_DIR}/{part_name(i)} reads back different from what was written')
+    for name, data in boot:
+        direct.replace(root / cards.BOOT_ENTRY / name, data)
+    for relative in (cards.INI, cards.ICON):
+        if (out / relative).is_file():
+            direct.replace(root / relative, (out / relative).read_bytes())
+    host.run('sync')
+    log(f'card: {len(sums)} files in /{DISK_DIR}, read back; {len(boot)} boot files into {cards.BOOT_ENTRY}/')
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument('card', help="the FAT32 volume's mount point")
+    parser.add_argument('--gib', type=int, required=True, help='the iOS disk size in GiB')
+    parser.add_argument('--out', default='out/sd')
+    parser.add_argument('--image')
+    parser.add_argument('--apfs-tool', default=os.environ.get('SWITCH_APFS_TOOL'))
+    parser.add_argument('--log', default=str(Path.home() / 'Library/Logs/switch-ios/fat_disk.log'))
+    parser.add_argument('--yes', action='store_true')
+    args = parser.parse_args()
+    log = host.Log(args.log)
+    args.apfs_tool = direct.resolve_tool(args.apfs_tool)
+    root, out = Path(args.card), Path(paths.located(args.out))
+    size = args.gib << 30
+    name, m = direct.image(out, args.image)
+    stream = streams.Stream(out / cards.BOOT_ENTRY, m)
+    try:
+        boot = streams.boot_files(stream, m)
+        if not root.is_dir() or not os.path.ismount(root):
+            raise host.HostError(f'{root} is not a mounted volume')
+        old = sum(f.stat().st_size for f in (root / DISK_DIR).glob('DISK.*')) if (root / DISK_DIR).is_dir() else 0
+        free = shutil.disk_usage(root).free + old
+        if size + SPARE_BYTES > free:
+            raise host.HostError(f'{root} has {free >> 20} MiB for the disk; --gib {args.gib} needs {(size + SPARE_BYTES) >> 20}')
+        if m.minimum_bytes > size:
+            raise host.HostError(f'{name} needs at least {m.minimum_bytes >> 20} MiB; --gib {args.gib} is less')
+        parts = (size + PART_BYTES - 1) // PART_BYTES
+        log(f'plan: {name} fitted to {args.gib} GiB, as /{DISK_DIR}/DISK.000..{parts - 1:03d} on {root} '
+            f'({free >> 20} MiB free for it); boot files into {cards.BOOT_ENTRY}/')
+        if not args.yes:
+            log('dry run: add --yes to write')
+            return 0
+        start = time.monotonic()
+        build(args, m, stream, size, log)
+        to_card(root, size, boot, out, log)
+        CACHE.unlink(missing_ok=True)
+        log(f'done in {time.monotonic() - start:.0f} s')
+        return 0
+    except (host.HostError, streams.StreamError) as e:
+        log(f'fat_disk: {e}')
+        return 1
+    finally:
+        stream.close()
+
+
+if __name__ == '__main__':
+    sys.exit(main())

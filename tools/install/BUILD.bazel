@@ -10,6 +10,7 @@ package(default_visibility = ["//visibility:public"])
 lint_files()
 
 exports_files([
+    "fat_disk.py",
     "stage_image.py",
     "to_card.py",
 ])
@@ -37,6 +38,7 @@ py_library(
         "direct_stream.py",
         "disks.py",
         "extents.py",
+        "fat_disk.py",
         "fill.py",
         "folder.py",
         "gpt.py",

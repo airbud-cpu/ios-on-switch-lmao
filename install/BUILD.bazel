@@ -389,6 +389,20 @@ py_binary(
     ],
 )
 
+# `bazel run //install:image_to_fat -- "/Volumes/SWITCH SD" --gib N [--yes]`: one image as /IOS/DISK.* on the card's
+# FAT32 volume, for a card with no room for an iOS partition (tools/install/fat_disk.py).
+py_binary(
+    name = "image_to_fat",
+    srcs = ["//tools/install:fat_disk.py"],
+    data = [":image_apfs_tool"],
+    env = {"SWITCH_APFS_TOOL": "$(rlocationpath :image_apfs_tool)"},
+    main = "//tools/install:fat_disk.py",
+    deps = [
+        "//tools/install:lib",
+        "@rules_python//python/runfiles",
+    ],
+)
+
 # The release's image-builder inputs (ios-on-switch-lmao-<version>-image-inputs.tar, r22-ci): this project's built
 # parts the Mac composes with the IPSW, none of them made from it but the loader and its window constants (no Apple
 # bytes; release/ipsw_free.bzl DECLASSIFIED).
