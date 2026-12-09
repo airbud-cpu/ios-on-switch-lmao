@@ -147,6 +147,7 @@ def main() -> int:
     parser.add_argument('--image')
     parser.add_argument('--apfs-tool', default=os.environ.get('SWITCH_APFS_TOOL'))
     parser.add_argument('--log', default=str(Path.home() / 'Library/Logs/switch-ios/fat_disk.log'))
+    parser.add_argument('--boot-only', action='store_true', help='only the boot files, after a kernel-only change')
     parser.add_argument('--yes', action='store_true')
     args = parser.parse_args()
     log = host.Log(args.log)
@@ -163,6 +164,16 @@ def main() -> int:
         boot = streams.boot_files(stream, m)
         if not root.is_dir() or not os.path.ismount(root):
             raise host.HostError(f'{root} is not a mounted volume')
+        if args.boot_only:
+            if not (root / DISK_DIR / part_name(0)).is_file():
+                raise host.HostError(f'{root} has no /{DISK_DIR} disk to boot: install it first')
+            log(f'plan: {len(boot)} boot files of {name} into {cards.BOOT_ENTRY}/')
+            if args.yes:
+                for file_name, data in boot:
+                    direct.replace(root / cards.BOOT_ENTRY / file_name, data)
+                host.run('sync')
+                log('boot files written')
+            return 0
         old = sum(f.stat().st_size for f in (root / DISK_DIR).glob('DISK.*')) if (root / DISK_DIR).is_dir() else 0
         free = shutil.disk_usage(root).free + old
         if size + SPARE_BYTES > free:

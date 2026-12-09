@@ -945,7 +945,7 @@ public:
     int findFiles(switch_sd_files_slice *);
     bool findGptRoot(const uint8_t header[kSector]);
     bool findFileRoot();
-    bool findFileDisk(uint64_t capacitySectors);
+    const char *findFileDisk(uint64_t capacitySectors);
     IOReturn submitFileDisk(const Request &spec, uint64_t block);
     bool inWindow(const SwitchSdWindow *window, uint64_t lba, uint64_t sectors) const
     {
@@ -5498,10 +5498,12 @@ bool NativeSwitchBlock::findGptRoot(const uint8_t header[kSector])
 // No GPT: the root as files on the FAT32 volume.
 bool NativeSwitchBlock::findFileRoot()
 {
-    if (!findFileDisk(switch_sd_boot_card_sectors())) {
-        IOLog("SwitchSD: no GPT, and no iOS disk in /IOS/DISK.* on the FAT32 volume\n");
-        return false;
-    }
+    uint64_t sectors = switch_sd_boot_card_sectors();
+    if (!sectors && haveCsd)
+        sectors = switchSdParseCsd(csd).bytes / kSector;
+    // A card without a GPT has nothing else to boot: say why on the panic screen rather than wait for a root forever.
+    if (const char *why = findFileDisk(sectors))
+        panic("SwitchSD: no GPT, and the iOS disk in /IOS/DISK.* on the FAT32 volume is not usable: %s", why);
     rootWindow = {0, fileDisk->sectors};
     return true;
 }
@@ -5596,13 +5598,14 @@ IOReturn NativeSwitchBlock::submitFileDisk(const Request &spec, uint64_t block)
 
 // /IOS/DISK.000, .001, ... on the first FAT32 partition of the MBR, in order until one is missing. The disk is used only
 // if it starts with an APFS container superblock.
-bool NativeSwitchBlock::findFileDisk(uint64_t capacitySectors)
+const char *NativeSwitchBlock::findFileDisk(uint64_t capacitySectors)
 {
     using Fat = SwitchSdFat;
     auto *fat = static_cast<Fat *>(IOMallocZero(sizeof(Fat)));
     auto *disk = static_cast<SwitchSdFileDisk *>(IOMallocZero(sizeof(SwitchSdFileDisk)));
     SwitchSdFatEntry dir;
-    bool ok = fat && disk && capacitySectors;
+    const char *why = !capacitySectors ? "the card's size is unknown" : !fat || !disk ? "no memory" : nullptr;
+    bool ok = !why;
     if (ok) {
         fat->readSector = [](void *self, uint64_t lba, uint8_t sector[512]) {
             return static_cast<NativeSwitchBlock *>(self)->transfer(lba, 1, false, sector) == 0;
@@ -5610,7 +5613,10 @@ bool NativeSwitchBlock::findFileDisk(uint64_t capacitySectors)
         fat->context = this;
         fat->cachedSector = UINT64_MAX;
         disk->lowest = UINT64_MAX;
-        ok = fat->mount(capacitySectors) && fat->find(fat->rootCluster, "IOS        ", &dir) && dir.directory;
+        ok = fat->mount(capacitySectors);
+        why = ok ? nullptr : "the MBR has no FAT32 partition this driver reads";
+        ok = ok && fat->find(fat->rootCluster, "IOS        ", &dir) && dir.directory;
+        why = ok || why ? why : "no /IOS directory";
     }
     uint32_t files = 0;
     for (; ok && files < kSwitchSdFileDiskMaxFiles; ++files) {
@@ -5630,22 +5636,25 @@ bool NativeSwitchBlock::findFileDisk(uint64_t capacitySectors)
                  return disk->append(fat->clusterSector(cluster), n);
              }) && !left;
         if (!ok)
-            IOLog("SwitchSD: IOS/%.8s.%.3s on the FAT32 volume cannot be part of the iOS disk\n", name, name + 8);
+            why = "a DISK file's size or cluster chain is wrong";
     }
     uint8_t first[kSector] = {};
     uint64_t card = 0, n = 0;
+    if (ok && !files)
+        why = "no /IOS/DISK.000";
     ok = ok && files && disk->map(0, 1, &card, &n) && !transfer(card, 1, false, first) && !memcmp(first + 32, "NXSB", 4);
+    why = ok || why ? why : "DISK.000 does not start with an APFS container";
     if (fat)
         IOFree(fat, sizeof(Fat));
     if (!ok) {
         if (disk)
             IOFree(disk, sizeof(SwitchSdFileDisk));
-        return false;
+        return why;
     }
     fileDisk = disk;
     IOLog("SwitchSD: iOS disk in %u files on the FAT32 volume: %llu MiB in %u runs; TRIM, idle erase and the shared "
           "volume are off\n", files, fileDisk->sectors / 2048, fileDisk->count);
-    return true;
+    return nullptr;
 }
 
 int NativeSwitchBlock::findFiles(switch_sd_files_slice *slice)
