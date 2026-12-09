@@ -23,7 +23,6 @@ from pathlib import Path
 
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(os.path.abspath(__file__)).parents[2]))
-from tools.common import paths
 from tools.install import card as cards, direct, direct_stream as streams, host, progress
 
 BLOCK = 4096
@@ -144,7 +143,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('card', help="the FAT32 volume's mount point")
     parser.add_argument('--gib', type=int, required=True, help='the iOS disk size in GiB')
-    parser.add_argument('--out', default='out/sd')
+    parser.add_argument('--out', default=str(Path(os.environ.get('BUILD_WORKSPACE_DIRECTORY', '.')) / 'out/sd'))
     parser.add_argument('--image')
     parser.add_argument('--apfs-tool', default=os.environ.get('SWITCH_APFS_TOOL'))
     parser.add_argument('--log', default=str(Path.home() / 'Library/Logs/switch-ios/fat_disk.log'))
@@ -152,10 +151,14 @@ def main() -> int:
     args = parser.parse_args()
     log = host.Log(args.log)
     args.apfs_tool = direct.resolve_tool(args.apfs_tool)
-    root, out = Path(args.card), Path(paths.located(args.out))
+    root, out = Path(args.card), Path(args.out)
     size = args.gib << 30
-    name, m = direct.image(out, args.image)
-    stream = streams.Stream(out / cards.BOOT_ENTRY, m)
+    try:
+        name, m = direct.image(out, args.image)
+        stream = streams.Stream(out / cards.BOOT_ENTRY, m)
+    except (host.HostError, streams.StreamError) as e:
+        log(f'fat_disk: {e}')
+        return 1
     try:
         boot = streams.boot_files(stream, m)
         if not root.is_dir() or not os.path.ismount(root):
