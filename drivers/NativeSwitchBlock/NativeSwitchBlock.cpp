@@ -2002,7 +2002,7 @@ bool NativeSwitchBlock::stepUnmap(Unmap &job)
 // (ERASE_SEQ). Busy after CMD38 ends in transfer complete, an interrupt like any other command's.
 int NativeSwitchBlock::erase(uint64_t first, uint64_t last, uint32_t argument, uint64_t limitNs)
 {
-    if (last < first || !rootWindow.contains(first, last - first + 1))
+    if (last < first || !inWindow(&rootWindow, first, last - first + 1))
         return -1;
     uint32_t r1 = 0;
     int step = controlCommand(32, static_cast<uint32_t>(first), RSP_R1, &r1, kRegNone);
@@ -2438,12 +2438,12 @@ void NativeSwitchBlock::prepareAndPublishSlot(PipeSlot &slot)
     Request *const first = b.first;
     const uint32_t sectors = b.sectors;
     const SwitchSdWindow *const bounds = windowOf(first->shared);
-    if (!bounds->contains(first->lba, sectors))
+    if (!inWindow(bounds, first->lba, sectors))
         panic("SwitchSD: chain outside its partition lba=%llu n=%u", first->lba, sectors);
     uint64_t payload = 0;
     uint64_t prevEnd = first->lba;
     for (const Request *r = first; r; r = r->next) {
-        if (r->shared != first->shared || !bounds->contains(r->lba, r->sectors))
+        if (r->shared != first->shared || !inWindow(bounds, r->lba, r->sectors))
             panic("SwitchSD: request outside its partition lba=%llu n=%u", r->lba, r->sectors);
         if (r->lba < prevEnd || (!first->write && r->lba - prevEnd > kGapSectors))
             panic("SwitchSD: chain order lba=%llu prev=%llu n=%u", r->lba, prevEnd, r->sectors);
@@ -5421,7 +5421,8 @@ bool NativeSwitchBlock::setup()
                 switch_dma_free(&sinkMemory);
             }
         }
-        gapsOn = sinkPA != 0;
+        // (a gap read on the file disk could fall between its files: other files' sectors, which the root never touches)
+        gapsOn = sinkPA != 0 && !fileDisk;
         IOLog("SwitchSD: ADMA2 on: commands up to %u KiB read, %u KiB write, every page below %llu GiB straight to the "
               "card%s; multi-block commands framed by %s; gap reads %s\n",
               maxSectors * kSector / 1024, maxWriteSectors * kSector / 1024, kAdmaDmaLimit >> 30,

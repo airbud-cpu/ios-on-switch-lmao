@@ -179,7 +179,7 @@ TEST(SdQueueSource, SharedPartitionOwnership)
     EXPECT_THAT(config, Not(HasSubstr("kIOPropertyExternalKey")));
     EXPECT_THAT(config, HasSubstr("!shared && provider->canUnmap()"));
     EXPECT_THAT(body("IOReturn NativeSwitchBlockDevice::doUnmap("), HasSubstr("shared ? kIOReturnUnsupported"));
-    EXPECT_THAT(body("int NativeSwitchBlock::erase("), HasSubstr("!rootWindow.contains(first, last - first + 1)"));
+    EXPECT_THAT(body("int NativeSwitchBlock::erase("), HasSubstr("!inWindow(&rootWindow, first, last - first + 1)"));
     const auto sleep = body("void NativeSwitchBlock::suspend()");
     EXPECT_LT(Index(sleep, "syncLocked(&rootWindow, false)"), Index(sleep, "powerOffCard();"));
     EXPECT_LT(Index(sleep, "syncLocked(&filesWindow, false)"), Index(sleep, "powerOffCard();"));

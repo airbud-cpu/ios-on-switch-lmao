@@ -70,15 +70,25 @@ struct SwitchSdFileDisk {
         return true;
     }
 
-    // Whether card sectors [card, card + n) lie wholly inside one run: the only sectors of the card the root may touch.
+    // Whether card sectors [card, card + n) all belong to the disk: the only sectors of the card the root may touch.
+    // Runs that are not neighbours in the disk may still be neighbours on the card, and a command may span them.
     bool owns(uint64_t card, uint64_t n) const
     {
-        if (!n || card < lowest || card + n > highest)
+        if (!n || card < lowest || n > highest - lowest || card > highest - n)
             return false;
-        for (uint32_t i = 0; i < count; ++i) {
-            if (card >= runs[i].card && card + n <= runs[i].card + runs[i].sectors)
+        while (n) {
+            uint64_t take = 0;
+            for (uint32_t i = 0; i < count && !take; ++i) {
+                if (card >= runs[i].card && card < runs[i].card + runs[i].sectors)
+                    take = runs[i].card + runs[i].sectors - card;
+            }
+            if (!take)
+                return false;
+            if (take >= n)
                 return true;
+            card += take;
+            n -= take;
         }
-        return false;
+        return true;
     }
 };

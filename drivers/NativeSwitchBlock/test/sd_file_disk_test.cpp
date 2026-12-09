@@ -167,3 +167,17 @@ TEST(SdFileDisk, RefusesLoopingChainsAndOtherVolumes)
     fat.cachedSector = UINT64_MAX;
     EXPECT_FALSE(fat.mount(1 << 21));
 }
+
+TEST(SdFileDisk, OwnsCommandsSpanningRunsThatAreNeighboursOnTheCard)
+{
+    static SwitchSdFileDisk disk;
+    disk = {};
+    REQUIRE(disk.append(1000, 8));
+    REQUIRE(disk.append(5000, 8));
+    REQUIRE(disk.append(992, 8));
+    EXPECT_EQ(disk.count, 3u);
+    EXPECT_TRUE(disk.owns(992, 16));
+    EXPECT_TRUE(disk.owns(996, 12));
+    EXPECT_FALSE(disk.owns(996, 13));
+    EXPECT_FALSE(disk.owns(4999, 2));
+}

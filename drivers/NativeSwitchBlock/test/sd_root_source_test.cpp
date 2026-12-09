@@ -85,3 +85,15 @@ TEST(SdRootSource, SharedVolumeOnlineOnlyOnOkAndEveryBuildLogsWhyNot)
     EXPECT_THAT(Body(source, "void NativeSwitchBlock::verifyFilesCard()"),
                 HasSubstr("findFiles(&current) == SWITCH_GPT_OK"));
 }
+
+TEST(SdRootSource, EveryCardCommandBoundGoesThroughInWindow)
+{
+    // A root on the FAT32 volume (SwitchSdFileDisk.h) is not one range: a raw window check would refuse its commands
+    // or let one past its files.
+    const std::string &source = driver();
+    size_t uses = 0;
+    for (size_t at = source.find("contains("); at != std::string::npos; at = source.find("contains(", at + 1))
+        ++uses;
+    EXPECT_EQ(uses, 1u);
+    EXPECT_THAT(source, HasSubstr(": window->contains(lba, sectors);"));
+}
