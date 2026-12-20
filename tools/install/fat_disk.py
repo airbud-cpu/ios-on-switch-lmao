@@ -3,17 +3,21 @@
 
     bazel run //install:image_to_fat -- "/Volumes/SWITCH SD" --gib 19            the plan, nothing written
     bazel run //install:image_to_fat -- "/Volumes/SWITCH SD" --gib 19 --yes      do it
+    bazel run //install:image_to_fat -- --gib 19 --prepare                       only the container, for the emulator
 
 For cards with no room for an iOS partition (a FAT32 volume and an emuMMC partition filling them) and owners who will
 not repartition. The container is written into a file on the Mac, fitted to --gib with apfs_tool and checked with
 fsck_apfs, then copied onto the FAT32 volume as /IOS/DISK.000, .001, ... below FAT32's 4 GiB file limit and read back.
 NativeSwitchBlock finds a card with no GPT and these files, and makes their clusters the iOS disk
 (drivers/NativeSwitchBlock/SwitchSdFileDisk.h). The boot files go where //:image_to_card puts them. Nothing outside
-/IOS, switchroot/ios and the hekate entry is written, and nothing is written as root.
+/IOS, switchroot/ios and the hekate entry is written, and nothing is written as root. --prepare leaves the fitted
+container in CACHE; `bazel run //tools/emu:check -- --sd fat:<that file>` boots it, and the next --yes for the same
+image and size copies those very bytes.
 """
 
 import argparse
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -32,6 +36,7 @@ SPARE_BYTES = 512 << 20
 F_NOCACHE = 48
 DISK_DIR = 'IOS'
 CACHE = Path.home() / 'Library/Caches/switch-ios/fat-disk.img'
+PREPARED = CACHE.with_suffix('.json')
 
 
 def part_name(index: int) -> str:
@@ -43,8 +48,21 @@ def measure(tool: str, path: Path) -> tuple[int, int]:
     return blocks, minimum
 
 
+def identity(stream: streams.Stream, m, size: int) -> dict:
+    """What a prepared container was made from: the image's chunk hashes and the size it was fitted to."""
+    return {'image': hashlib.sha256(repr((m.container_uuid, m.extents, m.hashes)).encode()).hexdigest(), 'bytes': size}
+
+
+def prepared(want: dict) -> bool:
+    if not CACHE.is_file() or not PREPARED.is_file() or CACHE.stat().st_size != want['bytes']:
+        return False
+    have = json.loads(PREPARED.read_text())
+    return {k: have.get(k) for k in want} == want and have.get('mtime') == CACHE.stat().st_mtime_ns
+
+
 def build(args: argparse.Namespace, m, stream: streams.Stream, size: int, log: host.Log) -> None:
     CACHE.parent.mkdir(parents=True, exist_ok=True)
+    PREPARED.unlink(missing_ok=True)
     CACHE.unlink(missing_ok=True)
     fd = os.open(CACHE, os.O_RDWR | os.O_CREAT, 0o644)
     try:
@@ -64,6 +82,7 @@ def build(args: argparse.Namespace, m, stream: streams.Stream, size: int, log: h
             raise host.HostError(f'apfs_tool did not fit the container to {want} blocks')
     log(f'fit: {blocks} -> {want} blocks (it fits down to {minimum})')
     fsck(CACHE, log)
+    PREPARED.write_text(json.dumps({**identity(stream, m, size), 'mtime': CACHE.stat().st_mtime_ns}))
 
 
 def fsck(path: Path, log: host.Log) -> None:
@@ -71,7 +90,8 @@ def fsck(path: Path, log: host.Log) -> None:
                    'diskimage-class=CRawDiskImage', str(path))
     dev = out.split()[0]
     try:
-        result = subprocess.run(['fsck_apfs', '-n', '/dev/r' + dev.removeprefix('/dev/')], capture_output=True, text=True)
+        raw = '/dev/r' + dev.removeprefix('/dev/')
+        result = subprocess.run(['fsck_apfs', '-n', raw], capture_output=True, text=True)
     finally:
         host.run('hdiutil', 'detach', dev)
     tail = (result.stdout.strip().splitlines() or ['?'])[-1]
@@ -141,18 +161,21 @@ def to_card(root: Path, size: int, boot: list[tuple[str, bytes]], out: Path, log
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument('card', help="the FAT32 volume's mount point")
+    parser.add_argument('card', nargs='?', help="the FAT32 volume's mount point")
     parser.add_argument('--gib', type=int, required=True, help='the iOS disk size in GiB')
     parser.add_argument('--out', default=str(Path(os.environ.get('BUILD_WORKSPACE_DIRECTORY', '.')) / 'out/sd'))
     parser.add_argument('--image')
     parser.add_argument('--apfs-tool', default=os.environ.get('SWITCH_APFS_TOOL'))
     parser.add_argument('--log', default=str(Path.home() / 'Library/Logs/switch-ios/fat_disk.log'))
     parser.add_argument('--boot-only', action='store_true', help='only the boot files, after a kernel-only change')
+    parser.add_argument('--prepare', action='store_true', help='only make the fitted container on the Mac')
     parser.add_argument('--yes', action='store_true')
     args = parser.parse_args()
+    if not args.card and not args.prepare:
+        parser.error('name the card, or --prepare')
     log = host.Log(args.log)
     args.apfs_tool = direct.resolve_tool(args.apfs_tool)
-    root, out = Path(args.card), Path(args.out)
+    root, out = Path(args.card or os.devnull), Path(args.out)
     size = args.gib << 30
     try:
         name, m = direct.image(out, args.image)
@@ -162,6 +185,13 @@ def main() -> int:
         return 1
     try:
         boot = streams.boot_files(stream, m)
+        if m.minimum_bytes > size and not args.boot_only:
+            raise host.HostError(f'{name} needs at least {m.minimum_bytes >> 20} MiB; --gib {args.gib} is less')
+        if args.prepare:
+            if not prepared(identity(stream, m, size)):
+                build(args, m, stream, size, log)
+            log(f'prepared: {name} fitted to {args.gib} GiB in {CACHE}')
+            return 0
         if not root.is_dir() or not os.path.ismount(root):
             raise host.HostError(f'{root} is not a mounted volume')
         if args.boot_only:
@@ -177,9 +207,8 @@ def main() -> int:
         old = sum(f.stat().st_size for f in (root / DISK_DIR).glob('DISK.*')) if (root / DISK_DIR).is_dir() else 0
         free = shutil.disk_usage(root).free + old
         if size + SPARE_BYTES > free:
-            raise host.HostError(f'{root} has {free >> 20} MiB for the disk; --gib {args.gib} needs {(size + SPARE_BYTES) >> 20}')
-        if m.minimum_bytes > size:
-            raise host.HostError(f'{name} needs at least {m.minimum_bytes >> 20} MiB; --gib {args.gib} is less')
+            need = (size + SPARE_BYTES) >> 20
+            raise host.HostError(f'{root} has {free >> 20} MiB for the disk; --gib {args.gib} needs {need}')
         parts = (size + PART_BYTES - 1) // PART_BYTES
         log(f'plan: {name} fitted to {args.gib} GiB, as /{DISK_DIR}/DISK.000..{parts - 1:03d} on {root} '
             f'({free >> 20} MiB free for it); boot files into {cards.BOOT_ENTRY}/')
@@ -187,8 +216,10 @@ def main() -> int:
             log('dry run: add --yes to write')
             return 0
         start = time.monotonic()
-        build(args, m, stream, size, log)
+        if not prepared(identity(stream, m, size)):
+            build(args, m, stream, size, log)
         to_card(root, size, boot, out, log)
+        PREPARED.unlink(missing_ok=True)
         CACHE.unlink(missing_ok=True)
         log(f'done in {time.monotonic() - start:.0f} s')
         return 0

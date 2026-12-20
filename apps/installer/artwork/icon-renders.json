@@ -17,8 +17,8 @@
           "CFBundleIconName": "AppIcon"
         }
       },
-      "DTSDKBuild": "24B8118",
-      "DTXcodeBuild": "27B52"
+      "DTSDKBuild": "24C60",
+      "DTXcodeBuild": "27C47"
     },
     "27.0": {
       "CFBundleIcons": {
@@ -37,11 +37,11 @@
           "CFBundleIconName": "AppIcon"
         }
       },
-      "DTSDKBuild": "24B8118",
-      "DTXcodeBuild": "27B52"
+      "DTSDKBuild": "24C60",
+      "DTXcodeBuild": "27C47"
     }
   },
-  "sha256": "a3cbbdc3a7c12139b0fd46244760b58242d6de5213c200accf395dd6b6cd31c4",
+  "sha256": "7c78e5675e60c306028fa6fec0ec03f9f7e325c1fe5701f26384bbe78c9741bf",
   "source": {
     "Assets/Carton.svg": "758d2d6d9a8bb31f2153dad0ab05873f090f1177bdf1917922c334ca3e0c50ea",
     "Assets/ContactShadow.svg": "a69d0db1a083477bee389e07f7556c9507e87cfcc7d7a95baab4ba53d1ad191b",

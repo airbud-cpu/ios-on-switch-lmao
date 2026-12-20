@@ -122,10 +122,16 @@ def container_extents(image: manifest.Manifest, parts: list[str]) -> list[list]:
     return runs
 
 
-def _mtools(fat: Path, *args: str) -> None:
-    if not shutil.which(args[0]):
+def mtool(name: str) -> str:
+    """mtools from PATH or Homebrew's prefix: a test's PATH has neither /opt/homebrew/bin nor /usr/local/bin."""
+    found = shutil.which(name) or shutil.which(name, path='/opt/homebrew/bin:/usr/local/bin')
+    if not found:
         raise SystemExit('the emulated SD card needs mtools: brew install mtools')
-    subprocess.run([args[0], '-i', str(fat), *args[1:]], check=True, capture_output=True)
+    return found
+
+
+def _mtools(fat: Path, *args: str) -> None:
+    subprocess.run([mtool(args[0]), '-i', str(fat), *args[1:]], check=True, capture_output=True)
 
 
 def raw_container(image: Path) -> tuple[int, int]:

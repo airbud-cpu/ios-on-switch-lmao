@@ -64,7 +64,8 @@ The SD card is a 2 TiB VMDK of flat extents. It holds hekate's hybrid MBR and GP
 and `bootargs.txt`, and the iOS partition, which maps straight onto the install image from `bazel run //:image`
 (`out/sd/switchroot/ios/IOS<NN>.SII.*` in this checkout or the main one, else
 `~/Library/Caches/switch-ios/sd-<build>/switchroot/ios/`). QEMU writes to a snapshot overlay, so a run
-never changes the image. The card is 2 TiB rather than the real 1 TB because QEMU only takes power-of-two cards.
+never changes the image. `--sd fat:CONTAINER` makes a card with no GPT instead, its iOS disk in fragmented `/IOS/DISK.*`
+files on the FAT32 volume: the container is what `//install:image_to_fat -- <card> --gib N --prepare` leaves. The card is 2 TiB rather than the real 1 TB because QEMU only takes power-of-two cards.
 
 The GPU (patch 0030) answers our TegraGM20B kext's bring-up with synthesized firmware: the PMU's ACR load and
 RTOS messages, FECS's method interface. It runs channels: runlists, GPFIFO and pushbuffer parsing, host semaphores,

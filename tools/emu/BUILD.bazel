@@ -91,6 +91,12 @@ py_library(
 )
 
 py_library(
+    name = "fatcard_lib",
+    srcs = ["fatcard.py"],
+    deps = [":sdcard_lib"],
+)
+
+py_library(
     name = "gpulog_lib",
     srcs = ["gpulog.py"],
     data = [":mesa_classes"],
@@ -141,6 +147,7 @@ py_library(
 
 _UNIT_TESTS = {
     "cachecheck": [":cachecheck_lib"],
+    "fatcard": [":fatcard_lib"],
     "gpucheck": [":gpucheck_lib"],
     "gpulog": [":gpulog_lib"],
     "hidcheck": [
@@ -229,6 +236,7 @@ py_library(
     name = "boot_lib",
     srcs = ["boot.py"],
     deps = [
+        ":fatcard_lib",
         ":machine_lib",
         ":monitor_lib",
         ":qemu_lib",

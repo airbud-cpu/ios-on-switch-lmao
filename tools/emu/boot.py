@@ -20,7 +20,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from tools.emu import machine, qemu, report, sdcard, usbdev
+from tools.emu import fatcard, machine, qemu, report, sdcard, usbdev
 from tools.emu.monitor import Monitor, socket_path
 from tools.install import stages
 
@@ -189,7 +189,7 @@ def run_machine(
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('--kind', choices=sorted(KINDS), required=True)
-    parser.add_argument('--sd', help="IOS27.SII.001, a raw stage image (populated.img) or none (default: //:image's)")
+    parser.add_argument('--sd', help="IOS27.SII.001, a raw stage image, fat:CONTAINER (fatcard.py) or none (default: //:image's)")
     parser.add_argument(
         '--sd-filesystem', choices=('fat32', 'exfat'), default='fat32', help='format of emulated hos_data'
     )
@@ -227,8 +227,12 @@ def prepare(args: argparse.Namespace) -> tuple[Path, machine.Inputs]:
     binary = args.qemu.resolve() if args.qemu else qemu.ensure()
     run = (args.out or workspace() / 'out/emu' / f'{args.kind}-{time.strftime("%Y%m%d-%H%M%S")}').resolve()
     run.mkdir(parents=True, exist_ok=True)
-    image = None if args.sd == 'none' else Path(args.sd) if args.sd else default_image(args.kind)
-    card = sdcard.card_for_run(image, run, card_files(package, run, args.bootargs), args.sd_filesystem)
+    files = card_files(package, run, args.bootargs)
+    if args.sd and args.sd.startswith('fat:'):
+        card = fatcard.card_for_run(Path(args.sd.removeprefix('fat:')), run, files)
+    else:
+        image = None if args.sd == 'none' else Path(args.sd) if args.sd else default_image(args.kind)
+        card = sdcard.card_for_run(image, run, files, args.sd_filesystem)
     inputs = machine.Inputs(
         qemu=binary,
         package=package,
