@@ -97,3 +97,23 @@ TEST(SdRootSource, EveryCardCommandBoundGoesThroughInWindow)
     EXPECT_EQ(uses, 1u);
     EXPECT_THAT(source, HasSubstr(": window->contains(lba, sectors);"));
 }
+
+TEST(SdRootSource, EveryRootRequestIsMappedBeforeTheCacheAndTheQueue)
+{
+    // The block cache and the queue take card sectors. On the file disk a request still in disk sectors would be
+    // answered from, or written to, another file's clusters.
+    const std::string &source = driver();
+    for (const char *entry : {"IOReturn NativeSwitchBlockDevice::doAsyncReadWrite(",
+                              "IOReturn NativeSwitchBlockDevice::readRange(",
+                              "bool NativeSwitchBlockDevice::submitExpress("}) {
+        const std::string path = Body(source, entry);
+        EXPECT_LT(Index(path, "if (!shared && owner->fileDisk)\n        return owner->submitFileDisk(spec)"),
+                  Index(path, "owner->tryCacheIo(spec")) << entry;
+        EXPECT_LT(Index(path, "owner->tryCacheIo(spec"), Index(path, "owner->submit(spec)")) << entry;
+    }
+    const std::string split = Body(source, "IOReturn NativeSwitchBlock::submitFileDisk(const Request &spec)");
+    EXPECT_THAT(split, HasSubstr("child.bufferOffsetSectors = "));
+    EXPECT_THAT(split, HasSubstr("spec.bufferOffsetSectors + done"));
+    EXPECT_THAT(Body(source, "bool NativeSwitchBlock::issueCacheFlushRun("),
+                HasSubstr("if (!inWindow(&rootWindow, run.lba512, run.sectorCount))"));
+}
